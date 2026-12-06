@@ -154,7 +154,7 @@ String _inline(String text) {
   }
 
   var at = 0;
-  for (final span in tavernCodeSpans(text)) {
+  for (final span in tavernCodeSpans(text, preserveElement: (name) => name.contains('-') || _blockTag.hasMatch('<$name>'))) {
     prose(text.substring(at, span.start));
     out.write('<code>${_escape(tavernCodeText(text, span))}</code>');
     at = span.end;
@@ -192,7 +192,7 @@ String tavernStoryHtml(String text, {bool streaming = false}) {
       final trimmed = block.trim();
       if (trimmed.isEmpty) continue;
       if (_blockTag.hasMatch(trimmed)) {
-        out.add(trimmed);
+        out.add(tavernHtmlBlockCode(trimmed));
       } else if (_heading.firstMatch(trimmed) case final h? when !trimmed.contains('\n')) {
         final level = h[1]!.length;
         out.add('<h$level>${_inline(h[2]!)}</h$level>');
@@ -209,7 +209,7 @@ String tavernStoryHtml(String text, {bool streaming = false}) {
     final segment = source.substring(start, limit);
     // A raw page at the start needs no Markdown scan. Other front ends in
     // this prose segment can share the first scan if backticks occur.
-    late final codeEnds = {for (final span in tavernCodeSpans(segment)) span.start: span.end};
+    late final codeEnds = tavernCodeRunEnds(segment);
     Map<int, int> readCodeEnds() => codeEnds;
     var pos = 0;
     while (pos < segment.length) {
