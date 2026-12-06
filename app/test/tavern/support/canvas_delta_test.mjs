@@ -20,9 +20,11 @@ class Element {
   getAttribute(key) { return this.attrs.get(key); }
   get firstElementChild() { return this.children[0]; }
   get firstChild() { return this.firstElementChild; }
+  get parentNode() { return this.parent; }
   get lastElementChild() { return this.children.at(-1); }
   get nextElementSibling() { return this.parent.children[this.parent.children.indexOf(this) + 1]; }
   appendChild(el) { this.insertBefore(el, null); }
+  replaceChild(fresh, old) { this.insertBefore(fresh, old); old.remove(); }
   insertBefore(el, before) {
     if (el.parent) el.moves++;
     el.remove();
@@ -282,4 +284,20 @@ test('a front growing in stages does not take the reading position back to the b
     assert.equal(c.w.scrollY, userInput ? 43 : 1800);
     assert.equal(c.waiting, 0);
   }
+});
+
+
+test('redrawing the same floor hands the pending restore to its replacement', async () => {
+  const c = canvas({ initialHeights: { r0: 1000, r1: 180, r2: 160 } });
+  c.w.innerHeight = 600;
+  const rows = ['r0', 'r1', 'r2'].map((node, mesid) => ({ ...fixture.expected[0][0], node, mesid }));
+  c.render(rows, { node: 'r1', top: -800 });
+  const old = c.chat.children[1], late = c.queuedHeight();
+  await c.w.renderOneMessage(1);
+  const fresh = c.chat.children[1];
+  assert.notEqual(fresh, old);
+  c.resize(fresh, 1600);
+  late();
+  assert.equal(c.waiting, 0);
+  assert.equal(fresh.getBoundingClientRect().top, -800);
 });

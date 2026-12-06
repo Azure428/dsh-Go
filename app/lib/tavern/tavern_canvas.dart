@@ -511,6 +511,7 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
     }
     var observer=new ResizeObserver(function(){
       if(!waitingForHeight||waitingForHeight.observer!==observer)return;
+      if(row.parentNode!==chat){stopReadingWait();reportReading();return;}
       if(place(false)){stopReadingWait();reportReading();}else remember();
     });
     remember();observer.observe(row);observer.observe(chat);
@@ -995,6 +996,7 @@ $tavernPrepareFontStylesJs
       m.parentNode.replaceChild(fresh,m);
       sight.unwatch(m);fresh._dshIn=m._dshIn;sight.watch(fresh,m._dshTail);
       dshScope(fresh);
+      if(waitingForHeight&&waitingForHeight.row===m)recoverReading(fresh,readingTop);
       return activateMessages([fresh]);
     });
   }
