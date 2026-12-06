@@ -56,10 +56,17 @@ bool tavernIslandNeeds(String name, String html) => switch (name) {
 /// The page's code: its script elements and its inline handlers (onclick=…).
 String _scriptsOf(String html) => [
   for (final m in _scriptBody.allMatches(html)) m[1]!,
-  for (final m in _handler.allMatches(html)) m[1] ?? m[2]!,
+  if (_hasHandler.hasMatch(html))
+    for (final tag in _startTag.allMatches(html))
+      if (tag[1] != null)
+        for (final m in _handler.allMatches(tag[0]!))
+          if (m[1] != null) m[2] ?? m[3] ?? m[4]!,
 ].join('\n');
 final _scriptBody = RegExp(r'<script\b[^>]*>([\s\S]*?)</script\s*>', caseSensitive: false);
-final _handler = RegExp(r'''\son[a-z]+\s*=\s*(?:"([^"]*)"|'([^']*)')''', caseSensitive: false);
+// Skip comments and quoted values on other attributes when collecting handlers.
+final _hasHandler = RegExp(r'\son[a-z]+\s*=', caseSensitive: false);
+final _startTag = RegExp(r'''<!--[\s\S]*?(?:-->|$)|<([a-z][\w:.-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>''', caseSensitive: false);
+final _handler = RegExp(r'''"[^"]*"|'[^']*'|\s(on[a-z]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r "'=<>`]+))''', caseSensitive: false);
 const _module = r'''(?<![@.\w$])import\b\s*[\w${*'"(]|\bMvu\b|waitGlobalInitialized''';
 // Any member of a bare `z` (z.object, z.coerce.number, z.infer…), or the global
 // one by name (window.z); not another object's `x.z.`, nor `$z`.
