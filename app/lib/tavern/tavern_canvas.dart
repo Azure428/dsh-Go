@@ -21,7 +21,7 @@ import 'tavern_font_styles.dart';
 import 'tavern_card_scripts.dart' show tavernUsesMvu;
 import 'tavern_code_spans.dart';
 import 'tavern_front_bounds.dart';
-import 'tavern_islands.dart' show tavernFence, tavernFenceIsHtml, tavernHtmlBlocks, tavernPageColors, tavernStreamFence;
+import 'tavern_islands.dart' show tavernFenceIsHtml, tavernHtmlBlocks, tavernPageColors;
 import 'tavern_page_perf.dart';
 
 /// One message on the canvas.
