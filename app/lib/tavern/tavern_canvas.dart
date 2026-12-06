@@ -1314,7 +1314,7 @@ $tavernPrepareFontStylesJs
   // lower case is the same event (ST writes chat_id_changed for
   // CHAT_CHANGED). An event from the engine is answered once its handlers
   // are done and every engine call made meanwhile has come back.
-  var on={},inflight=[];
+  var on={},inflight=[],runningListener=null;
   function evName(n){var u=String(n).toUpperCase();return u==='CHAT_ID_CHANGED'?'CHAT_CHANGED':u;}
   // A listener already there for the event is not added again (酒馆助手's
   // 监听和发送事件 page); first and last move it to that end.
@@ -1336,7 +1336,11 @@ $tavernPrepareFontStylesJs
   }
   // Whose a listener is: a card script's (each its own frame there), or this
   // page's; clearing reaches only the caller's own, as one frame's would.
-  function listenerOwner(){if(activeFront)return activeFront;var s=callerScript();return s?'script:'+s.key:'page';}
+  function listenerOwner(){
+    if(activeFront)return activeFront;
+    if(runningListener)return runningListener.owner;
+    var s=callerScript();return s?'script:'+s.key:'page';
+  }
   function others(h){return h.owner!==listenerOwner();}
   function eventOn(n,fn){return listen(n,fn,false);}
   function eventOnce(n,fn){return listen(n,fn,true);}
@@ -1363,11 +1367,13 @@ $tavernPrepareFontStylesJs
   }
   function invokeListener(h,args,view){
     return new Promise(function(ok){
-      var outer=phaseView;
-      phaseView=view||null;
+      // A frame can emit synchronously into a different frame or the page.
+      var outer=phaseView,emitter=activeFront,previous=runningListener;
+      phaseView=view||null;runningListener=h;
+      activeFront=typeof h.owner==='object'?h.owner:null;
       var input=view&&clone(view.data),result;
       try{result=h.fn.apply(null,args);ok(result);}finally{
-        phaseView=outer;
+        phaseView=outer;activeFront=emitter;runningListener=previous;
         if(view){
           var wrote=!sameData(input,view.data);
           var async=result&&typeof result.then==='function';

@@ -187,3 +187,45 @@ test('jQuery selectors and ready handlers stay in each real frame', { skip: !pro
   const { checkBrowser } = await import('./canvas_frames_browser.mjs');
   await checkBrowser(html, process.env.CHROME_BIN);
 });
+
+test('a message event calls each listener as its owner when it unregisters or emits again', async () => {
+  const { host } = canvas();
+  await host.waitGlobalInitialized('Mvu');
+  const button = front(host, 1).child, other = front(host, 2).child;
+  const hidden = { seen: 0 };
+  hidden.window = hidden;
+  vm.createContext(hidden);
+  hidden.document = {
+    createElement: () => ({}),
+    head: { appendChild(script) { vm.runInContext(script.textContent, hidden); } },
+  };
+  host.document.createElement = () => ({
+    dataset: {}, style: { setProperty() {} }, setAttribute() {}, contentWindow: hidden,
+  });
+  host.document.body.appendChild = el => { if (el.onload) queueMicrotask(() => el.onload()); };
+  host.dsh.setScripts([{
+    key: 'card', id: 'script', name: 'card', owner: { scope: 'character', id: 'c' },
+    content: `
+      function remove() { window.seen++; eventRemoveListener('changed', remove); }
+      function clear() { window.seen++; eventClearListener(clear); }
+      eventOn('changed', remove); eventOn('changed', clear); eventOn('again', clear);
+    `,
+  }]);
+  await turn();
+  const seen = [];
+  host.eventOn('changed', function page() {
+    seen.push('page');
+    host.eventRemoveListener('changed', page);
+    other.eventEmitAndWait('inner');
+  });
+  button.eventOn('inner', function nested() {
+    seen.push('nested');
+    button.eventRemoveListener('inner', nested);
+  });
+  other.eventOn('changed', () => seen.push('other'));
+  await button.eventEmit('changed');
+  await button.eventEmit('changed');
+  await button.eventEmit('again');
+  assert.equal(hidden.seen, 2);
+  assert.deepEqual(seen, ['page', 'nested', 'other', 'other']);
+});
