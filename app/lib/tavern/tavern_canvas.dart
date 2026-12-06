@@ -154,7 +154,7 @@ String _inline(String text) {
   }
 
   var at = 0;
-  for (final span in tavernCodeSpans(text, preserveElement: (name) => name.contains('-') || _blockTag.hasMatch('<$name>'))) {
+  for (final span in tavernCodeSpans(text)) {
     prose(text.substring(at, span.start));
     out.write('<code>${_escape(tavernCodeText(text, span))}</code>');
     at = span.end;

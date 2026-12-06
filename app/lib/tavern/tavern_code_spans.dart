@@ -27,17 +27,18 @@ final _rawClosings = {
     name: RegExp('</$name\\s*>', caseSensitive: false),
 };
 
-bool _documentOrComponent(String name) => name == 'html' || name == 'head' || name == 'body' || name.startsWith('dsh-');
+bool _preservedBlock(String name) =>
+    name == 'html' || name == 'head' || name == 'body' || name.contains('-') || _htmlBlocks.contains(name);
 
 /// Mark tags and complete preserved elements. Keep starts in document order:
 /// matching end tags extend their opening range without an extra sort.
-List<_Range> _htmlRanges(String source, bool Function(String) preserve) {
+List<_Range> _htmlRanges(String source, bool Function(String) preserve, {bool citations = true}) {
   if (!source.contains('<')) return const [];
   final ranges = <_Range>[];
   final open = <String, List<int>>{};
   final unclosedRaw = <String>{};
   final firstTick = source.indexOf('`');
-  late final citedOpenings = _citedOpenings(source);
+  late final citedOpenings = citations ? _citedOpenings(source, preserve) : const <int>{};
   var pos = 0;
   while (pos < source.length) {
     final tag = _markup.allMatches(source, pos).firstOrNull;
@@ -97,7 +98,7 @@ List<RegExpMatch> _uncoveredRuns(String source, List<_Range> tags) {
 
 /// The closing run for each possible prose opener. HTML scanners consult it
 /// only when their own cursor is outside the preceding card.
-Map<int, int> tavernCodeRunEnds(String source) => _closingRuns(source, _proseRuns(source, _documentOrComponent));
+Map<int, int> tavernCodeRunEnds(String source) => _closingRuns(source, _proseRuns(source, _preservedBlock));
 
 Map<int, int> _closingRuns(String source, List<RegExpMatch> runs) {
   final next = <int, int>{};
@@ -144,16 +145,23 @@ const tavernVoidTags = {
   'wbr',
 };
 
-List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) preserveElement = _documentOrComponent}) {
+List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) preserveElement = _preservedBlock}) {
   if (!source.contains('`')) return const [];
   return _spans(source, _proseRuns(source, preserveElement));
 }
 
-List<TavernCodeSpan> _spans(String source, List<RegExpMatch> runs) {
+List<TavernCodeSpan> _spans(String source, List<RegExpMatch> runs, {List<_Range> elements = const []}) {
   late final closers = _closingRuns(source, runs);
   final spans = <TavernCodeSpan>[];
   var pos = 0;
+  var element = 0;
   for (final run in runs) {
+    // A completed HTML element encountered in prose owns its internal ticks.
+    // An opening tag already consumed by a code span belongs to that span.
+    while (element < elements.length && elements[element].start < run.start) {
+      final range = elements[element++];
+      if (range.start >= pos) pos = range.end;
+    }
     if (run.start < pos || source.codeUnitAt(run.start) == 10) continue;
     final start = tavernCodeStart(source, run.start);
     if (start == run.end) continue;
@@ -169,65 +177,59 @@ List<TavernCodeSpan> _spans(String source, List<RegExpMatch> runs) {
 /// with an HTML closing tag. The lexical pass treats attributes as indivisible
 /// but does not give a tag ownership of later Markdown. A lone quoted tag or
 /// an opening and closing mentioned in separate code spans are examples.
-Set<int> _citedOpenings(String source) {
+Set<int> _citedOpenings(String source, bool Function(String) preserve) {
   final tokens = _markup.allMatches(source).toList();
   final runs = _uncoveredRuns(source, [for (final tag in tokens) (start: tag.start, end: tag.end)]);
   final openings = <int>{};
   final candidates = <int>{};
   final closings = <int>{};
-  void inspect(Iterable<TavernCodeSpan> spans) {
-    var cursor = 0;
-    for (final code in spans) {
-      final bodyEnd = code.end - (code.contentStart - code.start);
-      while (cursor < tokens.length && tokens[cursor].start < code.contentStart) {
-        cursor++;
-      }
-      final first = cursor;
-      while (cursor < tokens.length && tokens[cursor].end <= bodyEnd) {
-        cursor++;
-      }
-      if (cursor == first) continue;
-      var left = tokens[first].start, right = tokens[cursor - 1].end;
-      while (left > code.contentStart && _codeSpace(source.codeUnitAt(left - 1))) {
-        left--;
-      }
-      while (right < bodyEnd && _codeSpace(source.codeUnitAt(right))) {
-        right++;
-      }
-      // An entire, balanced element belongs together. Only tags which would
-      // have to pair outside the citation can swallow independent prose.
-      final unmatched = <String, List<int>>{};
-      for (var j = first; j < cursor; j++) {
-        final tag = tokens[j];
-        final name = tag[2]?.toLowerCase();
-        if (name == null || tavernVoidTags.contains(name)) continue;
-        if (tag[1] == '/') {
-          final local = unmatched[name];
-          if (local != null && local.isNotEmpty) {
-            local.removeLast();
-          } else if (left == code.contentStart || right < bodyEnd) {
-            closings.add(tag.start);
-          }
-        } else if (!source.startsWith('/>', tag.end - 2)) {
-          (unmatched[name] ??= []).add(tag.start);
+  final elements = _htmlRanges(source, preserve, citations: false);
+  var cursor = 0;
+  for (final code in _spans(source, runs, elements: elements)) {
+    final bodyEnd = code.end - (code.contentStart - code.start);
+    while (cursor < tokens.length && tokens[cursor].start < code.contentStart) {
+      cursor++;
+    }
+    final first = cursor;
+    while (cursor < tokens.length && tokens[cursor].end <= bodyEnd) {
+      cursor++;
+    }
+    if (cursor == first) continue;
+    var left = tokens[first].start, right = tokens[cursor - 1].end;
+    while (left > code.contentStart && _codeSpace(source.codeUnitAt(left - 1))) {
+      left--;
+    }
+    while (right < bodyEnd && _codeSpace(source.codeUnitAt(right))) {
+      right++;
+    }
+    // An entire, balanced element belongs together. Only tags which would
+    // have to pair outside the citation can swallow independent prose.
+    final unmatched = <String, List<int>>{};
+    for (var j = first; j < cursor; j++) {
+      final tag = tokens[j];
+      final name = tag[2]?.toLowerCase();
+      if (name == null || tavernVoidTags.contains(name)) continue;
+      if (tag[1] == '/') {
+        final local = unmatched[name];
+        if (local != null && local.isNotEmpty) {
+          local.removeLast();
+        } else if (left == code.contentStart || right < bodyEnd) {
+          closings.add(tag.start);
         }
+      } else if (!source.startsWith('/>', tag.end - 2)) {
+        (unmatched[name] ??= []).add(tag.start);
       }
-      for (final tag in unmatched.entries) {
-        for (final start in tag.value) {
-          if (first + 1 == cursor && left == code.contentStart && right == bodyEnd) {
-            openings.add(start);
-          } else if (left > code.contentStart || right == bodyEnd) {
-            candidates.add(start);
-          }
+    }
+    for (final tag in unmatched.entries) {
+      for (final start in tag.value) {
+        if (first + 1 == cursor && left == code.contentStart && right == bodyEnd) {
+          openings.add(start);
+        } else if (left > code.contentStart || right == bodyEnd) {
+          candidates.add(start);
         }
       }
     }
   }
-
-  inspect(_spans(source, runs));
-  // A real document immediately before prose may contain an unmatched tick.
-  // Local pairs are independent of that earlier document's delimiter parity.
-  inspect(_localPairs(source, runs));
   if (candidates.isEmpty || closings.isEmpty) return openings;
   final pending = <String, List<int>>{};
   for (final tag in tokens) {
@@ -243,17 +245,6 @@ Set<int> _citedOpenings(String source) {
     }
   }
   return openings;
-}
-
-Iterable<TavernCodeSpan> _localPairs(String source, List<RegExpMatch> runs) sync* {
-  for (var i = 1; i < runs.length; i++) {
-    final left = runs[i - 1], right = runs[i];
-    if (source.codeUnitAt(left.start) == 10 || source.codeUnitAt(right.start) == 10) continue;
-    final start = tavernCodeStart(source, left.start);
-    if (left.end - start == right.end - right.start) {
-      yield (start: start, contentStart: left.end, end: right.end);
-    }
-  }
 }
 
 bool _codeSpace(int c) => c == 32 || c == 9 || c == 10 || c == 13;
@@ -291,10 +282,7 @@ const _htmlBlocks = {
 /// consuming a later paragraph or a real fence after the card.
 Iterable<Match> tavernProseFences(String source, {bool streaming = false}) sync* {
   if (!source.contains('```') && !source.contains('~~~')) return;
-  final tags = _htmlRanges(
-    source,
-    (name) => _documentOrComponent(name) || name.contains('-') || _htmlBlocks.contains(name),
-  );
+  final tags = _htmlRanges(source, _preservedBlock);
   final pattern = streaming ? tavernStreamFence : tavernFence;
   var pos = 0;
   var tag = 0;

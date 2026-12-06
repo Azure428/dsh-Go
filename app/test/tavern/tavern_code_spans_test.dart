@@ -223,4 +223,26 @@ void main() {
       expect(tavernComponentTagsOut('$example\n<dsh-item>实物</dsh-item>'), '$example\n实物');
     }
   });
+
+  test('backticks in a preserved block leave a later document visible', () {
+    const front = '<html><body>real</body></html>';
+    for (final tag in ['div', 'section', 'panel-card']) {
+      for (final ticks in ['`', '``']) {
+        final input = '<$tag>author $ticks</$tag>\n$front\nend $ticks';
+        final rendered = html.parseFragment(tavernStoryHtml(input));
+        expect(rendered.querySelectorAll('template').map((e) => e.text), [front]);
+        expect(rendered.querySelector(tag)?.text, 'author $ticks');
+      }
+    }
+  });
+
+  test('two real prose spans do not make the HTML between them a citation', () {
+    for (final ticks in ['`', '``']) {
+      final raw = '<div>raw ${ticks}x$ticks tail</div>';
+      final input = '${ticks}a$ticks prose $raw prose ${ticks}b$ticks';
+      final rendered = html.parseFragment(tavernStoryHtml(input));
+      expect(rendered.querySelectorAll('code').map((e) => e.text), ['a', 'b']);
+      expect(rendered.querySelector('div')?.outerHtml, raw);
+    }
+  });
 }
