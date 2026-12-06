@@ -5,6 +5,8 @@
 // draws them as Web Components. A dsh- tag of a kind not drawn here reads as
 // its text, as SillyTavern shows an unknown tag.
 
+import 'tavern_code_spans.dart';
+
 /// The components drawn here.
 enum TavernComponentKind { letter, item, clue, phone, roll, notice, game }
 
@@ -72,7 +74,19 @@ List<Object> tavernSplitComponents(String text) {
   final pieces = <Object>[];
   final buffer = StringBuffer();
   var at = 0;
-  for (final m in _tag.allMatches(text)) {
+  var pos = 0;
+  List<TavernCodeSpan>? spans;
+  var span = 0;
+  while (pos < text.length) {
+    final m = _tag.allMatches(text, pos).firstOrNull;
+    if (m == null) break;
+    final code = spans ??= tavernCodeSpans(text);
+    while (span < code.length && m.start >= code[span].end) span++;
+    if (span < code.length && m.start >= code[span].start) {
+      pos = code[span].end;
+      continue;
+    }
+    pos = m.end;
     buffer.write(text.substring(at, m.start));
     at = m.end;
     final kind = _kindOf(m[1]!);
