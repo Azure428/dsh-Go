@@ -15,6 +15,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../chat/support/harness.dart';
@@ -26,6 +27,21 @@ class _Settings extends TavernSettingsController {
 }
 
 class _UnavailablePlatform extends WebViewPlatform {}
+
+class _AudioStore extends InMemorySharedPreferencesStore {
+  _AudioStore() : super.empty();
+
+  var refuse = false;
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (refuse) {
+      refuse = false;
+      return false;
+    }
+    return super.setValue(type, key, value);
+  }
+}
 
 const _saved = {
   'bgm': {
@@ -71,6 +87,108 @@ Future<Map<String, dynamic>> _players(WidgetTester tester, {String? restore, Str
 }
 
 void main() {
+  test('a refused page edit remains ordered with later saves from both canvases', () async {
+    final store = _AudioStore();
+    SharedPreferences.setMockInitialValues({});
+    SharedPreferencesStorePlatform.instance = store;
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final audio = container.read(tavernCanvasAudioProvider('room').notifier);
+    await audio.save(_saved);
+    const forest = {
+      'channel': 'bgm',
+      'append': [
+        {'title': 'Forest', 'url': 'forest.ogg'},
+      ],
+    };
+    const birds = {
+      'channel': 'ambient',
+      'append': [
+        {'title': 'Birds', 'url': 'birds.ogg'},
+      ],
+    };
+    store.refuse = true;
+    await expectLater(audio.save(forest), throwsStateError);
+    final unchanged = await tavernLoadAudio('room');
+    expect((unchanged['bgm'] as Map)['list'], hasLength(1));
+    await audio.save(birds);
+    await audio.save({
+      'channel': 'bgm',
+      'settings': {'volume': 40},
+    });
+    final restored = await tavernLoadAudio('room');
+    expect((restored['bgm'] as Map)['list'], hasLength(2));
+    expect((restored['ambient'] as Map)['list'], hasLength(2));
+    expect((restored['bgm'] as Map)['settings'], containsPair('volume', 40));
+    store.refuse = true;
+    await expectLater(
+      audio.save({
+        'channel': 'bgm',
+        'append': [
+          {'url': 'lake.ogg'},
+        ],
+      }),
+      throwsStateError,
+    );
+    await audio.save({'channel': 'bgm', 'list': []});
+    expect((await tavernLoadAudio('room'))['bgm'], containsPair('list', isEmpty));
+  });
+
+  test('a return restore reports failure and the same owner sends each unsent command once', () async {
+    SharedPreferences.setMockInitialValues({});
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final audio = container.read(tavernCanvasAudioProvider('room').notifier);
+    final attempts = <Completer<void>>[];
+    final reported = <FlutterErrorDetails>[];
+    final onError = FlutterError.onError;
+    FlutterError.onError = reported.add;
+    addTearDown(() => FlutterError.onError = onError);
+    final sent = <int>[];
+    Future<void> first(Map<String, Object?> command) async {
+      final volume = (command['settings'] as Map)['volume'] as int;
+      sent.add(volume);
+      if (volume == 50) throw StateError('bridge failed after delivery');
+    }
+
+    Future<void> second(Map<String, Object?> command) async {}
+    audio.attach(
+      first,
+      restore: (_) {
+        final attempt = Completer<void>();
+        attempts.add(attempt);
+        return attempt.future;
+      },
+    );
+    audio.attach(second);
+    audio.detach(second);
+    await Future<void>.delayed(Duration.zero);
+    final older = audio.settle('bgm', {'volume': 40});
+    attempts.single.completeError(StateError('return failed'));
+    await Future<void>.delayed(Duration.zero);
+    expect(reported.single.exceptionAsString(), contains('return failed'));
+    expect(attempts, hasLength(1));
+    expect(sent, isEmpty);
+    final newer = audio.settle('bgm', {'volume': 50});
+    await Future<void>.delayed(Duration.zero);
+    attempts.last.complete();
+    await Future.wait([older, newer]);
+    await audio.settle('bgm', {'volume': 60});
+    expect(sent, [40, 50, 60]);
+    expect(reported.last.exceptionAsString(), contains('after delivery'));
+    audio.attach(second);
+    audio.detach(second);
+    await Future<void>.delayed(Duration.zero);
+    final abandoned = audio.settle('bgm', {'volume': 70});
+    audio.attach(second);
+    audio.detach(second);
+    attempts[2].complete();
+    await Future<void>.delayed(Duration.zero);
+    attempts.last.complete();
+    await abandoned;
+    expect(sent, [40, 50, 60]);
+  });
+
   testWidgets('the audio panel follows the top canvas and returns to the covered player on pop', (tester) async {
     final oldWeb = WebViewPlatform.instance;
     final web = FakeWebViewPlatform();
@@ -175,6 +293,7 @@ void main() {
     };
     navigator.pop();
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isA<StateError>());
     expect(title(), 'Latest from first');
     final during = await tavernLoadAudio(chat);
     expect((during['bgm'] as Map)['settings'], containsPair('volume', 37));

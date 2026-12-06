@@ -5,7 +5,8 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -51,6 +52,9 @@ Map<String, Object?> _readAudio(SharedPreferences prefs, String chatId) {
 }
 
 final _audioWrites = <String, Future<void>>{};
+// A page has already applied these edits to its player. Keep just the edits,
+// so the next confirmed write can rebase them on the latest stored chat.
+final _unsavedEdits = <String, List<Map>>{};
 
 /// What [chatId]'s players were left at; nothing when never set, or unreadable.
 Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
@@ -106,40 +110,30 @@ Map<String, Object?> _applyAudioChange(Map<String, Object?> saved, Map change, S
 
 /// Saves page edits in arrival order per chat. Earlier pages and backups
 /// can still submit the full two-player state.
-Future<void> tavernSaveAudio(String chatId, Object? state) {
+Future<void> tavernSaveAudio(String chatId, Object? state) => _saveAudio(chatId, state, retainOnFailure: false);
+
+Future<void> _saveAudio(String chatId, Object? state, {required bool retainOnFailure}) {
   final previous = _audioWrites[chatId];
   final write = () async {
     if (previous != null) await previous.catchError((_) {});
-    final prefs = await SharedPreferences.getInstance();
-    final Map<String, Object?> saved;
-    if (state is Map && state.containsKey('channel')) {
-      final type = state['channel'];
-      if (type is! String || !tavernAudioChannels.contains(type)) return;
-      saved = _applyAudioChange(_readAudio(prefs, chatId), state, type);
-    } else {
-      saved = tavernAudioState(state);
-    }
-    final key = _key(chatId);
-    final prior = prefs.get(key);
-    final encoded = jsonEncode(saved);
-    if (prior == encoded) return;
+    final delta = state is Map && state.containsKey('channel') ? state : null;
+    if (delta != null && !tavernAudioChannels.contains(delta['channel'])) return;
     try {
-      if (!await prefs.setString(key, encoded)) throw StateError('Audio preferences were not saved');
-    } on Object {
-      // Legacy SharedPreferences updates its cache before the platform replies.
-      // Restore this key before handing the next edit its input snapshot.
-      try {
-        await switch (prior) {
-          String v => prefs.setString(key, v),
-          bool v => prefs.setBool(key, v),
-          int v => prefs.setInt(key, v),
-          double v => prefs.setDouble(key, v),
-          List v when v.every((item) => item is String) => prefs.setStringList(key, v.cast<String>()),
-          _ => prefs.remove(key),
-        };
-      } on Object {
-        // The synchronous cache has the prior value even if storage stays unavailable.
+      final prefs = await SharedPreferences.getInstance();
+      final Map<String, Object?> saved;
+      if (delta == null) {
+        saved = tavernAudioState(state);
+      } else {
+        var current = _readAudio(prefs, chatId);
+        for (final edit in _unsavedEdits[chatId] ?? const <Map>[]) {
+          current = _applyAudioChange(current, edit, edit['channel'] as String);
+        }
+        saved = _applyAudioChange(current, delta, delta['channel'] as String);
       }
+      await _writeAudio(prefs, chatId, saved);
+      _unsavedEdits.remove(chatId);
+    } on Object {
+      if (retainOnFailure && delta != null) (_unsavedEdits[chatId] ??= []).add(delta);
       rethrow;
     }
   }();
@@ -147,6 +141,32 @@ Future<void> tavernSaveAudio(String chatId, Object? state) {
   return write.whenComplete(() {
     if (identical(_audioWrites[chatId], write)) _audioWrites.remove(chatId);
   });
+}
+
+Future<void> _writeAudio(SharedPreferences prefs, String chatId, Map<String, Object?> saved) async {
+  final key = _key(chatId);
+  final prior = prefs.get(key);
+  final encoded = jsonEncode(saved);
+  if (prior == encoded) return;
+  try {
+    if (!await prefs.setString(key, encoded)) throw StateError('Audio preferences were not saved');
+  } on Object {
+    // Legacy SharedPreferences updates its cache before the platform replies.
+    // Restore this key before handing the next edit its input snapshot.
+    try {
+      await switch (prior) {
+        String v => prefs.setString(key, v),
+        bool v => prefs.setBool(key, v),
+        int v => prefs.setInt(key, v),
+        double v => prefs.setDouble(key, v),
+        List v when v.every((item) => item is String) => prefs.setStringList(key, v.cast<String>()),
+        _ => prefs.remove(key),
+      };
+    } on Object {
+      // The synchronous cache has the prior value even if storage stays unavailable.
+    }
+    rethrow;
+  }
 }
 
 /// One of a page's players as the page last said it was: the track it is on
@@ -220,6 +240,16 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   var _owner = 0, _revision = 0;
   var _needsRestore = false;
   Future<void>? _restoring;
+  final _waiting = <({Map<String, Object?> command, Completer<void> done})>[];
+
+  void _changeOwner() {
+    _owner++;
+    _restoring = null;
+    for (final entry in _waiting) {
+      entry.done.complete();
+    }
+    _waiting.clear();
+  }
 
   @override
   Map<String, TavernAudioNow> build() => const {};
@@ -231,9 +261,8 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
     final last = _pages.remove(send) ?? (_send == null ? state : const <String, TavernAudioNow>{});
     _pages[send] = last;
     _send = send;
-    _owner++;
+    _changeOwner();
     _needsRestore = false;
-    _restoring = null;
     if (identical(last, state)) return;
     // A page attaches in initState, while the widget tree is building.
     scheduleMicrotask(() {
@@ -248,10 +277,9 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
     if (_send != send) return;
     _send = _pages.keys.lastOrNull;
     _publish(_pages[_send] ?? const {});
-    _owner++;
-    _restoring = null;
+    _changeOwner();
     _needsRestore = _restore.containsKey(_send);
-    if (_needsRestore) unawaited(_restorePage().catchError((_) {}));
+    if (_needsRestore) unawaited(_restorePage());
   }
 
   /// The page's current players. Covered pages keep their own readout for
@@ -274,26 +302,34 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   /// Let a returning page read the result of earlier page saves.
   Future<void> save(Object? value) {
     _revision++;
-    return tavernSaveAudio(chatId, value);
+    return _saveAudio(chatId, value, retainOnFailure: true);
   }
 
   Future<void> _restorePage() {
     final pending = _restoring;
     if (pending != null) return pending;
     final owner = _owner, restore = _restore[_send]!;
-    final operation = () async {
-      while (owner == _owner) {
-        final revision = _revision;
-        final saved = await _loadSavedAudio(chatId);
-        if (owner != _owner) return;
-        if (revision != _revision) continue;
-        await restore(saved);
-        if (owner == _owner && revision == _revision) {
-          _needsRestore = false;
-          return;
-        }
-      }
-    }();
+    final operation =
+        () async {
+          while (owner == _owner) {
+            final revision = _revision;
+            final saved = await _loadSavedAudio(chatId);
+            if (owner != _owner) return;
+            if (revision != _revision) continue;
+            await restore(saved);
+            if (owner == _owner && revision == _revision) {
+              _needsRestore = false;
+              final waiting = _waiting.toList();
+              _waiting.clear();
+              for (final entry in waiting) {
+                entry.done.complete(_sendIfCurrent(owner, entry.command));
+              }
+              return;
+            }
+          }
+        }().catchError((Object error, StackTrace stack) {
+          if (owner == _owner) _report(error, stack, 'restoring the returning audio player');
+        });
     _restoring = operation;
     return operation.whenComplete(() {
       if (identical(_restoring, operation)) _restoring = null;
@@ -315,14 +351,33 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   /// Changes [type]'s settings as a script would (kept with the chat).
   Future<void> settle(String type, Map<String, Object?> settings) => _command({'type': type, 'settings': settings});
 
-  Future<void> _command(Map<String, Object?> command) async {
+  Future<void> _command(Map<String, Object?> command) {
+    if (!_needsRestore) return _sendIfCurrent(_owner, command);
+    final done = Completer<void>();
+    _waiting.add((command: command, done: done));
+    unawaited(_restorePage());
+    return done.future;
+  }
+
+  Future<void> _sendIfCurrent(int owner, Map<String, Object?> command) async {
+    if (owner != _owner) return;
     try {
-      final owner = _owner;
-      if (_needsRestore) await _restorePage();
-      if (owner == _owner) await _send?.call(command);
-    } on Object {
-      // The page went: nothing to tell.
+      await _send?.call(command);
+    } on Object catch (error, stack) {
+      // A native error can arrive after delivery. Never replay a sent command.
+      if (owner == _owner) _report(error, stack, 'sending an audio command');
     }
+  }
+
+  void _report(Object error, StackTrace stack, String action) {
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: error,
+        stack: stack,
+        library: 'tavern canvas audio',
+        context: ErrorDescription(action),
+      ),
+    );
   }
 }
 

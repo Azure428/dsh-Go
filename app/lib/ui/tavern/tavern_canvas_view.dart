@@ -441,7 +441,11 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         }
       case 'audio':
         if (widget.calls?.chatId case final chat?) {
-          unawaited(ref.read(tavernCanvasAudioProvider(chat).notifier).save(data['state']).catchError((_) {}));
+          unawaited(
+            ref.read(tavernCanvasAudioProvider(chat).notifier).save(data['state']).catchError((Object error) {
+              debugPrint('tavern: canvas audio save failed (${error.runtimeType})');
+            }),
+          );
         }
       case 'audioNow':
         _audio?.report(data['now'], source: _sendAudio);
