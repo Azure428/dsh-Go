@@ -321,7 +321,9 @@ void main() {
       words: const {
         0: (name: '沈鹿笙', role: 'assistant', hidden: false, message: '开场', data: {}),
         1: (name: '阿青', role: 'user', hidden: false, message: '不在', data: {}),
-        4: (name: '阿青', role: 'user', hidden: false, message: '最新', data: {'n': 1}),
+        2: (name: '沈鹿笙', role: 'assistant', hidden: false, message: '她坐下。', data: {}),
+        3: (name: '沈鹿笙', role: 'assistant', hidden: true, message: '隐藏的回复', data: {}),
+        4: (name: '阿青', role: 'user', hidden: true, message: '最新', data: {'n': 1}),
       },
       chat: const {'chat': 3},
       global: const {'g': 1},
