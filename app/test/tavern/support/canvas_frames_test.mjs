@@ -186,10 +186,15 @@ test('replacing a script under the same key cancels only that instance’s globa
   assert.equal(children.length, 1);
   const watch = (child, n, name) => vm.runInContext(
     `Promise.all([waitGlobalInitialized, TavernHelper.waitGlobalInitialized, dsh.scripts.waitGlobalInitialized]
-      .map((wait) => wait(${JSON.stringify(name)}).then(v => v, error => error.code)))`,
+      .map((wait) => Promise.resolve(${JSON.stringify(name)}).then(wait).then(v => v, error => error.code)))`,
     child, { filename: 'dsh-script-' + n + '.js' },
   );
+  children[0].TavernHelper.cardProperty = 7;
+  assert.equal(host.TavernHelper.cardProperty, 7);
+  host.dsh.scripts.anotherProperty = 8;
+  assert.equal(children[0].dsh.scripts.anotherProperty, 8);
   const old = watch(children[0], 0, 'LaterScriptConfig');
+  await turn();
   host.dsh.setScripts([script('second')]);
   await turn();
   assert.equal(children.length, 2);
@@ -197,4 +202,5 @@ test('replacing a script under the same key cancels only that instance’s globa
   host.initializeGlobal('LaterScriptConfig', 'fresh');
   assert.deepEqual(Array.from(await old), ['noContext', 'noContext', 'noContext']);
   assert.deepEqual(Array.from(await next), ['fresh', 'fresh', 'fresh']);
+  assert.deepEqual(Array.from(await watch(children[0], 0, 'LaterScriptConfig')), ['noContext', 'noContext', 'noContext']);
 });
