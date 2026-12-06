@@ -48,7 +48,9 @@ function canvas({ rowHeight = 50, initialHeights = {}, unpainted } = {}) {
   const observed = new Set(), samples = new Map();
   const posted = [], events = new EventTarget(), timers = new Map();
   let layouts = 0, nextTimer = 0;
-  const heights = new Map(), observers = new Set();
+  const heights = new Map(), observers = new Set(), frontFrames = [];
+  const query = chat.querySelectorAll.bind(chat);
+  chat.querySelectorAll = selector => selector === 'iframe[data-dsh-message]' ? frontFrames : query(selector);
   const height = el => {
     if (el.dataset.node !== unpainted?.node) return heights.get(el) ?? initialHeights[el.dataset.node] ?? rowHeight;
     return el.classList.contains('dsh-off') && el.style.contentVisibility !== 'visible' ? 160 : unpainted.height;
@@ -125,14 +127,24 @@ function canvas({ rowHeight = 50, initialHeights = {}, unpainted } = {}) {
       const inner = Object.assign(new EventTarget(), {
         document: doc, frameElement: frame, scrollY: 0, requestAnimationFrame: fn => fn(),
       });
+      frame.contentDocument = doc;
+      frame.contentWindow = inner;
+      frontFrames.push(frame);
       w.dsh.openFront(inner);
-      return size => {
+      const resize = size => {
         const y = w.scrollY;
         doc.body.scrollHeight = size;
         inner.dispatchEvent(new Event('load')); // Runs the embedded document's real fit().
         if (w.scrollY !== y) events.dispatchEvent(new Event('scroll'));
         notifySize(row);
       };
+      resize.input = name => inner.dispatchEvent(new Event(name));
+      resize.close = () => {
+        frontFrames.splice(frontFrames.indexOf(frame), 1);
+        frame.isConnected = false;
+        inner.dispatchEvent(new Event('pagehide'));
+      };
+      return resize;
     },
     flush() { const work = [...timers.values()]; timers.clear(); work.forEach(f => f()); },
   };
@@ -300,4 +312,54 @@ test('redrawing the same floor hands the pending restore to its replacement', as
   late();
   assert.equal(c.waiting, 0);
   assert.equal(fresh.getBoundingClientRect().top, -800);
+});
+
+test('input in a mounted or newly opened front takes over pending reading recovery', () => {
+  const rows = ['r0', 'r1', 'r2'].map((node, mesid) => ({ ...fixture.expected[0][0], node, mesid }));
+  for (const existing of [false, true]) for (const input of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+    const c = canvas({ initialHeights: { r0: 1000, r1: 180, r2: 160 } });
+    c.w.innerHeight = 600;
+    c.render(rows);
+    const row = c.chat.children[1];
+    let front = existing ? c.openFront(row) : null;
+    c.render(rows, { node: 'r1', top: -800 });
+    if (!front) front = c.openFront(row);
+    assert.equal(c.waiting, 1);
+    front.input(input);
+    assert.equal(c.waiting, 0, input + ' in a separate browsing context');
+    c.w.scrollTo({ top: 43 });
+    front(1600);
+    assert.equal(c.w.scrollY, 43);
+  }
+});
+
+test('retired front input leaves the current restore with its live browsing context', () => {
+  const rows = ['r0', 'r1', 'r2'].map((node, mesid) => ({ ...fixture.expected[0][0], node, mesid }));
+  const c = canvas({ initialHeights: { r0: 1000, r1: 180, r2: 160 } });
+  c.w.innerHeight = 600;
+  c.render(rows, { node: 'r1', top: -800 });
+  const row = c.chat.children[1], retired = c.openFront(row), current = c.openFront(row);
+  retired.close();
+  retired.input('wheel');
+  assert.equal(c.waiting, 1);
+  current.input('keydown');
+  assert.equal(c.waiting, 0);
+});
+
+test('display reconciliation transfers the pending offset only to the same node', () => {
+  const rows = ['r0', 'r1', 'r2'].map((node, mesid) => ({ ...fixture.expected[0][0], node, mesid }));
+  for (const keep of [true, false]) {
+    const c = canvas({ initialHeights: { r0: 1000, r1: 180, r2: 160 } });
+    c.w.innerHeight = 600;
+    c.render(rows, { node: 'r1', top: -800 });
+    const old = c.chat.children[1], late = c.queuedHeight();
+    c.render([rows[0], { ...rows[1], node: keep ? 'r1' : 'other', html: '<p>display changed</p>' }, rows[2]]);
+    const fresh = c.chat.children[1];
+    assert.notEqual(old, fresh);
+    assert.equal(c.waiting, keep ? 1 : 0);
+    c.resize(fresh, 1600);
+    late();
+    assert.equal(c.waiting, 0);
+    if (keep) assert.equal(fresh.getBoundingClientRect().top, -800);
+  }
 });

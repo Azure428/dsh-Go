@@ -480,10 +480,23 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
       clearTimeout(readingTimer);readingTimer=null;stopReadingWait();
     });
   }
+  var readingViews=new Set(),readingEvents=['wheel','touchstart','pointerdown','keydown'];
+  function watchReadingInput(view){
+    if(!waitingForHeight||!view||readingViews.has(view))return;
+    readingViews.add(view);
+    readingEvents.forEach(function(name){view.addEventListener(name,readingInput,{capture:true,passive:true});});
+    if(view!==window)view.addEventListener('pagehide',readingViewGone);
+  }
+  function readingViewGone(e){unwatchReadingInput(e.currentTarget);}
+  function unwatchReadingInput(view){
+    if(!readingViews.delete(view))return;
+    readingEvents.forEach(function(name){view.removeEventListener(name,readingInput,{capture:true});});
+    if(view!==window)view.removeEventListener('pagehide',readingViewGone);
+  }
   function stopReadingWait(){
     if(!waitingForHeight)return;
     waitingForHeight.observer.disconnect();waitingForHeight=null;
-    ['wheel','touchstart','pointerdown','keydown'].forEach(function(name){window.removeEventListener(name,readingInput,true);});
+    readingViews.forEach(unwatchReadingInput);
   }
   function readingInput(){stopReadingWait();reportReading();}
   function recoverReading(row,top){
@@ -515,8 +528,9 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
       if(place(false)){stopReadingWait();reportReading();}else remember();
     });
     remember();observer.observe(row);observer.observe(chat);
-    ['wheel','touchstart','pointerdown','keydown'].forEach(function(name){
-      window.addEventListener(name,readingInput,{capture:true,passive:true});
+    watchReadingInput(window);
+    chat.querySelectorAll('iframe[data-dsh-message]').forEach(function(f){
+      if(f.contentDocument)watchReadingInput(f.contentWindow);
     });
   }
   function sameMessage(a,b){return a===b||(a&&a.name===b.name&&a.user===b.user&&a.system===b.system&&a.html===b.html);}
@@ -614,7 +628,13 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
         next=c.nextElementSibling;
         var e=wanted.get(c.dataset.node);
         if(e&&sameMessage(c._dsh,e))kept[c.dataset.node]=c;
-        else{if(waitingForHeight&&waitingForHeight.row===c)stopReadingWait();sight.unwatch(c);releaseFronts(c);c.remove();}
+        else{
+          if(waitingForHeight&&waitingForHeight.row===c){
+            if(e&&!resume)resume={node:e.node,top:readingTop};
+            stopReadingWait();
+          }
+          sight.unwatch(c);releaseFronts(c);c.remove();
+        }
       }
       for(var i=0;i<list.length;i++){
         var e=list[i],m=kept[e.node||''];

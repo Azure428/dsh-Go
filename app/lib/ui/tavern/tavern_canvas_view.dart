@@ -332,7 +332,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         [
           controller.setJavaScriptMode(JavaScriptMode.unrestricted),
           controller.setBackgroundColor(Colors.transparent),
-          controller.addJavaScriptChannel('DshTavern', onMessageReceived: (m) => _onMessage(m.message)),
+          controller.addJavaScriptChannel('DshTavern', onMessageReceived: (m) => _onMessage(controller, m.message)),
           controller.setNavigationDelegate(NavigationDelegate(onNavigationRequest: _onNavigation)),
           // A card's music starts when its script says, as in a browser tab
           // the page is already playing in.
@@ -368,7 +368,8 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   static final _random = Random.secure();
   static String _nonce() => List.generate(16, (_) => _random.nextInt(36).toRadixString(36)).join();
 
-  void _onMessage(String message) {
+  void _onMessage(WebViewController controller, String message) {
+    if (!mounted || !identical(controller, _controller)) return;
     final Object? data;
     try {
       data = jsonDecode(message);
@@ -376,7 +377,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       return;
     }
     // A page since replaced says nothing more (its ready, its answers).
-    if (data is! Map || !mounted || data['page'] != _document) return;
+    if (data is! Map || data['page'] != _document) return;
     switch (data['type']) {
       case 'ready':
         _ready = true;
@@ -527,6 +528,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     final json = tavernCanvasUpdate(previous, entries);
     if (json == null) return;
     final document = _document;
+    bool current() => mounted && document == _document && identical(controller, _controller);
     _rendering = true;
     _streamSent = null;
     try {
@@ -535,15 +537,15 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       final applied = await controller.runJavaScriptReturningResult(
         '!!window.dsh&&dsh.page===$document&&(dsh.render($json$position),true)',
       );
-      if (!mounted || document != _document) return;
+      if (!current()) return;
       _rendered = tavernCanvasAcknowledged(applied) ? entries : null;
       if (_rendered != null && entries.isNotEmpty) _resumeReading = null;
     } catch (_) {
-      if (!mounted || document != _document) return;
+      if (!current()) return;
       // The page may have applied part of a draw. Recover with a full list.
       _rendered = null;
     } finally {
-      if (mounted && document == _document) {
+      if (current()) {
         _rendering = false;
         if (!identical(entries, widget.entries) || (previous != null && _rendered == null)) {
           unawaited(_render());
