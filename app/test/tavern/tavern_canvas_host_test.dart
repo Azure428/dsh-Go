@@ -36,6 +36,18 @@ void main() {
     expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
   });
 
+  test('inline message owners are released when rows leave the canvas (under Node)', () async {
+    final dir = Directory.systemTemp.createTempSync('dsh-canvas-owner-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final file = File('${dir.path}/canvas.html')..writeAsStringSync(_canvas());
+    final result = await Process.run(
+      'node',
+      ['--test', 'test/tavern/support/canvas_message_owner_test.mjs'],
+      environment: {'DSH_OWNER_PAGE': file.path},
+    );
+    expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
+  });
+
   test("on the canvas: after the helpers, the preset delivered through it, ST's places made by the first script", () {
     final page = _canvas();
     expect(page, contains(tavernCanvasHostJs));

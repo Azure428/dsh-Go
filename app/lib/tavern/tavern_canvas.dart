@@ -343,13 +343,25 @@ $preload
   // its message (sourceURL dsh-mes-<n>.js), so whatever it defines can tell
   // which message it belongs to from the stack, however late it runs: in a
   // timer, a handler, after an await.
-  var marks=[];
-  function mark(m){return marks.push(typeof WeakRef==='function'?new WeakRef(m):{deref:function(){return m;}})-1;}
+  var nextMark=0,marks=new Map();
+  var weakMarks=typeof WeakRef==='function';
+  function mark(m){
+    m._dshMark=++nextMark;
+    marks.set(m._dshMark,weakMarks?new WeakRef(m):true);
+  }
+  function marked(id){
+    var ref=marks.get(id);if(!ref)return null;
+    if(weakMarks)return ref.deref();
+    // Only adopted script rows have entries. Older WebViews can locate such
+    // a row in the live chat without holding its DOM through a closure.
+    for(var m=chat.firstElementChild;m;m=m.nextElementSibling)if(m._dshMark===id)return m;
+    return null;
+  }
   function runIn(els){
     els.forEach(function(m){
       [].slice.call(m.querySelectorAll('script')).forEach(function(old){
         running=running.then(function(){return new Promise(function(done){
-          if(!m.isConnected||!old.parentNode||inert(old)){done();return;}
+          if(!marks.has(m._dshMark)||!m.isConnected||!old.parentNode||inert(old)){done();return;}
           // MagVarUpdate is built in (Mvu): not fetched.
           if(isMvuSrc(old.getAttribute('src'))){old.remove();done();return;}
           var s=document.createElement('script');
@@ -359,9 +371,9 @@ $preload
           var gone=function(){s.remove();};
           if(old.hasAttribute('src')){s.async=false;s.onload=s.onerror=function(){gone();done();};old.parentNode.replaceChild(s,old);}
           else if((s.getAttribute('type')||'').trim().toLowerCase()==='module'){
-            s.text=withoutMvuImport(old.text)+'\\n//# sourceURL=dsh-mes-'+mark(m)+'.js';s.onload=s.onerror=gone;old.parentNode.replaceChild(s,old);done();
+            s.text=withoutMvuImport(old.text)+'\\n//# sourceURL=dsh-mes-'+m._dshMark+'.js';s.onload=s.onerror=gone;old.parentNode.replaceChild(s,old);done();
           }
-          else{s.text=old.text+'\\n//# sourceURL=dsh-mes-'+mark(m)+'.js';old.parentNode.replaceChild(s,old);gone();done();}
+          else{s.text=old.text+'\\n//# sourceURL=dsh-mes-'+m._dshMark+'.js';old.parentNode.replaceChild(s,old);gone();done();}
         });});
       });
     });
@@ -440,17 +452,24 @@ ${lowPower ? tavernCalmJs : ''}
       var replied=writing;writing=false;
       // A message drawn as it was is kept, not drawn again: its HTML (and
       // anything a card put in it) stays as it is.
-      var kept={},fresh=[];
-      for(var c=chat.firstElementChild;c;c=c.nextElementSibling){if(c.dataset.node)kept[c.dataset.node]=c;}
+      var kept={},fresh=[],keptMarks=new Map();
+      for(var c=chat.firstElementChild;c;c=c.nextElementSibling){
+        if(c.dataset.node&&(!c._dshMark||marks.has(c._dshMark)))kept[c.dataset.node]=c;
+      }
       for(var i=0;i<list.length;i++){
         var e=list[i],key=sig(e),m=kept[e.node||''];
-        if(m&&m._dsh===key){delete kept[e.node];m.setAttribute('mesid',String(e.mesid));}
+        if(m&&m._dsh===key){
+          delete kept[e.node];m.setAttribute('mesid',String(e.mesid));
+          if(m._dshMark)keptMarks.set(m._dshMark,marks.get(m._dshMark));
+        }
         else{m=mes(e);m._dsh=key;fresh.push(m);}
         // Only the latest are always drawn; the rest while in sight.
         sight.watch(m,i>=list.length-$tavernCanvasTail);
         var at=chat.children[i];
         if(at!==m)chat.insertBefore(m,at||null);
       }
+      // This also retires rows a card removed before reconciliation.
+      marks=keptMarks;
       while(chat.children.length>list.length){sight.unwatch(chat.lastElementChild);chat.lastElementChild.remove();}
       fresh.forEach(dshScope);
       if(lowPower)dshCalm();
@@ -460,6 +479,7 @@ ${lowPower ? tavernCalmJs : ''}
       // snapshot for their getters (or has been told it cannot).
       var scripted=fresh.filter(function(m){return m.querySelector('script');});
       if(runScripts&&scripted.length){
+        scripted.forEach(mark);
         // One the page's copy has not got yet (just written, its delivery
         // still on the way) is read afresh first, so its scripts find it.
         if(loaded&&scripted.some(function(m){return floorOf(m.dataset.node)<0;}))reload();
@@ -759,11 +779,11 @@ ${lowPower ? tavernCalmJs : ''}
         }
         return Promise.resolve();
       }
-      m.parentNode.replaceChild(fresh,m);
+      m.parentNode.replaceChild(fresh,m);marks.delete(m._dshMark);
       sight.unwatch(m);fresh._dshIn=m._dshIn;sight.watch(fresh,m._dshTail);
       dshScope(fresh);
       if(lowPower)dshCalm(fresh);
-      if(runScripts&&fresh.querySelector('script')){var go=function(){runIn([fresh]);};return dsh.scripts.ready().then(go,go);}
+      if(runScripts&&fresh.querySelector('script')){mark(fresh);var go=function(){runIn([fresh]);};return dsh.scripts.ready().then(go,go);}
       return Promise.resolve();
     });
   }
@@ -1061,8 +1081,9 @@ ${lowPower ? tavernCalmJs : ''}
   function callerMessage(){
     var limit=Error.stackTraceLimit;Error.stackTraceLimit=200;
     var stack=String(new Error().stack||'');Error.stackTraceLimit=limit;
-    var k=/dsh-mes-(\\d+)\\.js/.exec(stack),m=k&&marks[+k[1]]?marks[+k[1]].deref():null;
-    if(!m&&document.currentScript)m=owner(document.currentScript);
+    var k=/dsh-mes-(\\d+)\\.js/.exec(stack),m=k?marked(+k[1]):null;
+    if(k)return m&&m.isConnected&&m.dataset.node?m:null;
+    if(document.currentScript)m=owner(document.currentScript);
     if(!m&&window.event&&window.event.target)m=owner(window.event.target);
     return m&&m.isConnected&&m.dataset.node?m:null;
   }
