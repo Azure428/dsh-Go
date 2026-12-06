@@ -119,4 +119,40 @@ void main() {
     expect(live.querySelector('dsh-item'), isNull);
     expect(live.text, '示例 <dsh-item name="叶">枝</dsh-item> 真 外 末');
   });
+  test('a card owns its internal backticks and an example can wrap the whole card', () {
+    for (final internal in ['<script>let x = `字`;</script>', '<i title="`">正文</i>', '正文只有 `']) {
+      final front = '<html><body>卡 $internal</body></html>';
+      final ordinary = '分隔符 `.\n$front\n尾。';
+      final settled = html.parseFragment(tavernStoryHtml(ordinary));
+      expect(settled.querySelector('template')?.text, front);
+      expect(settled.querySelector('code'), isNull);
+      final draft = html.parseFragment(tavernStoryHtml(ordinary, streaming: true));
+      expect(draft.text, contains('分隔符 `.'));
+      expect(draft.text, isNot(contains('卡')));
+      for (final streaming in [false, true]) {
+        final quoted = html.parseFragment(tavernStoryHtml('示例 `$front` 完。', streaming: streaming));
+        expect(quoted.querySelector('code')?.text, front);
+        expect(quoted.querySelector('template'), isNull);
+      }
+    }
+  });
+
+  test('real components, fenced samples and later inline marks retain their boundaries', () {
+    const real = '<dsh-item name="Key">钥匙</dsh-item>';
+    const sample = '<dsh-item>举例</dsh-item>';
+    for (final fence in ['~~~', '```', '~~~~']) {
+      final fenced = '${fence}text\n` $sample\n$fence';
+      final input = '$fenced\n$real\n示例 `名字`';
+      expect(tavernParts(input).whereType<TavernComponentPart>().map((p) => p.component.body), ['钥匙']);
+      expect(tavernComponentTagsOut(input), '$fenced\n钥匙\n示例 `名字`');
+    }
+  });
+
+  test('the body of one real component cannot claim its next sibling', () {
+    const real = '<dsh-item name="Key">钥匙</dsh-item>';
+    const withTick = '<dsh-item>A `</dsh-item> <dsh-item>B</dsh-item> 尾 `';
+    expect(tavernSplitComponents(withTick).whereType<TavernComponent>().map((p) => p.body), ['A `', 'B']);
+    expect(tavernComponentTagsOut(withTick), 'A ` B 尾 `');
+    expect(tavernComponentTagsOut('举例 `$real` 真 $real'), '举例 `$real` 真 钥匙');
+  });
 }
