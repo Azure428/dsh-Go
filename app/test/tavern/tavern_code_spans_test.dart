@@ -90,6 +90,19 @@ void main() {
     }
   });
 
+  test('a real document cannot consume a later inline component example', () {
+    const example = '`<dsh-item>样本</dsh-item>`';
+    for (final tag in ['html', 'head', 'body']) {
+      final front = '<$tag>真卡内 `</$tag>${tag == 'head' ? '<body>正文</body>' : ''}';
+      final text = '$front\n示例 $example。\n<dsh-item>真实</dsh-item>';
+      final prepared = tavernComponentTagsOut(text);
+      expect(prepared, '$front\n示例 $example。\n真实');
+      expect(tavernSplitComponents(text).whereType<TavernComponent>().map((p) => p.body), ['真实']);
+      final live = html.parseFragment(tavernStoryHtml(prepared, streaming: true));
+      expect(live.querySelector('code')?.text, '<dsh-item>样本</dsh-item>');
+    }
+  });
+
   test('a long unfinished tag name still leaves visible prose code', () {
     final input = '<${'x' * (100 * 1024)} `草`';
     final span = tavernCodeSpans(input).single;
