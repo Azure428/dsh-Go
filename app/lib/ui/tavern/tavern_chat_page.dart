@@ -2049,7 +2049,9 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
                           if (novel) _immerse(n);
                           // The list runs newest first: what is left above is
                           // older. Only a scroll back asks for more.
-                          if (metrics.extentAfter < 600) unawaited(_loadOlder());
+                          // A scroll can end before the newly prepended rows have
+                          // been laid out. Its old extent belongs to the list drawn here.
+                          if (metrics.extentAfter < 600 && identical(shown, _messages)) unawaited(_loadOlder());
                         }
                       }
                       return false;
