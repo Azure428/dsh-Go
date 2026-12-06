@@ -1529,7 +1529,7 @@ ${lowPower ? tavernCalmJs : ''}
   });
 ${tavernCanvasHelpersJs(mvu: mvu)}
 $tavernCanvasHostJs
-  window.TavernHelper={};
+  window.TavernHelper={tavern_events:window.tavern_events};
   shared.forEach(function(k){if(Object.prototype.hasOwnProperty.call(dsh.scripts,k))window.TavernHelper[k]=window[k];});
   // MVU (when the card uses it) is on for this chat and Mvu shared before
   // any of them runs.
