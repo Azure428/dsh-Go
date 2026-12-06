@@ -104,12 +104,24 @@ List<Object> tavernSplitComponents(String text) {
   return pieces;
 }
 
+final _outTag = RegExp(r'</?dsh-[a-z][^<>]*>', caseSensitive: false);
+final _outTail = RegExp(r'<(?:/?(?:d(?:s(?:h(?:-[^<>]*)?)?)?)?)?$', caseSensitive: false);
+
 /// [text] with its dsh- tags taken out and their words kept, for where
 /// components are not drawn (a reply still being written, 视觉小说). A tag
 /// still being written at the end goes too.
 String tavernComponentTagsOut(String text) {
   if (!text.contains('<')) return text;
-  return text
-      .replaceAll(RegExp(r'</?dsh-[a-z][^<>]*>', caseSensitive: false), '')
-      .replaceAll(RegExp(r'<(?:/?(?:d(?:s(?:h(?:-[^<>]*)?)?)?)?)?$', caseSensitive: false), '');
+  if (!_outTag.hasMatch(text) && !_outTail.hasMatch(text)) return text;
+  final spans = tavernCodeSpans(text);
+  if (spans.isEmpty) return text.replaceAll(_outTag, '').replaceAll(_outTail, '');
+  final out = StringBuffer();
+  var at = 0;
+  for (final span in spans) {
+    out.write(text.substring(at, span.start).replaceAll(_outTag, ''));
+    out.write(text.substring(span.start, span.end));
+    at = span.end;
+  }
+  out.write(text.substring(at).replaceAll(_outTag, '').replaceAll(_outTail, ''));
+  return out.toString();
 }
