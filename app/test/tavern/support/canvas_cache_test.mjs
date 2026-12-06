@@ -253,3 +253,22 @@ test('catalog edits and a replacement script keep ownership of their buttons', a
   await early;
   assert.equal(w.getScriptButtons('A')[0].name, '新实例按钮');
 });
+
+test('catalog replacement retires explicit button writes before the hidden frame starts', async () => {
+  const { w, calls } = page();
+  w.dsh.setScripts([scriptWithButtons('A', '原实例')]);
+  const write = w.replaceScriptButtons('A', ['未确认']);
+  const oldId = calls.at(-1).id;
+  let finish;
+  const updating = w.updateScriptButtonsWith(() => new Promise(resolve => { finish = resolve; }), 'A');
+  const retired = assert.rejects(updating, { code: 'noContext' });
+  w.dsh.setScripts([scriptWithButtons('A', '接替实例', 'other')]);
+  assert.equal(w.getScriptButtons('A')[0].name, '接替实例');
+  const count = calls.length;
+  finish(['不应发出']);
+  await retired;
+  assert.equal(calls.length, count);
+  w.dsh.answer({ id: oldId, ok: true, result: { buttons: [] } });
+  await write;
+  assert.equal(w.getScriptButtons('A')[0].name, '接替实例');
+});

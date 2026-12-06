@@ -317,6 +317,9 @@ const _js = r'''
   function buttonList(id){
     var s=id==null?callerScript():scriptById(String(id));
     if(!s)throw new Error('Buttons are a script\'s own: called from one, or by its script_id');
+    var current=scriptCatalog[s.key];
+    if(!current||current.content!==s.content)throw refused('noContext','The button owner is no longer active.');
+    s=current;
     if(!buttonLists[s.key]){
       var saved=clone(s.buttonList||[]);
       buttonLists[s.key]={key:s.key,saved:saved,shown:saved,pending:[],next:0,accepted:0};
