@@ -2,11 +2,24 @@
 /// length. A backtick inside a tag attribute cannot open a prose code span.
 typedef TavernCodeSpan = ({int start, int contentStart, int end});
 
+/// A fenced code block (up to three spaces in, as Markdown allows): its
+/// fence, its info string, its body. As CommonMark has it, the whole opening
+/// run is the fence, and it closes on a run of the same mark at least as long.
+const _fenceOpen = r'^[ ]{0,3}(`{3,}(?!`)|~{3,}(?!~))([^\n`]*)';
+const _fenceClose = r'\n?^[ ]{0,3}\1(?:(?<=`)`*|(?<=~)~*)[ \t]*$';
+final tavernFence = RegExp('$_fenceOpen\n([\\s\\S]*?)$_fenceClose', multiLine: true);
+
+/// While a reply is being written its last fence may still be open. Match it
+/// through the end of the input so its body never goes through the prose path.
+final tavernStreamFence = RegExp('$_fenceOpen(?:\n|\$)([\\s\\S]*?)(?:$_fenceClose|(?![\\s\\S]))', multiLine: true);
+
+typedef _Range = ({int start, int end});
+
 final _runs = RegExp(r'`+|\n[ \t]*\n');
 // Attribute text begins at an HTML separator. Keeping it disjoint from the
 // name avoids retrying every name prefix on a partially streamed tag.
 final _markup = RegExp(
-  r'''<!--[\s\S]*?(?:-->|$)|<(/?)([a-z][\w:.-]*)(?:[ \t\r\n\f/](?:[^<>"']|"[^"]*"|'[^']*')*)?>|`+''',
+  r'''<!--[\s\S]*?(?:-->|$)|<(/?)([a-z][\w:.-]*)(?:[ \t\r\n\f/](?:[^<>"']|"[^"]*"|'[^']*')*)?>''',
   caseSensitive: false,
 );
 final _rawClosings = {
@@ -14,14 +27,70 @@ final _rawClosings = {
     name: RegExp('</$name\\s*>', caseSensitive: false),
 };
 
+bool _documentOrComponent(String name) => name == 'html' || name == 'head' || name == 'body' || name.startsWith('dsh-');
+
+/// Mark tags and complete preserved elements. Keep starts in document order:
+/// matching end tags extend their opening range without an extra sort.
+List<_Range> _htmlRanges(String source, bool Function(String) preserve) {
+  if (!source.contains('<')) return const [];
+  final ranges = <_Range>[];
+  final open = <String, List<int>>{};
+  final unclosedRaw = <String>{};
+  var pos = 0;
+  while (pos < source.length) {
+    final tag = _markup.allMatches(source, pos).firstOrNull;
+    if (tag == null) break;
+    pos = tag.end;
+    final name = tag[2]?.toLowerCase();
+    if (name == null && !source.startsWith('-->', pos - 3)) break;
+    final index = ranges.length;
+    ranges.add((start: tag.start, end: pos));
+    if (name == null || tavernVoidTags.contains(name)) continue;
+    if (tag[1] == '/') {
+      final starts = open[name];
+      if (starts != null && starts.isNotEmpty) {
+        final first = starts.removeLast();
+        ranges[first] = (start: ranges[first].start, end: pos);
+      }
+    } else if (_rawClosings[name] case final raw?) {
+      if (unclosedRaw.contains(name)) continue;
+      final close = raw.allMatches(source, pos).firstOrNull;
+      if (close == null) {
+        unclosedRaw.add(name);
+      } else {
+        pos = close.end;
+        ranges[index] = (start: tag.start, end: pos);
+      }
+    } else if (preserve(name) && !source.startsWith('/>', pos - 2)) {
+      (open[name] ??= []).add(index);
+    }
+  }
+  return ranges;
+}
+
+List<RegExpMatch> _proseRuns(String source, bool Function(String) preserve) {
+  final tags = _htmlRanges(source, preserve);
+  final runs = <RegExpMatch>[];
+  var range = 0;
+  var through = 0;
+  for (final run in _runs.allMatches(source)) {
+    while (range < tags.length && tags[range].start <= run.start) {
+      if (tags[range].end > through) through = tags[range].end;
+      range++;
+    }
+    if (run.start >= through || source.codeUnitAt(run.start) == 10) runs.add(run);
+  }
+  return runs;
+}
+
 /// The closing run for each possible prose opener. HTML scanners consult it
 /// only when their own cursor is outside the preceding card.
-Map<int, int> tavernCodeRunEnds(String source) {
-  // Index the next matching runs within each paragraph once, including
-  // unmatched opening runs in examples with many different delimiters.
+Map<int, int> tavernCodeRunEnds(String source) => _closingRuns(source, _proseRuns(source, _documentOrComponent));
+
+Map<int, int> _closingRuns(String source, List<RegExpMatch> runs) {
   final next = <int, int>{};
   final ends = <int, int>{};
-  for (final run in _runs.allMatches(source).toList().reversed) {
+  for (final run in runs.reversed) {
     if (source.codeUnitAt(run.start) == 10) {
       next.clear();
       continue;
@@ -40,7 +109,9 @@ Map<int, int> tavernCodeRunEnds(String source) {
 /// A backslash escapes the first tick, leaving any remaining ticks free.
 int tavernCodeStart(String source, int run) {
   var slash = run;
-  while (slash > 0 && source.codeUnitAt(slash - 1) == 92) slash--;
+  while (slash > 0 && source.codeUnitAt(slash - 1) == 92) {
+    slash--;
+  }
   return run + ((run - slash) % 2);
 }
 
@@ -61,47 +132,45 @@ const tavernVoidTags = {
   'wbr',
 };
 
-bool _documentRoot(String name) => name == 'html' || name == 'head' || name == 'body';
-
-List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) preserveElement = _documentRoot}) {
+List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) preserveElement = _documentOrComponent}) {
   if (!source.contains('`')) return const [];
-  Map<int, int>? closers;
+  final runs = _proseRuns(source, preserveElement);
+  late final closers = _closingRuns(source, runs);
   final spans = <TavernCodeSpan>[];
   var pos = 0;
-  String? root;
-  var depth = 0;
-  while (pos < source.length) {
-    final m = _markup.allMatches(source, pos).firstOrNull;
-    if (m == null) break;
-    pos = m.end;
-    if (source.codeUnitAt(m.start) != 96) {
-      final name = m[2]?.toLowerCase();
-      if (name == null) continue; // HTML comment.
-      final opening = m[1]!.isEmpty;
-      final raw = _rawClosings[name];
-      if (opening && raw != null) {
-        pos = raw.allMatches(source, pos).firstOrNull?.end ?? source.length;
-      } else if (!tavernVoidTags.contains(name)) {
-        // Whole HTML elements in a raw block keep their own text as written.
-        // Only count tags of the root's name: other children nest inside it.
-        if (opening && (root != null || preserveElement(name)) && !source.startsWith('/>', pos - 2)) {
-          root ??= name;
-          if (name == root) depth++;
-        } else if (!opening && name == root && --depth == 0) {
-          root = null;
-        }
-      }
-      continue;
-    }
-    if (root != null) continue;
-    final start = tavernCodeStart(source, m.start);
-    if (start == m.end) continue;
-    if ((closers ??= tavernCodeRunEnds(source))[start] case final end?) {
-      spans.add((start: start, contentStart: m.end, end: end));
+  for (final run in runs) {
+    if (run.start < pos || source.codeUnitAt(run.start) == 10) continue;
+    final start = tavernCodeStart(source, run.start);
+    if (start == run.end) continue;
+    if (closers[start] case final end?) {
+      spans.add((start: start, contentStart: run.end, end: end));
       pos = end;
     }
   }
   return spans;
+}
+
+/// Component preparation sees whole messages, including fenced code. Each
+/// fence protects its own markup and starts a fresh paragraph for inline runs.
+List<({int start, int end})> tavernLiteralRanges(String source) {
+  final ranges = <_Range>[];
+  var at = 0;
+  void prose(int end) {
+    final part = at == 0 && end == source.length ? source : source.substring(at, end);
+    for (final span in tavernCodeSpans(part)) {
+      ranges.add((start: at + span.start, end: at + span.end));
+    }
+  }
+
+  if (source.contains('```') || source.contains('~~~')) {
+    for (final fence in tavernStreamFence.allMatches(source)) {
+      prose(fence.start);
+      ranges.add((start: fence.start, end: fence.end));
+      at = fence.end;
+    }
+  }
+  prose(source.length);
+  return ranges;
 }
 
 /// Normalized code text in the canvas's HTML. Preserve existing single-line
