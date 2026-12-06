@@ -419,18 +419,15 @@ ${lowPower ? tavernCalmJs : ''}
       row=chat.children[Math.max(0,Math.min(index,list.length-1))];
     }
     if(!row)return;
-    // A newly replaced row may still use its intrinsic-size placeholder.
-    // Measure just this row at its actual height before deciding to clamp.
-    var measure=row!==a.row&&row.classList.contains('dsh-off');
-    var previous=measure&&row.style.contentVisibility;
-    if(measure)row.style.contentVisibility='visible';
+    // Blink has not remembered a fresh row's size. Keep this one in real
+    // layout after scrolling or its 160px placeholder can clamp the page.
+    if(row!==a.row&&row.classList.contains('dsh-off'))sight.reveal(row);
     var rect=row.getBoundingClientRect();
     // A short alternate has no point corresponding to a deep offset in a
     // tall card. Bring its beginning into view.
     var top=-a.top>=rect.height?0:a.top;
     var shift=rect.top-top;
     if(Math.abs(shift)>=0.5)window.scrollTo({top:window.scrollY+shift,behavior:'instant'});
-    if(measure)row.style.contentVisibility=previous;
   }
   function sig(e){return JSON.stringify([e.name||'',!!e.user,!!e.system,e.html||'']);}
   function mes(e){

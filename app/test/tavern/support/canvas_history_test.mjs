@@ -37,10 +37,11 @@ class Element extends EventTarget {
   querySelector(s) { return this.querySelectorAll(s)[0]; }
 }
 
-function canvas({ estimatedRowHeight } = {}) {
+function canvas({ estimatedRowHeight, clampPage = false } = {}) {
   const chat = new Element(), older = new Element(), sent = [];
   older.hidden = true;
-  let measurements = 0;
+  let measurements = 0, observer;
+  const samples = new Map();
   // The fake layout gives every row its markup as a height, so edits and
   // prepends shift later rows. No browser-provided scroll anchoring is used.
   const height = row => {
@@ -66,12 +67,25 @@ function canvas({ estimatedRowHeight } = {}) {
   const w = {
     document, innerHeight: 200, scrollY: 0, scrollX: 0, setTimeout, clearTimeout,
     scrollTo(x, y) { this.scrollY = Math.max(0, Math.min(typeof x === 'object' ? x.top : y, body.scrollHeight - this.innerHeight)); },
-    customElements: { get: () => true }, IntersectionObserver: class { observe() {} unobserve() {} },
+    customElements: { get: () => true },
+    IntersectionObserver: class {
+      constructor(callback) { observer = callback; }
+      observe(row) { samples.set(row, (samples.get(row) ?? 0) + 1); } unobserve() {}
+    },
     DshTavern: { postMessage: s => sent.push(JSON.parse(s)) },
   };
+  if (clampPage) {
+    // A fresh offscreen row has no remembered size. Removing the temporary
+    // layout override reduces the scroll range before the next observation.
+    let y = 0;
+    Object.defineProperty(w, 'scrollY', {
+      get() { y = Math.max(0, Math.min(y, body.scrollHeight - w.innerHeight)); return y; },
+      set(value) { y = value; },
+    });
+  }
   w.window = w;
   vm.runInNewContext(program, w);
-  return { w, chat, older, top, sent, measures: () => measurements };
+  return { w, chat, older, top, sent, measures: () => measurements, samples, observe: (target, isIntersecting) => observer([{ target, isIntersecting }]) };
 }
 const floors = (n, start = 0) => Array.from({ length: n }, (_, i) =>
   ({ node: 'floor-' + (start + i), mesid: start + i, html: String(40 + (i % 3) * 10) }));
@@ -179,4 +193,66 @@ test('earlier history clears the measured header inset and keeps a near-bottom r
   w.dsh.setOlder(false, 80, true);
   assert.equal(top(anchor) - w.scrollY, offset);
   assert.equal(older.disabled, false);
+});
+
+test('a fresh anchor keeps its real layout until observation can take over', () => {
+  for (const editedHeight of [10022, 422]) {
+    const { w, chat, samples, observe } = canvas({ estimatedRowHeight: editedHeight, clampPage: true });
+    w.innerHeight = 915;
+    const path = [648, 12022, 400, 600, 700, 800, 966].map((h, i) => ({
+      node: 'n' + i, mesid: i, html: String(h),
+    }));
+    w.dsh.render(path);
+    const retired = chat.children[1];
+    observe(retired, true);
+    w.scrollTo(0, 8848);
+    assert.equal(retired.getBoundingClientRect().top, -8200);
+    const edited = path.map((e, i) => i === 1 ? { ...e, html: String(editedHeight) } : e);
+    w.dsh.render(edited);
+    const row = chat.children[1];
+    assert.equal(w.scrollY, editedHeight === 10022 ? 8848 : 648);
+    assert.equal(row.getBoundingClientRect().height, editedHeight);
+    assert.equal(row.getBoundingClientRect().top, editedHeight === 10022 ? -8200 : 0);
+    assert.equal(row.classList.contains('dsh-off'), false);
+    assert.notEqual(row.style.contentVisibility, 'visible');
+    assert.equal(chat.children[0].classList.contains('dsh-off'), true);
+
+    const voice = { paused: false, pauses: 0, resumes: 0,
+      pause() { this.paused = true; this.pauses++; },
+      play() { this.paused = false; this.resumes++; return Promise.resolve(); },
+    };
+    const queries = row.querySelectorAll.bind(row);
+    row.querySelectorAll = selector => selector === 'video,audio' ? [voice] : queries(selector);
+    observe(retired, false); // An unobserved old element may still have a queued entry.
+    assert.equal(retired.classList.contains('dsh-off'), false);
+    const requests = samples.get(row);
+    observe(row, false); // Captured before the replacement was brought on screen.
+    assert.equal(row.classList.contains('dsh-off'), false);
+    assert.equal(voice.pauses, 0);
+    assert.equal(samples.get(row), requests + 1);
+    const from = w.scrollY;
+    w.scrollTo(0, from + 120);
+    assert.equal(w.scrollY - from, 120);
+    if (editedHeight === 10022) observe(row, true); // The short case leaves before the fresh sample.
+    w.scrollTo(0, Infinity);
+    observe(row, false);
+    assert.equal(row.classList.contains('dsh-off'), true);
+    assert.equal(voice.pauses, 1);
+    w.scrollTo(0, 648);
+    observe(row, true);
+    assert.equal(voice.resumes, 1);
+  }
+});
+
+test('a surviving reading row keeps its offset while the loaded window shifts', () => {
+  const { w, chat, observe } = canvas({ clampPage: true });
+  const path = floors(200, 1).map(e => ({ ...e, html: '282' }));
+  w.dsh.render(path.slice(140, 200));
+  const row = chat.children.find(r => r.dataset.node === 'floor-153');
+  observe(row, true);
+  w.scrollY += row.getBoundingClientRect().top + 10;
+  w.dsh.render(path.slice(120, 180));
+  assert.equal(chat.children[32], row);
+  assert.equal(row.getBoundingClientRect().top, -10);
+  assert.notEqual(row.style.contentVisibility, 'visible');
 });

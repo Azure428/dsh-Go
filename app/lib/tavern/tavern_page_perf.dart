@@ -74,7 +74,20 @@ function dshScope(m){
 const tavernOffscreenJs = r'''
 function dshOffscreen(){
   var io=new IntersectionObserver(function(es){
-    es.forEach(function(e){e.target._dshIn=e.isIntersecting;place(e.target);});
+    es.forEach(function(e){
+      var m=e.target;
+      if(!m._dshWatched)return;
+      if(m._dshAnchor&&!e.isIntersecting){
+        // This entry may describe the replacement before restoreReading scrolled.
+        var rect=m.getBoundingClientRect();
+        if(rect.bottom>0&&rect.top<window.innerHeight){
+          // Request a fresh sample even if the reader leaves before IO has
+          // ever classified the restored row as intersecting.
+          io.unobserve(m);io.observe(m);return;
+        }
+      }
+      m._dshAnchor=false;m._dshIn=e.isIntersecting;place(m);
+    });
   },{rootMargin:'100% 0px'});
   function place(m){
     var off=!m._dshTail&&!m._dshIn;
@@ -86,6 +99,7 @@ function dshOffscreen(){
     });
   }
   return {
+    reveal:function(m){m._dshAnchor=true;m._dshIn=true;place(m);},
     watch:function(m,tail){m._dshTail=tail;if(!m._dshWatched){m._dshWatched=true;io.observe(m);}place(m);},
     unwatch:function(m){m._dshWatched=false;io.unobserve(m);}
   };
