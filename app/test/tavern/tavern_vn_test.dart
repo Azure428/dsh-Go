@@ -170,6 +170,24 @@ void main() {
     }
   });
 
+  testWidgets('unchanged neighbours distinguish repeated dialogue when both ends are edited', (tester) async {
+    final text = ValueNotifier<Map<String, String>>({
+      'b': 'old start\n\nleft\n\nagain\n\nmiddle\n\nagain\n\nright\n\nold end',
+      'c': 'End',
+    });
+    addTearDown(text.dispose);
+    await _historyView(tester, text);
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 3; i++) {
+      await tester.fling(find.byKey(_box), const Offset(300, 0), 1000);
+      await tester.pumpAndSettle();
+    }
+    expect(_whole(tester), 'again');
+    text.value = {'b': 'new start\n\nleft\n\nagain\n\nmiddle\n\nrevised\n\nright\n\nnew end', 'c': 'End'};
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'revised');
+  });
+
   testWidgets('sending after branching from a held paragraph follows the new reply', (tester) async {
     SharedPreferences.setMockInitialValues({'tavern.layout': 'visualNovel'});
     final tavern = PreviewTavern(tick: const Duration(milliseconds: 1));

@@ -294,11 +294,12 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
       while (oldStart > 0 && before[oldStart - 1].message.nodeId == node) {
         oldStart--;
       }
-      var oldEnd = at + 1, end = start + 1;
+      var oldEnd = at + 1, end = start;
       while (oldEnd < before.length && before[oldEnd].message.nodeId == node) {
         oldEnd++;
       }
       while (end < after.length && after[end].message.nodeId == node) {
+        if (identical(after[end], page)) return end;
         end++;
       }
 
@@ -316,13 +317,52 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
         oldEnd--;
         right--;
       }
+      // Edits at both ends can leave the outer ranges empty. If the reader's
+      // words occurred twice, distinct surviving neighbours inside the message
+      // delimit which occurrence could have been edited.
+      if (left < right && before.getRange(oldStart, oldEnd).where((p) => p.text == page.text).skip(1).isNotEmpty) {
+        Map<(String, String?, bool), int> uniquePositions(List<TavernPage> pages, int from, int to) {
+          final positions = <(String, String?, bool), int>{};
+          for (var i = from; i < to; i++) {
+            final p = pages[i], key = (p.text, p.marker, p.streaming);
+            positions[key] = positions.containsKey(key) ? -1 : i;
+          }
+          return positions;
+        }
+
+        final was = uniquePositions(before, oldStart, oldEnd);
+        final now = uniquePositions(after, left, right);
+        int? anchor(int i) {
+          final p = before[i], key = (p.text, p.marker, p.streaming);
+          return was[key] == i ? now[key] : null;
+        }
+
+        var afterLeft = left, afterRight = right, beforeLeft = oldStart;
+        for (var i = at - 1; i >= oldStart; i--) {
+          if (anchor(i) case final pos? when pos >= 0) {
+            afterLeft = pos + 1;
+            beforeLeft = i + 1;
+            break;
+          }
+        }
+        for (var i = at + 1; i < oldEnd; i++) {
+          if (anchor(i) case final pos? when pos >= 0) {
+            afterRight = pos;
+            break;
+          }
+        }
+        if (afterLeft <= afterRight) {
+          left = afterLeft;
+          right = afterRight;
+          oldStart = beforeLeft;
+        }
+      }
       if (left == right) return left.clamp(start, end - 1);
       final expected = left + at - oldStart;
       int? nearest;
       var bestMatch = 0, distance = 0;
       for (var i = left; i < right; i++) {
         final candidate = after[i];
-        if (identical(candidate, page)) return i;
         if (candidate.text == page.text) {
           final match = same(candidate, page) ? 2 : 1;
           final gap = (i - expected).abs();
