@@ -1800,7 +1800,7 @@ $tavernCanvasHostJs
     });
   }
   function stopFrame(k){
-    var f=frames[k];delete frames[k];frameAt[f.n]=null;f.el.remove();delete buttons[k];delete buttonWrites[k];delete listMoved[k];buttonGen[k]=(buttonGen[k]||0)+1;
+    var f=frames[k];closeGlobalWaits(f.globalScope);delete frames[k];frameAt[f.n]=null;f.el.remove();delete buttons[k];delete buttonWrites[k];delete listMoved[k];buttonGen[k]=(buttonGen[k]||0)+1;
     for(var e in on)on[e]=on[e].filter(function(h){return h.owner!=='script:'+k;});
   }
   function startFrame(s){
@@ -1815,6 +1815,10 @@ $tavernCanvasHostJs
       var w=frame.contentWindow;if(!w||frames[s.key]!==f)return;
       shared.forEach(function(k){if(window[k]!==undefined)w[k]=window[k];});
       shareNames(w);w.TavernHelper=window.TavernHelper;
+      closeGlobalWaits(f.globalScope);
+      var scope=f.globalScope=globalWaitScope();
+      w.waitGlobalInitialized=function(name){return waitForGlobal(name,scope);};
+      if(w.addEventListener)w.addEventListener('pagehide',function(){closeGlobalWaits(scope);},{once:true});
       own.then(function(){
         if(frames[s.key]!==f)return;
         var el=w.document.createElement('script');el.type='module';
