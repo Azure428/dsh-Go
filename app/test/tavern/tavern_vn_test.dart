@@ -213,9 +213,12 @@ void main() {
     await tester.tap(branch);
     await tester.pumpAndSettle();
     expect(_whole(tester), 'branch point');
+    // The undo notice covers the send button until its actual window ends.
+    await tester.pump(tavernUndoWindow);
+    await tester.pumpAndSettle();
 
     await tester.enterText(find.byType(TextField), 'a new line');
-    await tester.pump();
+    await tester.pumpAndSettle();
     await tester.tap(find.byIcon(AppIcons.send));
     for (var i = 0; i < 200; i++) {
       await tester.pump(const Duration(milliseconds: 5));
