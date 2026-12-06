@@ -137,7 +137,7 @@ Future<(_Page, _Settings, ValueNotifier<String>, _Web)> _open(WidgetTester teste
   return (page, settings, room, web);
 }
 
-Future<String> firstCard(WidgetTester tester, _Page controller, List<String> commands, {bool touched = false}) async {
+Future<String> _firstCard(WidgetTester tester, _Page controller, List<String> commands, {bool touched = false}) async {
   return (await tester.runAsync(() async {
     final dir = await Directory.systemTemp.createTemp('dsh-first-audio-');
     try {
@@ -166,7 +166,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // Use the first card's real save envelope, including its page identity.
-    final update = await firstCard(tester, controller, beforeDraw);
+    final update = await _firstCard(tester, controller, beforeDraw);
     controller.post('DshTavern', update);
     await tester.pump();
     final stored = await tavernLoadAudio('chat');
@@ -226,7 +226,7 @@ void main() {
         await tester.pumpAndSettle();
         expect(draws, 2);
         final restore = controller.scripts.lastWhere((s) => s.contains('dsh.setAudioState('));
-        final changed = await firstCard(tester, controller, [restore], touched: true);
+        final changed = await _firstCard(tester, controller, [restore], touched: true);
         controller.post('DshTavern', changed);
         await tester.pump();
         final restored = await tavernLoadAudio('chat');
