@@ -150,6 +150,72 @@ List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) prese
   return spans;
 }
 
+final _fenceStart = RegExp(_fenceOpen, multiLine: true);
+const _htmlBlocks = {
+  'article',
+  'blockquote',
+  'button',
+  'canvas',
+  'center',
+  'details',
+  'div',
+  'figure',
+  'form',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'object',
+  'ol',
+  'p',
+  'section',
+  'svg',
+  'table',
+  'ul',
+  'audio',
+  'video',
+};
+
+/// Find fence openers in prose. Looking for their closing line only after
+/// the opener is eligible keeps a fence-like line inside a card from
+/// consuming a later paragraph or a real fence after the card.
+Iterable<Match> tavernProseFences(String source, {bool streaming = false}) sync* {
+  if (!source.contains('```') && !source.contains('~~~')) return;
+  final tags = _htmlRanges(
+    source,
+    (name) => _documentOrComponent(name) || name.contains('-') || _htmlBlocks.contains(name),
+  );
+  final pattern = streaming ? tavernStreamFence : tavernFence;
+  var pos = 0;
+  var tag = 0;
+  var through = 0;
+  while (pos < source.length) {
+    final line = _fenceStart.allMatches(source, pos).firstOrNull;
+    if (line == null) break;
+    while (tag < tags.length && tags[tag].start <= line.start) {
+      if (tags[tag].end > through) through = tags[tag].end;
+      tag++;
+    }
+    if (line.start < through) {
+      pos = through;
+      continue;
+    }
+    final fence = pattern.matchAsPrefix(source, line.start);
+    if (fence == null) {
+      pos = line.end;
+      continue;
+    }
+    yield fence;
+    pos = fence.end;
+    // Literal tags within this fence cannot own the next prose opener.
+    while (tag < tags.length && tags[tag].start < pos) {
+      tag++;
+    }
+  }
+}
+
 /// Component preparation sees whole messages, including fenced code. Each
 /// fence protects its own markup and starts a fresh paragraph for inline runs.
 List<({int start, int end})> tavernLiteralRanges(String source) {
@@ -162,12 +228,10 @@ List<({int start, int end})> tavernLiteralRanges(String source) {
     }
   }
 
-  if (source.contains('```') || source.contains('~~~')) {
-    for (final fence in tavernStreamFence.allMatches(source)) {
-      prose(fence.start);
-      ranges.add((start: fence.start, end: fence.end));
-      at = fence.end;
-    }
+  for (final fence in tavernProseFences(source, streaming: true)) {
+    prose(fence.start);
+    ranges.add((start: fence.start, end: fence.end));
+    at = fence.end;
   }
   prose(source.length);
   return ranges;
