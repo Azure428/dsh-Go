@@ -175,11 +175,12 @@ class _IslandSlotState extends State<TavernHtmlIsland> {
   double distance() {
     final box = context.findRenderObject();
     if (box is! RenderBox || !box.attached || !box.hasSize) return double.infinity;
-    final viewport = RenderAbstractViewport.maybeOf(box);
-    if (viewport is! RenderBox) return -1;
-    final rect = MatrixUtils.transformRect(box.getTransformTo(viewport), Offset.zero & box.size);
-    if (rect.isEmpty || !rect.isFinite) return double.infinity;
-    return max(-rect.bottom, rect.top - viewport.size.height);
+    if (RenderAbstractViewport.maybeOf(box) case final RenderBox viewport) {
+      final rect = MatrixUtils.transformRect(box.getTransformTo(viewport), Offset.zero & box.size);
+      if (rect.isEmpty || !rect.isFinite) return double.infinity;
+      return max(-rect.bottom, rect.top - viewport.size.height);
+    }
+    return -1;
   }
 
   void show(bool visible) {
