@@ -1089,8 +1089,8 @@ $tavernPrepareFontStylesJs
     if(typeof s.muted==='boolean')o.muted=s.muted;
     if(typeof s.volume==='number'&&isFinite(s.volume))o.volume=Math.max(0,Math.min(100,s.volume));
   }
-  function audioSaved(type,change){
-    channel(type).touched=true;
+  function audioSaved(type,change,changedHere){
+    if(changedHere!==false)channel(type).touched=true;
     change.channel=type;
     post({type:'audio',state:change});
     audioReport();
@@ -1143,7 +1143,9 @@ $tavernPrepareFontStylesJs
   function playAudio(type,a){
     var c=channel(type),item=audioItems([a])[0];
     if(!item)throw new Error('playAudio: no url');
-    for(var i=0;i<c.list.length;i++)if(c.list[i].url===item.url)return audioStart(c,c.list[i]);
+    for(var i=0;i<c.list.length;i++)if(c.list[i].url===item.url){
+      audioSaved(type,{append:[item]},false);return audioStart(c,c.list[i]);
+    }
     c.list.push(item);audioSaved(type,{append:[item]});audioStart(c,item);
   }
   function pauseAudio(type){var c=channel(type);c.suspended=false;if(c.el)c.el.pause();}
@@ -1157,11 +1159,12 @@ $tavernPrepareFontStylesJs
   function replaceAudioList(type,list){var c=channel(type);c.list=audioItems(list);audioSaved(type,{list:c.list});}
   // Not a second of one already there by its title or its url.
   function appendAudioList(type,list){
-    var c=channel(type),added=[];
-    audioItems(list).forEach(function(a){
-      if(!c.list.some(function(x){return x.url===a.url||x.title===a.title;})){c.list.push(a);added.push(a);}
+    var c=channel(type),items=audioItems(list);
+    items.forEach(function(a){
+      if(!c.list.some(function(x){return x.url===a.url||x.title===a.title;}))c.list.push(a);
     });
-    audioSaved(type,{append:added,uniqueTitle:true});
+    // Another page can have removed a track still present in this player.
+    audioSaved(type,{append:items,uniqueTitle:true});
   }
   function getAudioSettings(type){return clone(channel(type).settings);}
   function setAudioSettings(type,s){
@@ -1197,8 +1200,9 @@ $tavernPrepareFontStylesJs
     // The person's own tracks: not twice by their link (two with the same
     // file name are still two).
     if(cmd.append){
-      var added=audioItems(cmd.append).filter(function(a){return !c.list.some(function(x){return x.url===a.url;});});
-      if(added.length){c.list=c.list.concat(added);audioSaved(cmd.type,{append:added});}
+      var items=audioItems(cmd.append),before=c.list.length;
+      items.forEach(function(a){if(!c.list.some(function(x){return x.url===a.url;}))c.list.push(a);});
+      if(items.length)audioSaved(cmd.type,{append:items},c.list.length!==before);
     }
     if(cmd.settings)setAudioSettings(cmd.type,cmd.settings);
     if(cmd.action==='toggle'){

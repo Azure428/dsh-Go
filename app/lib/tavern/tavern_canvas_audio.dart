@@ -78,11 +78,14 @@ Map<String, Object?> _applyAudioChange(Map<String, Object?> saved, Map change, S
     // the title, including edits the other live page made meanwhile.
     final urls = {for (final item in list) item['url']};
     final titles = {for (final item in list) item['title']};
-    list = [
-      ...list,
-      for (final item in cleaned['list'] as List)
-        if (!urls.contains(item['url']) && (change['uniqueTitle'] != true || !titles.contains(item['title']))) item,
-    ];
+    final merged = [...list];
+    for (final item in cleaned['list'] as List) {
+      if (urls.contains(item['url']) || (change['uniqueTitle'] == true && titles.contains(item['title']))) continue;
+      merged.add(item);
+      urls.add(item['url']);
+      titles.add(item['title']);
+    }
+    list = merged;
   } else if (change['settings'] is! Map) {
     return saved;
   }
@@ -110,7 +113,29 @@ Future<void> tavernSaveAudio(String chatId, Object? state) {
     } else {
       saved = tavernAudioState(state);
     }
-    await prefs.setString(_key(chatId), jsonEncode(saved));
+    final key = _key(chatId);
+    final prior = prefs.get(key);
+    final encoded = jsonEncode(saved);
+    if (prior == encoded) return;
+    try {
+      if (!await prefs.setString(key, encoded)) throw StateError('Audio preferences were not saved');
+    } on Object {
+      // Legacy SharedPreferences updates its cache before the platform replies.
+      // Restore this key before handing the next edit its input snapshot.
+      try {
+        await switch (prior) {
+          String v => prefs.setString(key, v),
+          bool v => prefs.setBool(key, v),
+          int v => prefs.setInt(key, v),
+          double v => prefs.setDouble(key, v),
+          List<String> v => prefs.setStringList(key, v),
+          _ => prefs.remove(key),
+        };
+      } on Object {
+        // The synchronous cache has the prior value even if storage stays unavailable.
+      }
+      rethrow;
+    }
   }();
   _audioWrites[chatId] = write;
   return write.whenComplete(() {

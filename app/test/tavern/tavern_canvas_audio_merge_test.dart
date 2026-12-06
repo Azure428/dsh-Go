@@ -28,6 +28,31 @@ class _SlowStore extends InMemorySharedPreferencesStore {
   }
 }
 
+class _FailOnce extends InMemorySharedPreferencesStore {
+  _FailOnce(this.refuse)
+    : super.withData({
+        'flutter.tavern.audio.one': jsonEncode({
+          'bgm': {
+            'list': [],
+            'settings': {'volume': 80},
+          },
+        }),
+      });
+
+  final bool refuse;
+  var failed = false;
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    if (!failed) {
+      failed = true;
+      if (refuse) return false;
+      throw StateError('failed');
+    }
+    return super.setValue(type, key, value);
+  }
+}
+
 void main() {
   test('two pages open on the same chat save only their player changes', () async {
     final engine = PreviewTavern();
@@ -72,7 +97,7 @@ void main() {
     final run = await Process.run('node', ['test/tavern/support/canvas_audio_changes.mjs', fixture.path]);
     expect(run.exitCode, 0, reason: '${run.stderr}');
     final events = jsonDecode(run.stdout as String) as List;
-    expect(events, hasLength(9));
+    expect(events, hasLength(13));
     final rooms = {'first': first, 'second': second, 'other': other};
     // The paged bridge accepts these messages without awaiting earlier writes.
     final writes = [for (final event in events) tavernSaveAudio(rooms[event['room']]!, event['state'])];
@@ -80,7 +105,7 @@ void main() {
     final state = await tavernLoadAudio(first), separate = await tavernLoadAudio(other);
     final music = state['bgm'] as Map, ambient = state['ambient'] as Map;
     List<String> urls(Map channel) => [for (final v in channel['list'] as List) v['url'] as String];
-    expect(urls(music), ['a.ogg', 'b.ogg', 'different-url.ogg']);
+    expect(urls(music), ['a.ogg', 'old.ogg', 'b.ogg', 'different-url.ogg']);
     expect(music['settings'], containsPair('muted', true));
     expect(music['settings'], containsPair('volume', 80));
     expect(urls(ambient), ['rain.ogg']);
@@ -120,6 +145,32 @@ void main() {
       expect(((await read)['bgm'] as Map)['settings'], {'volume': 80});
       final committed = await store.getAll();
       expect(jsonDecode(committed['flutter.tavern.audio.one']! as String)['bgm']['settings'], {'volume': 80});
+    });
+  }
+  for (final refusal in [false, true]) {
+    test('a refused volume cannot return through a later mute edit (false result: $refusal)', () async {
+      final original = SharedPreferencesStorePlatform.instance;
+      final store = _FailOnce(refusal);
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = store;
+      addTearDown(() {
+        SharedPreferences.resetStatic();
+        SharedPreferencesStorePlatform.instance = original;
+      });
+      await expectLater(
+        tavernSaveAudio('one', {
+          'channel': 'bgm',
+          'settings': {'volume': 10},
+        }),
+        throwsStateError,
+      );
+      expect(((await tavernLoadAudio('one'))['bgm'] as Map)['settings'], {'volume': 80});
+      await tavernSaveAudio('one', {
+        'channel': 'bgm',
+        'settings': {'muted': true},
+      });
+      final raw = (await store.getAll())['flutter.tavern.audio.one']! as String;
+      expect(jsonDecode(raw)['bgm']['settings'], {'volume': 80, 'muted': true});
     });
   }
 }
