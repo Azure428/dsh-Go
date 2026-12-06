@@ -394,7 +394,7 @@ ${lowPower ? tavernCalmJs : ''}
       if(rows[i].getBoundingClientRect().bottom<=0)lo=i+1;else hi=i;
     }
     var row=rows[lo];
-    return row&&row.dataset.node?{row:row,index:lo,top:row.getBoundingClientRect().top}:null;
+    return row&&row.dataset.node?{row:row,index:lo,list:lastList,top:row.getBoundingClientRect().top}:null;
   }
   function restoreReading(a,list){
     if(!a)return;
@@ -403,15 +403,33 @@ ${lowPower ? tavernCalmJs : ''}
       // An edit may replace the element. A swipe or a different branch may
       // replace its identity as well; keep the corresponding displayed floor.
       var index=list.findIndex(function(e){return e.node===a.row.dataset.node;});
-      row=chat.children[index>=0?index:Math.min(a.index,list.length-1)];
+      if(index<0){
+        // A different branch can also shift the start of the loaded window.
+        // Align the two windows at their nearest shared message.
+        var positions=new Map(),nearest=Infinity;index=a.index;
+        list.forEach(function(e,i){positions.set(e.node,i);});
+        a.list.forEach(function(e,i){
+          var distance=Math.abs(i-a.index);
+          if(distance<nearest&&positions.has(e.node)){
+            nearest=distance;index=positions.get(e.node)+a.index-i;
+          }
+        });
+      }
+      row=chat.children[Math.max(0,Math.min(index,list.length-1))];
     }
     if(!row)return;
+    // A newly replaced row may still use its intrinsic-size placeholder.
+    // Measure just this row at its actual height before deciding to clamp.
+    var measure=row!==a.row&&row.classList.contains('dsh-off');
+    var previous=measure&&row.style.contentVisibility;
+    if(measure)row.style.contentVisibility='visible';
     var rect=row.getBoundingClientRect();
     // A short alternate has no point corresponding to a deep offset in a
     // tall card. Bring its beginning into view.
     var top=-a.top>=rect.height?0:a.top;
     var shift=rect.top-top;
     if(Math.abs(shift)>=0.5)window.scrollTo({top:window.scrollY+shift,behavior:'instant'});
+    if(measure)row.style.contentVisibility=previous;
   }
   function sig(e){return JSON.stringify([e.name||'',!!e.user,!!e.system,e.html||'']);}
   function mes(e){

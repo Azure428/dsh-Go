@@ -11,7 +11,12 @@ class Element extends EventTarget {
   children = [];
   dataset = {};
   attrs = {};
-  classList = { contains: (s) => this.className === s, toggle() {} };
+  style = {};
+  classes = new Set();
+  classList = {
+    contains: name => this.className === name || this.classes.has(name),
+    toggle: (name, on) => on ? this.classes.add(name) : this.classes.delete(name),
+  };
   setAttribute(k, v) { this.attrs[k] = v; }
   getAttribute(k) { return this.attrs[k]; }
   get firstElementChild() { return this.children[0]; }
@@ -32,13 +37,17 @@ class Element extends EventTarget {
   querySelector(s) { return this.querySelectorAll(s)[0]; }
 }
 
-function canvas() {
+function canvas({ estimatedRowHeight } = {}) {
   const chat = new Element(), older = new Element(), sent = [];
   older.hidden = true;
   let measurements = 0;
   // The fake layout gives every row its markup as a height, so edits and
   // prepends shift later rows. No browser-provided scroll anchoring is used.
-  const height = row => Number(row.querySelector('.mes_text').innerHTML);
+  const height = row => {
+    const actual = Number(row.querySelector('.mes_text').innerHTML);
+    return row.classList.contains('dsh-off') && row.style.contentVisibility !== 'visible' && actual === estimatedRowHeight
+      ? 160 : actual;
+  };
   const buttonHeight = () => older.hidden ? 0 : 32;
   const top = row => buttonHeight() + chat.children.slice(0, chat.children.indexOf(row)).reduce((h, e) => h + height(e), 0);
   const body = { get scrollHeight() { return buttonHeight() + chat.children.reduce((h, e) => h + height(e), 0); } };
@@ -125,4 +134,29 @@ test('a swipe from deep inside a tall card to a short alternate keeps that alter
   w.dsh.render(next);
   const newTop = top(chat.children[240]) - w.scrollY;
   assert.ok(newTop >= 0 && newTop < w.innerHeight, String(newTop));
+});
+
+test('a tall replacement uses its laid-out height before restoring a deep reading offset', () => {
+  const { w, chat, top } = canvas({ estimatedRowHeight: 10000 });
+  const path = floors(520);
+  path[200] = { ...path[200], html: '12000' };
+  w.dsh.render(path);
+  w.scrollY = top(chat.children[200]) + 8200;
+  const edited = path.slice();
+  edited[200] = { ...path[200], html: '10000' };
+  w.dsh.render(edited);
+  assert.equal(top(chat.children[200]) - w.scrollY, -8200);
+  assert.notEqual(chat.children[200].style.contentVisibility, 'visible');
+});
+
+test('a branch change aligns overlapping windows before selecting the replacement floor', () => {
+  const { w, chat, top } = canvas();
+  const path = floors(200);
+  w.dsh.render(path.slice(140));
+  w.scrollY = top(chat.children[13]) + 10;
+  const branch = [...path.slice(120, 150), ...floors(30, 900)];
+  w.dsh.render(branch);
+  // The first ten shared rows moved from [0,10) to [20,30). The former
+  // row at index 13 corresponds to the new row at index 33.
+  assert.equal(top(chat.children[33]) - w.scrollY, -10);
 });
