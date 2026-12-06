@@ -11,7 +11,7 @@ const turn = () => new Promise(resolve => setImmediate(resolve));
 test('redrawing only a message body drops its detached pending scripts and releases the next floor', async () => {
   const replacements = [], active = [], effects = [], calls = [];
   const w = { effects, setTimeout, clearTimeout, scrollTo() {}, customElements: { get: () => true },
-    IntersectionObserver: class { observe() {} unobserve() {} },
+    IntersectionObserver: class { observe() {} unobserve() {} takeRecords() { return []; } },
     DshTavern: { postMessage(s) { calls.push(JSON.parse(s)); } } };
   w.window = w;
   const context = vm.createContext(w);
@@ -25,6 +25,10 @@ test('redrawing only a message body drops its detached pending scripts and relea
     get lastElementChild() { return this.children.at(-1); }
     get nextElementSibling() { const c = this.parentNode?.children ?? []; return c[c.indexOf(this) + 1]; }
     get isConnected() { return this === chat || !!this.parentNode?.isConnected; }
+    contains(child) {
+      for (let node = child; node; node = node.parentNode) if (node === this) return true;
+      return false;
+    }
     get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
     setAttribute(k, v) { this.attrs[k] = v; }
     getAttribute(k) { return this.attrs[k] ?? null; }
