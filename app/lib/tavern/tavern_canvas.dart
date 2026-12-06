@@ -490,7 +490,7 @@ ${lowPower ? tavernCalmJs : ''}
       e.code=x.code;e.committed=!!x.committed;e.fieldPath=x.fieldPath==null?null:x.fieldPath;
       c.no(e);
     },
-    setOlder:function(available,inset){
+    setOlder:function(available,inset,complete){
       if(!older)return;
       var resized=typeof inset==='number'&&inset!==headerInset;
       if(older.hidden===available||resized){
@@ -499,7 +499,7 @@ ${lowPower ? tavernCalmJs : ''}
         older.hidden=!available;
         restoreReading(anchor,lastList);
       }
-      older.disabled=false;
+      if(complete)older.disabled=false;
     },
     render:function(list){
       var stay=nearBottom()||!chat.firstChild;

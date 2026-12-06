@@ -80,14 +80,14 @@ void main() {
     await tester.pumpAndSettle();
 
     final render = controller.scripts.indexWhere((s) => s.contains('dsh.render(') && s.contains('"first"'));
-    final unlock = controller.scripts.indexWhere((s) => s.contains('dsh.setOlder('));
+    final unlock = controller.scripts.indexWhere((s) => s.contains('dsh.setOlder(') && s.endsWith(',true)'));
     expect(render, greaterThanOrEqualTo(0));
     expect(unlock, greaterThan(render));
     controller.scripts.clear();
     controller.post('DshTavern', '{"page":1,"type":"older"}');
     await tester.pump();
     await tester.pumpAndSettle();
-    expect(controller.scripts.where((s) => s.contains('dsh.setOlder(true')), hasLength(1));
+    expect(controller.scripts.where((s) => s.contains('dsh.setOlder(true') && s.endsWith(',true)')), hasLength(1));
     await tester.pumpWidget(const SizedBox());
   });
 }

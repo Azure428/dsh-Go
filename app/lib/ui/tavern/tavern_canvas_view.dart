@@ -515,10 +515,11 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     }
   }
 
-  void _pushOlder() {
+  void _pushOlder({bool complete = false}) {
     final controller = _controller;
     if (!mounted || !_ready || controller == null) return;
-    unawaited(controller.runJavaScript('window.dsh&&dsh.setOlder(${widget.onOlder != null},${widget.topInset})').catchError((_) {}));
+    final update = 'window.dsh&&dsh.setOlder(${widget.onOlder != null},${widget.topInset},$complete)';
+    unawaited(controller.runJavaScript(update).catchError((_) {}));
   }
 
   Future<void> _older(Future<void> Function() load) async {
@@ -530,7 +531,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       // their render take the reading anchor before releasing the button.
       if (mounted && document == _document) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && document == _document) _pushOlder();
+          if (mounted && document == _document) _pushOlder(complete: true);
         });
         WidgetsBinding.instance.ensureVisualUpdate();
       }

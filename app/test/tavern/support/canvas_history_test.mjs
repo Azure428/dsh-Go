@@ -89,7 +89,7 @@ test('history requests are explicit, single-flight, and stop at the oldest page'
     older.dispatchEvent(new Event('click'));
     assert.equal(sent.filter(x => x.type === 'older').length, ++requests);
     w.dsh.render(path.slice(-Math.min(path.length, n + 60)));
-    w.dsh.setOlder(n + 60 < path.length);
+    w.dsh.setOlder(n + 60 < path.length, 0, true);
     assert.ok(chat.children.includes(anchor));
     assert.equal(top(anchor) - w.scrollY, before);
     assert.ok(measures() - reads <= 28, 'anchor geometry grows logarithmically with loaded floors');
@@ -162,7 +162,7 @@ test('a branch change aligns overlapping windows before selecting the replacemen
 });
 
 test('earlier history clears the measured header inset and keeps a near-bottom reading anchor', () => {
-  const { w, chat, older, top } = canvas();
+  const { w, chat, older, sent, top } = canvas();
   const path = floors(120);
   w.dsh.setOlder(true, 72);
   assert.equal(w.document.body.style.paddingTop, '72px');
@@ -171,8 +171,12 @@ test('earlier history clears the measured header inset and keeps a near-bottom r
   const anchor = chat.children.find(row => row.getBoundingClientRect().bottom > 0);
   const offset = top(anchor) - w.scrollY;
   older.dispatchEvent(new Event('click'));
+  w.dsh.setOlder(true, 80); // Insets may change during the cursor read.
+  assert.equal(older.disabled, true);
+  older.dispatchEvent(new Event('click'));
+  assert.equal(sent.filter(e => e.type === 'older').length, 1);
   w.dsh.render(path);
-  w.dsh.setOlder(false, 72);
+  w.dsh.setOlder(false, 80, true);
   assert.equal(top(anchor) - w.scrollY, offset);
   assert.equal(older.disabled, false);
 });
