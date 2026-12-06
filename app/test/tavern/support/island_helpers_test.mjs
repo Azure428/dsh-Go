@@ -123,6 +123,9 @@ test('a status card reads only its available floors over a long range', () => {
     const rows = plain(actual);
     assert.deepEqual(rows.map(row => row.message_id), [0, own, last]);
     assert.equal(reads, 3, `numeric floor reads in ${total} messages`);
+    for (const zero of [-0, '-0', '-0-0']) {
+      assert.equal(window.getChatMessages(zero)[0].message_id, 0);
+    }
     assert.equal(rows[1].message, '茶凉了');
     assert.deepEqual(rows[1].swipes, ['茶凉了']);
     assert.deepEqual(rows[1].swipes_data, [{ line: '茶凉了' }]);
