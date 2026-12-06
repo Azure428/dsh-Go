@@ -1144,7 +1144,7 @@ $tavernPrepareFontStylesJs
     var c=channel(type),item=audioItems([a])[0];
     if(!item)throw new Error('playAudio: no url');
     for(var i=0;i<c.list.length;i++)if(c.list[i].url===item.url){
-      audioSaved(type,{append:[item]},false);return audioStart(c,c.list[i]);
+      audioSaved(type,{append:[c.list[i]]},false);return audioStart(c,c.list[i]);
     }
     c.list.push(item);audioSaved(type,{append:[item]});audioStart(c,item);
   }

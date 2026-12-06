@@ -29,14 +29,16 @@ class _SlowStore extends InMemorySharedPreferencesStore {
 }
 
 class _FailOnce extends InMemorySharedPreferencesStore {
-  _FailOnce(this.refuse)
+  _FailOnce(this.refuse, {Object? previous})
     : super.withData({
-        'flutter.tavern.audio.one': jsonEncode({
-          'bgm': {
-            'list': [],
-            'settings': {'volume': 80},
-          },
-        }),
+        'flutter.tavern.audio.one':
+            previous ??
+            jsonEncode({
+              'bgm': {
+                'list': [],
+                'settings': {'volume': 80},
+              },
+            }),
       });
 
   final bool refuse;
@@ -70,7 +72,7 @@ void main() {
       },
       'ambient': {
         'list': [
-          {'title': 'rain', 'url': 'rain.ogg'},
+          {'title': 'Forest Rain', 'url': 'rain.ogg'},
         ],
         'settings': {'volume': 30},
       },
@@ -97,7 +99,7 @@ void main() {
     final run = await Process.run('node', ['test/tavern/support/canvas_audio_changes.mjs', fixture.path]);
     expect(run.exitCode, 0, reason: '${run.stderr}');
     final events = jsonDecode(run.stdout as String) as List;
-    expect(events, hasLength(13));
+    expect(events, hasLength(14));
     final rooms = {'first': first, 'second': second, 'other': other};
     // The paged bridge accepts these messages without awaiting earlier writes.
     final writes = [for (final event in events) tavernSaveAudio(rooms[event['room']]!, event['state'])];
@@ -109,6 +111,7 @@ void main() {
     expect(music['settings'], containsPair('muted', true));
     expect(music['settings'], containsPair('volume', 80));
     expect(urls(ambient), ['rain.ogg']);
+    expect((ambient['list'] as List).single['title'], 'Forest Rain');
     expect(ambient['settings'], containsPair('volume', 24));
     expect(ambient['settings'], containsPair('muted', true));
     expect(urls(separate['ambient'] as Map), ['other.ogg']);
@@ -147,6 +150,22 @@ void main() {
       expect(jsonDecode(committed['flutter.tavern.audio.one']! as String)['bgm']['settings'], {'volume': 80});
     });
   }
+  test('a refused edit restores a platform-decoded string-list preference', () async {
+    const key = 'flutter.tavern.audio.one';
+    final original = SharedPreferencesStorePlatform.instance;
+    final previous = <Object?>['a', 'b'];
+    final store = _FailOnce(true, previous: previous);
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = store;
+    addTearDown(() {
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = original;
+    });
+    await expectLater(tavernSaveAudio('one', const {}), throwsStateError);
+    expect((await store.getAll())[key], previous);
+    expect((await SharedPreferences.getInstance()).getStringList('tavern.audio.one'), previous);
+  });
+
   for (final refusal in [false, true]) {
     test('a refused volume cannot return through a later mute edit (false result: $refusal)', () async {
       final original = SharedPreferencesStorePlatform.instance;

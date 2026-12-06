@@ -35,6 +35,7 @@ second.TavernHelper.setAudioSettings('bgm',{volume: 80});
 second.TavernHelper.replaceAudioList('ambient', []);
 first.dsh.audioControl({type:'ambient',append:[{title:'rain',url:'rain.ogg'},{title:'rain',url:'rain.ogg'}]});
 second.TavernHelper.replaceAudioList('ambient', []);
-first.TavernHelper.playAudio('ambient',{title:'rain',url:'rain.ogg'});
+first.TavernHelper.playAudio('ambient',{url:'rain.ogg'});
+second.TavernHelper.appendAudioList('ambient',[{title:'Forest Rain',url:'alternative.ogg'}]);
 first.TavernHelper.setAudioSettings('ambient',{muted:true});
 process.stdout.write(JSON.stringify(events));

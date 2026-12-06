@@ -128,7 +128,7 @@ Future<void> tavernSaveAudio(String chatId, Object? state) {
           bool v => prefs.setBool(key, v),
           int v => prefs.setInt(key, v),
           double v => prefs.setDouble(key, v),
-          List<String> v => prefs.setStringList(key, v),
+          List v when v.every((item) => item is String) => prefs.setStringList(key, v.cast<String>()),
           _ => prefs.remove(key),
         };
       } on Object {
