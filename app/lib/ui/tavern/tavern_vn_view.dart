@@ -278,12 +278,68 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
 
   int get _last => widget.pages.length - 1;
 
+  /// A historical page can move when earlier messages gain or lose paragraphs.
+  int? _historicalPage(List<TavernPage> before, int at) {
+    final after = widget.pages;
+    if (at >= before.length - 1 || after.isEmpty) return null;
+    final page = before[at], node = page.message.nodeId;
+    if (at < after.length && identical(after[at], page)) return at;
+    final start = after.indexWhere((p) => p.message.nodeId == node);
+    if (start >= 0) {
+      var oldStart = at;
+      while (oldStart > 0 && before[oldStart - 1].message.nodeId == node) {
+        oldStart--;
+      }
+      final expected = start + at - oldStart;
+      int? nearest;
+      var end = start;
+      while (end < after.length && after[end].message.nodeId == node) {
+        final candidate = after[end];
+        if (identical(candidate, page)) return end;
+        if (candidate.text == page.text && (nearest == null || (end - expected).abs() < (nearest - expected).abs())) {
+          nearest = end;
+        }
+        end++;
+      }
+      // If that paragraph was rewritten, keep its ordinal within this message.
+      return nearest ?? expected.clamp(start, end - 1);
+    }
+
+    // The message disappeared. Continue at the next surviving old message,
+    // or the last page of the preceding one. A whole new path follows its end.
+    final first = <String, int>{}, last = <String, int>{};
+    for (var i = 0; i < after.length; i++) {
+      final id = after[i].message.nodeId;
+      first.putIfAbsent(id, () => i);
+      last[id] = i;
+    }
+    for (var i = at + 1; i < before.length; i++) {
+      if (first[before[i].message.nodeId] case final next?) return next;
+    }
+    for (var i = at - 1; i >= 0; i--) {
+      if (last[before[i].message.nodeId] case final prior?) return prior;
+    }
+    return null;
+  }
+
   @override
   void didUpdateWidget(TavernVisualNovelView old) {
     super.didUpdateWidget(old);
-    // Reading the newest page when more arrive: keep up with them.
-    if (_page != null && _page! >= old.pages.length - 1) _page = null;
-    if (_page != null && _page! > _last) _page = null;
+    if (_page case final before?) {
+      final next = _historicalPage(old.pages, before);
+      _page = next;
+      if (next != null && next != before) {
+        final prior = old.pages[before], current = widget.pages[next];
+        if (current.message.nodeId == prior.message.nodeId && current.text == prior.text) {
+          if (_typing case final typing? when typing.at == before) typing.at = next;
+          if (_told == (prior.message.nodeId, before, prior.streaming) &&
+              prior.streaming == current.streaming &&
+              prior.marker == current.marker) {
+            _told = (current.message.nodeId, next, current.streaming);
+          }
+        }
+      }
+    }
     // The page being typed out moved off screen or changed: no more typing.
     if (_typing case final typing?) {
       final at = _page ?? _last;
@@ -685,7 +741,7 @@ class _Typing {
   _Typing(this.node, this.at, this.text) : cuts = _cuts(text);
 
   final String node;
-  final int at;
+  int at;
   final String text;
 
   /// Where [text] is cut as it is typed: see [_cuts].
