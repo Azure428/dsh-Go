@@ -142,6 +142,32 @@ void main() {
     expect(rows, lessThan(tavern.pieces));
   });
 
+  test('a stored middle reply keeps both sides and paginates every live snapshot independently', () {
+    TavernMessage message(String id) =>
+        TavernMessage(nodeId: id, role: TavernRole.character, speaker: id, text: 'raw $id', at: DateTime(0));
+    final path = [message('before'), message('active'), message('after')];
+    var reads = 0;
+    final pages = tavernLivePages(
+      path,
+      streamNode: 'active',
+      shown: (m) {
+        reads++;
+        return 'display ${m.nodeId}';
+      },
+    );
+    final first = pages('[表情:平静]一句。');
+    final second = pages('[表情:平静]一句。\n\n[表情:惊讶]两句。');
+    expect(reads, 2);
+    expect(second.map((p) => p.text), ['display before', '一句。', '两句。', 'display after']);
+    expect(second.map((p) => p.marker), [null, '平静', '惊讶', null]);
+    expect(second.map((p) => p.streaming), [false, true, true, false]);
+    expect(first, hasLength(3));
+    expect(second.first, same(first.first));
+    expect(second.last, same(first.last));
+    expect(first[1].text, '一句。');
+    expect(pages('').map((p) => p.message.nodeId), ['before', 'after']);
+  });
+
   testWidgets('visual novel reply beats keep the materialized history', (tester) async {
     final tavern = _StreamingHistory();
     addTearDown(tavern.events.close);
