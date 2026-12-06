@@ -61,7 +61,9 @@ const tavernVoidTags = {
   'wbr',
 };
 
-List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String)? preserveElement}) {
+bool _documentRoot(String name) => name == 'html' || name == 'head' || name == 'body';
+
+List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) preserveElement = _documentRoot}) {
   if (!source.contains('`')) return const [];
   Map<int, int>? closers;
   final spans = <TavernCodeSpan>[];
@@ -79,7 +81,7 @@ List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String)? pres
       final raw = _rawClosings[name];
       if (opening && raw != null) {
         pos = raw.allMatches(source, pos).firstOrNull?.end ?? source.length;
-      } else if (preserveElement != null && !tavernVoidTags.contains(name)) {
+      } else if (!tavernVoidTags.contains(name)) {
         // Whole HTML elements in a raw block keep their own text as written.
         // Only count tags of the root's name: other children nest inside it.
         if (opening && (root != null || preserveElement(name)) && !source.startsWith('/>', pos - 2)) {
