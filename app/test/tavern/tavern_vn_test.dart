@@ -6,6 +6,7 @@ import 'package:dsh_app/ui/companion/companion_log.dart';
 import 'package:dsh_app/ui/tavern/tavern_chat_page.dart';
 import 'package:dsh_app/ui/tavern/tavern_settings_page.dart';
 import 'package:dsh_app/ui/tavern/tavern_vn_view.dart';
+import 'package:dsh_app/ui/theme/app_icons.dart';
 import 'package:dsh_app/ui/theme/theme.dart';
 import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/material.dart';
@@ -149,6 +150,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('4/5'), findsOneWidget);
     expect(markers, hasLength(calls));
+  });
+
+  testWidgets('editing one repeated paragraph keeps the reader on that occurrence', (tester) async {
+    for (final first in [false, true]) {
+      final text = ValueNotifier<Map<String, String>>({'b': 'Come in.\n\nCome in.', 'c': 'End'});
+      addTearDown(text.dispose);
+      await _historyView(tester, text);
+      await tester.pumpAndSettle();
+      for (var i = 0; i < (first ? 2 : 1); i++) {
+        await tester.fling(find.byKey(_box), const Offset(300, 0), 1000);
+        await tester.pumpAndSettle();
+      }
+      expect(_whole(tester), 'Come in.');
+      text.value = {'b': first ? 'Come in, please.\n\nCome in.' : 'Come in.\n\nCome in, please.', 'c': 'End'};
+      await tester.pumpAndSettle();
+      expect(_whole(tester), 'Come in, please.');
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('sending after branching from a held paragraph follows the new reply', (tester) async {
+    SharedPreferences.setMockInitialValues({'tavern.layout': 'visualNovel'});
+    final tavern = PreviewTavern(tick: const Duration(milliseconds: 1));
+    tester.view.physicalSize = const Size(390, 844) * 2;
+    tester.view.devicePixelRatio = 2;
+    addTearDown(tester.view.reset);
+    final chat = (await tester.runAsync(() async {
+      final id = await tavern.createChat('sample-innkeeper');
+      await tavern.sendOnly(id, 'branch point');
+      await tavern.sendOnly(id, 'old ending');
+      return id;
+    }))!;
+    await tester.pumpWidget(_app(TavernChatPage(chatId: chat), tavern: tavern));
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'old ending');
+    await tester.fling(find.byKey(_box), const Offset(300, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'branch point');
+    await tester.longPress(find.byKey(_box));
+    await tester.pumpAndSettle();
+    final branch = find.byKey(const ValueKey('tavern-menu-branchHere'));
+    await tester.ensureVisible(branch);
+    await tester.tap(branch);
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'branch point');
+
+    await tester.enterText(find.byType(TextField), 'a new line');
+    await tester.pump();
+    await tester.tap(find.byIcon(AppIcons.send));
+    for (var i = 0; i < 200; i++) {
+      await tester.pump(const Duration(milliseconds: 5));
+    }
+    await tester.pumpAndSettle();
+    final path = (await tester.runAsync(() => tavern.path(chat)))!;
+    expect(path.last.role, TavernRole.character);
+    expect(path.where((m) => m.text == 'old ending'), isEmpty);
+    expect(path.where((m) => m.text == 'a new line'), hasLength(1));
+    expect(_whole(tester), tavernPages(path).last.text);
   });
 
   testWidgets('auto lets an edited historical paragraph keep its full reading time', (tester) async {

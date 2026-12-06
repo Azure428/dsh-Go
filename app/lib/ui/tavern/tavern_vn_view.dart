@@ -173,6 +173,7 @@ class TavernVisualNovelView extends StatefulWidget {
     this.sprites = const {},
     this.onPage,
     this.onReadingBack,
+    this.followRequest = 0,
     this.revealRate,
     this.castFor,
   });
@@ -204,6 +205,9 @@ class TavernVisualNovelView extends StatefulWidget {
 
   /// Paging back to an older page (true), or to the newest again (false).
   final ValueChanged<bool>? onReadingBack;
+
+  /// Changes when the reader starts a turn or sends a line from the composer.
+  final int followRequest;
 
   /// How fast a page turned to is typed out, in characters a second; null
   /// shows each page whole.
@@ -290,26 +294,46 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
       while (oldStart > 0 && before[oldStart - 1].message.nodeId == node) {
         oldStart--;
       }
-      final expected = start + at - oldStart;
+      var oldEnd = at + 1, end = start + 1;
+      while (oldEnd < before.length && before[oldEnd].message.nodeId == node) {
+        oldEnd++;
+      }
+      while (end < after.length && after[end].message.nodeId == node) {
+        end++;
+      }
+
+      // Unchanged leading and trailing paragraphs have already been matched.
+      // A rewritten occurrence must not claim a neighbour with the same words.
+      bool same(TavernPage a, TavernPage b) => a.text == b.text && a.marker == b.marker && a.streaming == b.streaming;
+      var left = start, right = end;
+      while (oldStart <= at && left < right && same(before[oldStart], after[left])) {
+        if (oldStart == at) return left;
+        oldStart++;
+        left++;
+      }
+      while (oldEnd > at && right > left && same(before[oldEnd - 1], after[right - 1])) {
+        if (oldEnd - 1 == at) return right - 1;
+        oldEnd--;
+        right--;
+      }
+      if (left == right) return left.clamp(start, end - 1);
+      final expected = left + at - oldStart;
       int? nearest;
       var bestMatch = 0, distance = 0;
-      var end = start;
-      while (end < after.length && after[end].message.nodeId == node) {
-        final candidate = after[end];
-        if (identical(candidate, page)) return end;
+      for (var i = left; i < right; i++) {
+        final candidate = after[i];
+        if (identical(candidate, page)) return i;
         if (candidate.text == page.text) {
-          final match = candidate.marker == page.marker && candidate.streaming == page.streaming ? 2 : 1;
-          final gap = (end - expected).abs();
+          final match = same(candidate, page) ? 2 : 1;
+          final gap = (i - expected).abs();
           if (match > bestMatch || (match == bestMatch && gap < distance)) {
-            nearest = end;
+            nearest = i;
             bestMatch = match;
             distance = gap;
           }
         }
-        end++;
       }
-      // If that paragraph was rewritten, keep its ordinal within this message.
-      return nearest ?? expected.clamp(start, end - 1);
+      return nearest ?? expected.clamp(left, right - 1);
     }
 
     // The message disappeared. Continue at the next surviving old message,
@@ -332,7 +356,10 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
   @override
   void didUpdateWidget(TavernVisualNovelView old) {
     super.didUpdateWidget(old);
-    if (_page case final before?) {
+    if (old.followRequest != widget.followRequest) {
+      _cancelAuto();
+      _page = null;
+    } else if (_page case final before?) {
       final next = _historicalPage(old.pages, before);
       _page = next;
       if (next != null) {

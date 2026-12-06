@@ -117,6 +117,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
   /// story (docs/design/roleplay-roadmap.md P1), back on the way down to the
   /// newest lines, near them, or at a tap on the story.
   final _immersive = ValueNotifier(false);
+  int _vnFollowRequest = 0;
 
   /// The frame's Scaffold: 舞台 slides in from its right edge.
   final _scaffold = GlobalKey<ScaffoldState>();
@@ -642,6 +643,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
     _continuing = continuing;
     if (!rejoin) {
       setState(() {
+        _vnFollowRequest++;
         _error = null;
         _action = null;
         _streamNode = null;
@@ -802,6 +804,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
     _rejoining = rejoin;
     if (!rejoin) {
       setState(() {
+        _vnFollowRequest++;
         _error = null;
         _action = null;
         _streamNode = null;
@@ -1234,6 +1237,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
       messenger.showBriefNotice(l10n.tavernSendFailed);
       return;
     }
+    _vnFollowRequest++;
     unawaited(_reload());
   }
 
@@ -1971,6 +1975,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
                       },
                       onPage: _cue,
                       onReadingBack: _vnReadingBack,
+                      followRequest: _vnFollowRequest,
                       revealRate: revealRate,
                       topInset: topInset,
                       onMenu: (m) => unawaited(_menu(m, last: m.nodeId == lastCharacter)),
