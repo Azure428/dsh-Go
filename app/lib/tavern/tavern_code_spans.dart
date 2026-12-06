@@ -3,17 +3,20 @@
 typedef TavernCodeSpan = ({int start, int contentStart, int end});
 
 final _runs = RegExp(r'`+|\n[ \t]*\n');
+// Attribute text begins at an HTML separator. Keeping it disjoint from the
+// name avoids retrying every name prefix on a partially streamed tag.
 final _markup = RegExp(
-  r'''<!--[\s\S]*?(?:-->|$)|</?[a-z][\w:.-]*(?:[^<>"']|"[^"]*"|'[^']*')*>|`+''',
+  r'''<!--[\s\S]*?(?:-->|$)|<(/?)([a-z][\w:.-]*)(?:[ \t\r\n\f/](?:[^<>"']|"[^"]*"|'[^']*')*)?>|`+''',
   caseSensitive: false,
 );
-final _rawOpening = RegExp(r'^<(script|style|pre|textarea|title|iframe)\b', caseSensitive: false);
 final _rawClosings = {
   for (final name in ['script', 'style', 'pre', 'textarea', 'title', 'iframe'])
     name: RegExp('</$name\\s*>', caseSensitive: false),
 };
 
-Map<int, int> _closingRuns(String source) {
+/// The closing run for each possible prose opener. HTML scanners consult it
+/// only when their own cursor is outside the preceding card.
+Map<int, int> tavernCodeRunEnds(String source) {
   // Index the next matching runs within each paragraph once, including
   // unmatched opening runs in examples with many different delimiters.
   final next = <int, int>{};
@@ -34,25 +37,64 @@ Map<int, int> _closingRuns(String source) {
   return ends;
 }
 
-List<TavernCodeSpan> tavernCodeSpans(String source) {
+/// A backslash escapes the first tick, leaving any remaining ticks free.
+int tavernCodeStart(String source, int run) {
+  var slash = run;
+  while (slash > 0 && source.codeUnitAt(slash - 1) == 92) slash--;
+  return run + ((run - slash) % 2);
+}
+
+const tavernVoidTags = {
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+};
+
+List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String)? preserveElement}) {
   if (!source.contains('`')) return const [];
   Map<int, int>? closers;
   final spans = <TavernCodeSpan>[];
   var pos = 0;
+  String? root;
+  var depth = 0;
   while (pos < source.length) {
     final m = _markup.allMatches(source, pos).firstOrNull;
     if (m == null) break;
     pos = m.end;
     if (source.codeUnitAt(m.start) != 96) {
-      final name = _rawOpening.firstMatch(m[0]!)?[1]?.toLowerCase();
-      if (name != null) pos = _rawClosings[name]!.allMatches(source, pos).firstOrNull?.end ?? source.length;
+      final name = m[2]?.toLowerCase();
+      if (name == null) continue; // HTML comment.
+      final opening = m[1]!.isEmpty;
+      final raw = _rawClosings[name];
+      if (opening && raw != null) {
+        pos = raw.allMatches(source, pos).firstOrNull?.end ?? source.length;
+      } else if (preserveElement != null && !tavernVoidTags.contains(name)) {
+        // Whole HTML elements in a raw block keep their own text as written.
+        // Only count tags of the root's name: other children nest inside it.
+        if (opening && (root != null || preserveElement(name)) && !source.startsWith('/>', pos - 2)) {
+          root ??= name;
+          if (name == root) depth++;
+        } else if (!opening && name == root && --depth == 0) {
+          root = null;
+        }
+      }
       continue;
     }
-    var slash = m.start;
-    while (slash > 0 && source.codeUnitAt(slash - 1) == 92) slash--;
-    final start = m.start + ((m.start - slash) % 2);
+    if (root != null) continue;
+    final start = tavernCodeStart(source, m.start);
     if (start == m.end) continue;
-    if ((closers ??= _closingRuns(source))[start] case final end?) {
+    if ((closers ??= tavernCodeRunEnds(source))[start] case final end?) {
       spans.add((start: start, contentStart: m.end, end: end));
       pos = end;
     }
@@ -70,4 +112,20 @@ String tavernCodeText(String source, TavernCodeSpan span) {
   return text.startsWith(' ') && text.endsWith(' ') && text.trim().isNotEmpty
       ? text.substring(1, text.length - 1)
       : text;
+}
+
+/// Keep complete elements as authored while rendering backtick examples in
+/// the prose that can follow or separate them on the same line.
+String tavernHtmlBlockCode(String text) {
+  final spans = tavernCodeSpans(text, preserveElement: (_) => true);
+  if (spans.isEmpty) return text;
+  final out = StringBuffer();
+  var at = 0;
+  for (final span in spans) {
+    out.write(text.substring(at, span.start));
+    final code = tavernCodeText(text, span).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    out.write('<code>$code</code>');
+    at = span.end;
+  }
+  return (out..write(text.substring(at))).toString();
 }
