@@ -119,15 +119,17 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   Map<String, Color>? _shown;
   bool _pageLoaded = false;
 
-  /// The page's own light / dark (prefers-color-scheme), kept with the app's:
-  /// set at attach, then in place on a theme change, as the colours are.
-  bool _wantDark = false;
-  bool? _darkSent;
+  /// The system text scale and the app's color scheme apply to the native
+  /// WebView, including changes that arrived while its guard was attaching.
+  late ({bool dark, int zoom}) _appearance;
+  ({bool dark, int zoom})? _sentAppearance;
 
-  void _syncDark() {
-    if (_darkSent == null || _darkSent == _wantDark) return;
-    _darkSent = _wantDark;
-    unawaited(_guard.setDark(_wantDark).catchError((_) {}));
+  void _syncAppearance() {
+    final sent = _sentAppearance;
+    if (sent == null || sent == _appearance) return;
+    _sentAppearance = _appearance;
+    if (sent.dark != _appearance.dark) unawaited(_guard.setDark(_appearance.dark).catchError((_) {}));
+    if (sent.zoom != _appearance.zoom) unawaited(_guard.setTextZoom(_appearance.zoom).catchError((_) {}));
   }
 
   void _pushColors() {
@@ -149,8 +151,11 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
     // what they write, once per step.
     final (text, accent) = (theme.colorScheme.onSurface, theme.colorScheme.primary);
     _colors = {'text': text, 'accent': accent};
-    _wantDark = theme.brightness == Brightness.dark;
-    _syncDark();
+    _appearance = (
+      dark: theme.brightness == Brightness.dark,
+      zoom: MediaQuery.textScalerOf(context).scale(100).round().clamp(50, 300),
+    );
+    _syncAppearance();
     final key = (widget.html, noScripts, offline, lowPower, _libraries.length, _storyKey);
     if (key == _loaded) {
       _pushColors();
@@ -178,8 +183,6 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
       perf: tavernPerfLog,
     );
     final controller = _controller ??= WebViewController();
-    final textZoom = MediaQuery.textScalerOf(context).scale(100).round().clamp(50, 300);
-    final dark = theme.brightness == Brightness.dark;
     _live = _untold = false;
     unawaited(() async {
       await Future.wait(
@@ -200,10 +203,11 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
         ].map((f) => f.catchError((_) {})),
       );
       if (!mounted || controller != _controller) return;
-      await _guard.attach(controller, dark: dark, textZoom: textZoom).catchError((_) {});
+      final appearance = _appearance;
+      await _guard.attach(controller, dark: appearance.dark, textZoom: appearance.zoom).catchError((_) {});
       if (!mounted || controller != _controller) return;
-      _darkSent = dark;
-      _syncDark();
+      _sentAppearance = appearance;
+      _syncAppearance();
       await controller.loadHtmlString(document, baseUrl: tavernFrameBaseUrl).catchError((_) {});
     }());
   }
