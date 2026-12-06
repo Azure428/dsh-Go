@@ -3004,14 +3004,7 @@ class _Shown extends ConsumerWidget {
             TavernIslandPart() when !settled => const SizedBox.shrink(),
             TavernIslandPart(:final html) => Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),
-              child: TavernIslandMessage(
-                chatId: chatId,
-                nodeId: message.nodeId,
-                text: message.text,
-                name: message.speaker,
-                user: message.role == TavernRole.user,
-                child: island(html),
-              ),
+              child: TavernIslandMessage(chatId: chatId, message: message, child: island(html)),
             ),
             TavernComponentPart(:final component) => Padding(
               padding: const EdgeInsets.symmetric(vertical: 6),

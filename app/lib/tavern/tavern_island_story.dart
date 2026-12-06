@@ -82,21 +82,14 @@ final class TavernIslandStory {
     );
   }
 
-  /// What the island in [nodeId]'s message is told (its page's
+  /// What the island in [message] is told (its page's
   /// TavernIslandStory script): its floor, its variables, the latest's, the
   /// chat's, the character's and the global ones, its words, and the words
   /// of the floors it may read — its own, the first and the latest (each
   /// with its variables); [persona] is the reader's name (name1). Null for a
   /// message not on the path.
-  Map<String, Object?>? forMessage(
-    String nodeId, {
-    required String text,
-    required String name,
-    required bool user,
-    String persona = '',
-    String? chatId,
-  }) {
-    final at = floors[nodeId];
+  Map<String, Object?>? forMessage(TavernMessage message, {String persona = '', String? chatId}) {
+    final at = floors[message.nodeId];
     if (at == null) return null;
     Map<String, Object?> floor(TavernIslandWords w) => {
       'name': w.name,
@@ -105,7 +98,13 @@ final class TavernIslandStory {
       'message': w.message,
       'data': w.data,
     };
-    final role = user ? 'user' : 'assistant';
+    // A sibling swipe can still be on screen while the selected path changes.
+    // Its floor number is shared, but its own role, hidden flag and words are physical.
+    final role = switch (message.role) {
+      TavernRole.user => 'user',
+      TavernRole.character => 'assistant',
+      TavernRole.narrator || TavernRole.system => 'system',
+    };
     return {
       'messageId': at.floor,
       'last': last.floor,
@@ -114,8 +113,8 @@ final class TavernIslandStory {
       'chat': chat,
       'global': global,
       'character': character,
-      'message': text,
-      'name': name,
+      'message': message.text,
+      'name': message.speaker,
       'role': role,
       'name1': persona,
       'name2': characterName,
@@ -124,7 +123,13 @@ final class TavernIslandStory {
       'floors': {
         for (final n in {0, last.floor})
           if (words[n] case final w? when n != at.floor) '$n': floor(w),
-        '${at.floor}': floor((name: name, role: role, hidden: false, message: text, data: at.data)),
+        '${at.floor}': floor((
+          name: message.speaker,
+          role: role,
+          hidden: message.hidden,
+          message: message.text,
+          data: at.data,
+        )),
       },
     };
   }
