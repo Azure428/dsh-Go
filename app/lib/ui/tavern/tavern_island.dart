@@ -75,6 +75,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   late final WebViewGuard _guard = WebViewGuard(onGone: _onGone);
   double _height = 48;
   bool _gone = false;
+  int _generation = 0;
   (String, bool, bool, bool, int, String?)? _loaded;
 
   /// Its turn to load came ([_IslandQueue]).
@@ -140,7 +141,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   /// Loads the page, again when what it shows or how it is guarded changes.
   void _open() {
     final theme = Theme.of(context);
-    if (_waiting) return;
+    if (_waiting || _gone) return;
     final (noScripts, offline, lowPower) = ref.read(
       tavernSettingsProvider.select((s) => (s.islandNoScripts, s.islandOffline, s.lowPower)),
     );
@@ -178,6 +179,10 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
       perf: tavernPerfLog,
     );
     final controller = _controller ??= WebViewController();
+    final generation = ++_generation;
+    // Each mode loads into the same controller. Only the latest setup may
+    // navigate after its platform calls return.
+    bool current() => mounted && !_gone && generation == _generation && controller == _controller;
     final textZoom = MediaQuery.textScalerOf(context).scale(100).round().clamp(50, 300);
     final dark = theme.brightness == Brightness.dark;
     _live = _untold = false;
@@ -191,6 +196,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
             NavigationDelegate(
               onNavigationRequest: _onNavigation,
               onPageFinished: (_) {
+                if (!mounted || _gone || controller != _controller) return;
                 _pageLoaded = true;
                 _shown = null;
                 _pushColors();
@@ -199,9 +205,9 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
           ),
         ].map((f) => f.catchError((_) {})),
       );
-      if (!mounted || controller != _controller) return;
+      if (!current()) return;
       await _guard.attach(controller, dark: dark, textZoom: textZoom).catchError((_) {});
-      if (!mounted || controller != _controller) return;
+      if (!current()) return;
       _darkSent = dark;
       _syncDark();
       await controller.loadHtmlString(document, baseUrl: tavernFrameBaseUrl).catchError((_) {});
