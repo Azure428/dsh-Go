@@ -539,7 +539,7 @@ void main() {
     Future<void> begin() async {
       await tester.enterText(find.byType(TextField), '大家好');
       await tester.pump();
-      await tester.tap(find.byIcon(AppIcons.send));
+      await tester.tap(find.bySemanticsLabel('发送'));
       await tester.pump();
     }
 
