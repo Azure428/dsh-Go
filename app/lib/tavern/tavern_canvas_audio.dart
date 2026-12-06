@@ -2,6 +2,7 @@
 // and 'ambient'): the lists and settings its scripts set, kept on this phone
 // per chat. The page plays; what is playing goes with the page.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/widgets.dart';
@@ -114,31 +115,53 @@ final tavernCanvasAudioProvider = NotifierProvider.family<TavernCanvasAudio, Map
   TavernCanvasAudio.new,
 );
 
+typedef TavernAudioCommandSender = Future<void> Function(Map<String, Object?> command);
+
 class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   TavernCanvasAudio(this.chatId);
 
   final String chatId;
-  Future<void> Function(Map<String, Object?> command)? _send;
+  final _pages = <TavernAudioCommandSender, Map<String, TavernAudioNow>>{};
+  TavernAudioCommandSender? _send;
 
   @override
   Map<String, TavernAudioNow> build() => const {};
 
-  /// The page that takes commands now ([send]), or none.
-  void attach(Future<void> Function(Map<String, Object?> command) send) => _send = send;
-
-  /// [send]'s page is gone: nothing playing to show, unless another took over.
-  void detach(Future<void> Function(Map<String, Object?> command) send) {
-    if (_send != send) return;
-    _send = null;
-    state = const {};
+  /// The last page opened takes commands until it leaves the chat.
+  void attach(TavernAudioCommandSender send) {
+    if (_send == send) return;
+    final last = _pages.remove(send) ?? (_send == null ? state : const <String, TavernAudioNow>{});
+    _pages[send] = last;
+    _send = send;
+    if (identical(last, state)) return;
+    // A page attaches in initState, while the widget tree is building.
+    scheduleMicrotask(() {
+      if (ref.mounted && _send == send) _publish(_pages[send]!);
+    });
   }
 
-  /// What the page says ({bgm: {title, playing, tracks, settings}, ambient: …}).
-  void report(Object? json) {
+  /// Return control and the last live report to the page exposed underneath.
+  void detach(TavernAudioCommandSender send) {
+    _pages.remove(send);
+    if (_send != send) return;
+    _send = _pages.keys.lastOrNull;
+    _publish(_pages[_send] ?? const {});
+  }
+
+  /// The page's current players. Covered pages keep their own readout for
+  /// when they resume control. A disposed page has no readout to update.
+  void report(Object? json, {TavernAudioCommandSender? source}) {
+    if (source != null && !_pages.containsKey(source)) return;
     final next = {
       if (json is Map)
         for (final type in tavernAudioChannels) type: ?TavernAudioNow.fromJson(json[type]),
     };
+    final sender = source ?? _send;
+    if (sender != null) _pages[sender] = next;
+    if (sender == _send) _publish(next);
+  }
+
+  void _publish(Map<String, TavernAudioNow> next) {
     if (next.length != state.length || next.entries.any((e) => state[e.key] != e.value)) state = next;
   }
 

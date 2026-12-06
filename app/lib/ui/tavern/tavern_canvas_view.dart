@@ -381,7 +381,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         _avatars.reset();
         widget.calls?.hostButtons.value = const [];
         widget.calls?.pageReady();
-        _audio?.report(null);
+        _audio?.report(null, source: _sendAudio);
         if (_hidden) _suspendAudio(true);
         _pushPersonas();
         _pushAudio();
@@ -431,7 +431,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       case 'audio':
         if (widget.calls?.chatId case final chat?) unawaited(tavernSaveAudio(chat, data['state']).catchError((_) {}));
       case 'audioNow':
-        _audio?.report(data['now']);
+        _audio?.report(data['now'], source: _sendAudio);
       case 'perf':
         debugPrint(tavernPerfLine('canvas', data, lowPower: ref.read(tavernSettingsProvider).lowPower));
     }
@@ -582,7 +582,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     _pageGone();
     // Its script buttons too, even while the new page waits for what it loads.
     widget.calls?.hostButtons.value = const [];
-    _audio?.report(null);
+    _audio?.report(null, source: _sendAudio);
     setState(() {
       _guard = WebViewGuard(onGone: _onGone);
       _controller = null;
