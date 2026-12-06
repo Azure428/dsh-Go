@@ -1,0 +1,128 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const html = readFileSync(process.env.DSH_HISTORY_PAGE, 'utf8');
+const tag = '<script nonce="n0nce">';
+const program = html.slice(html.lastIndexOf(tag) + tag.length, html.lastIndexOf('</script></body>'));
+
+class Element extends EventTarget {
+  children = [];
+  dataset = {};
+  attrs = {};
+  classList = { contains: (s) => this.className === s, toggle() {} };
+  setAttribute(k, v) { this.attrs[k] = v; }
+  getAttribute(k) { return this.attrs[k]; }
+  get firstElementChild() { return this.children[0]; }
+  get firstChild() { return this.firstElementChild; }
+  get lastElementChild() { return this.children.at(-1); }
+  get nextElementSibling() { return this.parentNode.children[this.parentNode.children.indexOf(this) + 1]; }
+  insertBefore(child, before) {
+    child.remove();
+    this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+    child.parentNode = this;
+  }
+  appendChild(child) { this.insertBefore(child, null); }
+  remove() {
+    if (this.parentNode) this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+    this.parentNode = null;
+  }
+  querySelectorAll(s) { return this.children.flatMap(c => [...(s === '.' + c.className ? [c] : []), ...c.querySelectorAll(s)]); }
+  querySelector(s) { return this.querySelectorAll(s)[0]; }
+}
+
+function canvas() {
+  const chat = new Element(), older = new Element(), sent = [];
+  older.hidden = true;
+  let measurements = 0;
+  // The fake layout gives every row its markup as a height, so edits and
+  // prepends shift later rows. No browser-provided scroll anchoring is used.
+  const height = row => Number(row.querySelector('.mes_text').innerHTML);
+  const buttonHeight = () => older.hidden ? 0 : 32;
+  const top = row => buttonHeight() + chat.children.slice(0, chat.children.indexOf(row)).reduce((h, e) => h + height(e), 0);
+  const body = { get scrollHeight() { return buttonHeight() + chat.children.reduce((h, e) => h + height(e), 0); } };
+  const document = {
+    body, getElementById: id => id === 'chat' ? chat : id === 'dsh-older' ? older : null,
+    createElement() {
+      const e = new Element();
+      e.getBoundingClientRect = () => {
+        measurements++;
+        const y = top(e) - w.scrollY;
+        return { top: y, bottom: y + height(e), height: height(e) };
+      };
+      return e;
+    },
+  };
+  const w = {
+    document, innerHeight: 200, scrollY: 0, scrollX: 0, setTimeout, clearTimeout,
+    scrollTo(x, y) { this.scrollY = Math.max(0, Math.min(typeof x === 'object' ? x.top : y, body.scrollHeight - this.innerHeight)); },
+    customElements: { get: () => true }, IntersectionObserver: class { observe() {} unobserve() {} },
+    DshTavern: { postMessage: s => sent.push(JSON.parse(s)) },
+  };
+  w.window = w;
+  vm.runInNewContext(program, w);
+  return { w, chat, older, top, sent, measures: () => measurements };
+}
+const floors = (n, start = 0) => Array.from({ length: n }, (_, i) =>
+  ({ node: 'floor-' + (start + i), mesid: start + i, html: String(40 + (i % 3) * 10) }));
+
+test('history requests are explicit, single-flight, and stop at the oldest page', () => {
+  const { w, chat, older, sent, top, measures } = canvas();
+  const path = floors(527);
+  w.dsh.render(path.slice(-60));
+  w.dsh.setOlder(true);
+  let requests = 0;
+  for (let n = 60; n < path.length; n += 60) {
+    w.scrollY = 42;
+    const anchor = chat.firstChild, before = top(anchor) - w.scrollY, reads = measures();
+    older.dispatchEvent(new Event('click'));
+    older.dispatchEvent(new Event('click'));
+    assert.equal(sent.filter(x => x.type === 'older').length, ++requests);
+    w.dsh.render(path.slice(-Math.min(path.length, n + 60)));
+    w.dsh.setOlder(n + 60 < path.length);
+    assert.ok(chat.children.includes(anchor));
+    assert.equal(top(anchor) - w.scrollY, before);
+    assert.ok(measures() - reads <= 28, 'anchor geometry grows logarithmically with loaded floors');
+  }
+  assert.equal(chat.children.length, 527);
+  assert.ok(older.hidden);
+  older.dispatchEvent(new Event('click'));
+  assert.equal(sent.filter(x => x.type === 'older').length, 8);
+  assert.deepEqual(chat.children.map(e => e.dataset.node), path.map(e => e.node));
+});
+
+test('changing an earlier height, replacing the viewed floor, switching branch and following bottom', () => {
+  const { w, chat, top, measures } = canvas();
+  const path = floors(517);
+  w.dsh.render(path);
+  const row = chat.children[200];
+  w.scrollY = top(row) + 14;
+  const before = measures();
+  const edited = path.map((e, i) => i === 19 ? { ...e, html: '8000' } : e);
+  w.dsh.render(edited);
+  assert.equal(top(row) - w.scrollY, -14);
+  const swipe = edited.map((e, i) => i === 200 ? { ...e, node: 'alternate', html: '95' } : e);
+  w.dsh.render(swipe);
+  assert.equal(top(chat.children[200]) - w.scrollY, -14);
+  const branch = [...swipe.slice(0, 140), ...floors(300, 600)];
+  w.dsh.render(branch);
+  assert.equal(top(chat.children[200]) - w.scrollY, -14);
+  assert.ok(measures() - before < 45);
+  w.scrollTo(0, Infinity);
+  w.dsh.render([...branch, ...floors(1, 999)]);
+  assert.equal(w.scrollY + w.innerHeight, w.document.body.scrollHeight);
+});
+
+test('a swipe from deep inside a tall card to a short alternate keeps that alternate in view', () => {
+  const { w, chat, top } = canvas();
+  const path = floors(520);
+  path[240] = { ...path[240], html: '12000' };
+  w.dsh.render(path);
+  w.scrollY = top(chat.children[240]) + 8200;
+  const next = path.slice();
+  next[240] = { ...path[240], node: 'short-alternate', html: '72' };
+  w.dsh.render(next);
+  const newTop = top(chat.children[240]) - w.scrollY;
+  assert.ok(newTop >= 0 && newTop < w.innerHeight, String(newTop));
+});

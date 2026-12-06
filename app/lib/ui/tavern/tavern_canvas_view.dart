@@ -43,6 +43,7 @@ typedef TavernCanvasBuilder = Widget Function({
   required List<TavernCanvasEntry> entries,
   required ValueListenable<(String, String)?> streaming,
   required void Function(String nodeId) onMenu,
+  Future<void> Function()? onOlder,
   TavernCanvasCalls? calls,
 });
 
@@ -70,16 +71,24 @@ final tavernSPresetRuntimeProvider = FutureProvider<String>(
 /// Builds the canvas. Tests swap it.
 final tavernCanvasBuilderProvider = Provider<TavernCanvasBuilder>(
   (ref) =>
-      ({required entries, required streaming, required onMenu, calls}) =>
-          TavernCanvasView(entries: entries, streaming: streaming, onMenu: onMenu, calls: calls),
+      ({required entries, required streaming, required onMenu, onOlder, calls}) =>
+          TavernCanvasView(entries: entries, streaming: streaming, onMenu: onMenu, onOlder: onOlder, calls: calls),
 );
 
 class TavernCanvasView extends ConsumerStatefulWidget {
-  const TavernCanvasView({super.key, required this.entries, required this.streaming, required this.onMenu, this.calls});
+  const TavernCanvasView({
+    super.key,
+    required this.entries,
+    required this.streaming,
+    required this.onMenu,
+    this.onOlder,
+    this.calls,
+  });
 
   final List<TavernCanvasEntry> entries;
   final ValueListenable<(String, String)?> streaming;
   final void Function(String nodeId) onMenu;
+  final Future<void> Function()? onOlder;
   final TavernCanvasCalls? calls;
 
   @override
@@ -170,6 +179,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     // The chat's character came (its summary loaded) or went (a group): the
     // page is built again with its card and scripts, or without.
     if (widget.calls?.characterId() != _character) _open();
+    if ((old.onOlder == null) != (widget.onOlder == null)) _pushOlder();
     _render();
   }
 
@@ -277,6 +287,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       page: _document,
       userLabel: context.l10n.tavernYou,
       labels: TavernCanvasLabels(
+        older: context.l10n.companionLogOlder,
         letter: context.l10n.tavernLetter,
         letterFrom: context.l10n.tavernLetterFrom('{from}'),
         taken: context.l10n.tavernItemTaken,
@@ -381,7 +392,10 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         _pushAudio();
         _pushScripts();
         _render();
+        _pushOlder();
         _onStream();
+      case 'older':
+        if (widget.onOlder case final load? when _ready) unawaited(_older(load));
       case 'menu':
         if (data['node'] case final String node when node.isNotEmpty) widget.onMenu(node);
       case 'call':
@@ -495,6 +509,21 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       await controller
           .runJavaScript('window.dsh&&dsh.setPersonaAvatar(${jsonEncode(id)},${jsonEncode(url)})')
           .catchError((_) {});
+    }
+  }
+
+  void _pushOlder() {
+    final controller = _controller;
+    if (!mounted || !_ready || controller == null) return;
+    unawaited(controller.runJavaScript('window.dsh&&dsh.setOlder(${widget.onOlder != null})').catchError((_) {}));
+  }
+
+  Future<void> _older(Future<void> Function() load) async {
+    final document = _document;
+    try {
+      await load();
+    } finally {
+      if (mounted && document == _document) _pushOlder();
     }
   }
 

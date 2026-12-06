@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dsh_app/tavern/tavern_canvas.dart';
@@ -22,11 +23,37 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../support/test_fonts.dart';
 
+class _PagingTavern extends PreviewTavern {
+  final pages = <(String, int)>[];
+  Completer<void>? pauseCursor, pauseReload;
+  final cursorStarted = Completer<void>();
+  final reloadStarted = Completer<void>();
+
+  @override
+  Future<List<TavernMessage>> path(String chatId, {int limit = 60, String? beforeNodeId}) async {
+    final snapshot = await super.path(chatId, limit: limit, beforeNodeId: beforeNodeId);
+    if (beforeNodeId != null) {
+      pages.add((beforeNodeId, limit));
+      if (pauseCursor case final gate?) {
+        if (!cursorStarted.isCompleted) cursorStarted.complete();
+        await gate.future;
+      }
+    } else if (limit == 61 && pauseReload != null) {
+      final gate = pauseReload!;
+      pauseReload = null;
+      reloadStarted.complete();
+      await gate.future;
+    }
+    return snapshot;
+  }
+}
+
 /// What the canvas was last handed.
 class _Canvas {
   List<TavernCanvasEntry> entries = const [];
   ValueListenable<(String, String)?>? streaming;
   void Function(String nodeId)? onMenu;
+  Future<void> Function()? onOlder;
   TavernCanvasCalls? calls;
   var builds = 0;
 }
@@ -59,9 +86,10 @@ Future<(PreviewTavern, String, _Canvas)> _chat(
   Duration tick = Duration.zero,
   List<Override> overrides = const [],
   int lines = 0,
+  PreviewTavern? backend,
 }) async {
   SharedPreferences.setMockInitialValues({TavernSettingsController.canvasKey: true, ...prefs});
-  final tavern = PreviewTavern(tick: tick);
+  final tavern = backend ?? PreviewTavern(tick: tick);
   final String chat;
   if (group) {
     chat = (await tester.runAsync(
@@ -90,11 +118,12 @@ Future<(PreviewTavern, String, _Canvas)> _chat(
       overrides: [
         tavernProvider.overrideWith((ref) => tavern),
         ...overrides,
-        tavernCanvasBuilderProvider.overrideWithValue(({required entries, required streaming, required onMenu, calls}) {
+        tavernCanvasBuilderProvider.overrideWithValue(({required entries, required streaming, required onMenu, onOlder, calls}) {
           canvas
             ..entries = entries
             ..streaming = streaming
             ..onMenu = onMenu
+            ..onOlder = onOlder
             ..calls = calls
             ..builds += 1;
           return const SizedBox.expand(key: ValueKey('fake-canvas'));
@@ -466,6 +495,46 @@ void main() {
     canvas.onMenu!(narration.nodeId);
     await tester.pumpAndSettle();
     expect(find.text('复制'), findsOneWidget);
+  });
+
+  testWidgets('the canvas requests an older page once and hides the control on an exact boundary', (tester) async {
+    final backend = _PagingTavern();
+    final (_, _, canvas) = await _chat(tester, lines: 118, backend: backend);
+    expect(canvas.entries, hasLength(60));
+    final cursor = canvas.entries.first.nodeId;
+    final newest = canvas.entries.last.nodeId;
+    final load = canvas.onOlder!;
+    await tester.runAsync(() => Future.wait([load(), load()]));
+    await tester.pumpAndSettle();
+    expect(canvas.entries, hasLength(120));
+    expect(backend.pages, [(cursor, 61)]);
+    expect(canvas.entries.last.nodeId, newest);
+    expect(canvas.onOlder, isNull);
+  });
+
+  testWidgets('changing branch while an older page is in flight keeps the selected path', (tester) async {
+    final backend = _PagingTavern();
+    final (_, chat, canvas) = await _chat(tester, lines: 118, backend: backend);
+    final selected = canvas.entries[10].nodeId;
+    await tester.runAsync(() async {
+      final cursor = backend.pauseCursor = Completer<void>();
+      final pending = canvas.onOlder!();
+      await backend.cursorStarted.future;
+      final reload = backend.pauseReload = Completer<void>();
+      try {
+        await backend.selectNode(chat, selected);
+        await backend.reloadStarted.future;
+        cursor.complete();
+        await pending;
+      } finally {
+        if (!cursor.isCompleted) cursor.complete();
+        reload.complete();
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(canvas.entries.last.nodeId, selected);
+    expect(canvas.entries, hasLength(71));
+    expect(canvas.onOlder, isNull);
   });
 
   testWidgets('a page of display passes, one a frame, is taken in together: not a canvas build each', (tester) async {

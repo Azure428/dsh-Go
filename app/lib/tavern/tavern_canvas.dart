@@ -65,12 +65,14 @@ final class TavernCanvasLabels {
     this.failure = 'Failure',
     this.game = "A mini-game goes here; it can't be played here yet",
     this.replied = '{name} replied',
+    this.older = 'Load earlier messages',
   });
 
   final String letter, letterFrom, taken, clue, phone, phoneFrom, roll, rollCheck, success, failure, game;
 
   /// Said to a screen reader when a reply that was being written is in.
   final String replied;
+  final String older;
 
   Map<String, String> toJson() => {
     'letter': letter,
@@ -322,12 +324,13 @@ button,input,select,textarea{color-scheme:var(--dsh-scheme);}
 .mes_text img,.mes_text video,.mes_text svg{max-width:100%;height:auto;}
 .mes_text pre{white-space:pre-wrap;}
 .mes[data-streaming] .mes_text>:last-child::after,.mes[data-streaming] .mes_text:empty::after{content:"\\25CF" / "";color:var(--dsh-muted);margin-left:3px;font-size:.6em;vertical-align:middle;}
+#dsh-older{margin:8px 16px 0;}
 #dsh-live{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0;}
 ${lowPower ? tavernCalmCss : ''}
 </style>
 ${themeCss.trim().isEmpty ? '' : '<style id="st-theme-css">${themeCss.replaceAll(RegExp('</style', caseSensitive: false), r'<\/style')}</style>'}
 </head>
-<body><div id="chat"></div><div id="dsh-live" aria-live="polite" aria-atomic="true"></div>
+<body><button type="button" id="dsh-older" hidden>${_escape(labels.older)}</button><div id="chat"></div><div id="dsh-live" aria-live="polite" aria-atomic="true"></div>
 $preload
 <script nonce="$nonce">
 (function(){
@@ -376,6 +379,40 @@ $tavernScopeJs
 ${lowPower ? tavernCalmJs : ''}
   function nearBottom(){return window.innerHeight+window.scrollY>=document.body.scrollHeight-80;}
   function toBottom(){window.scrollTo(0,document.body.scrollHeight);}
+  var older=document.getElementById('dsh-older');
+  if(older)older.addEventListener('click',function(){
+    if(older.hidden||older.disabled)return;
+    older.disabled=true;post({type:'older'});
+  });
+  // The canvas is a vertical column. Find the first message crossing the
+  // viewport's top without forcing layout on each older floor.
+  function readingAnchor(){
+    var rows=chat.children,lo=0,hi=rows.length;
+    if(!hi||!rows[0].getBoundingClientRect)return null;
+    while(lo<hi){
+      var i=(lo+hi)>>>1;
+      if(rows[i].getBoundingClientRect().bottom<=0)lo=i+1;else hi=i;
+    }
+    var row=rows[lo];
+    return row&&row.dataset.node?{row:row,index:lo,top:row.getBoundingClientRect().top}:null;
+  }
+  function restoreReading(a,list){
+    if(!a)return;
+    var row=a.row;
+    if(row.parentNode!==chat){
+      // An edit may replace the element. A swipe or a different branch may
+      // replace its identity as well; keep the corresponding displayed floor.
+      var index=list.findIndex(function(e){return e.node===a.row.dataset.node;});
+      row=chat.children[index>=0?index:Math.min(a.index,list.length-1)];
+    }
+    if(!row)return;
+    var rect=row.getBoundingClientRect();
+    // A short alternate has no point corresponding to a deep offset in a
+    // tall card. Bring its beginning into view.
+    var top=-a.top>=rect.height?0:a.top;
+    var shift=rect.top-top;
+    if(Math.abs(shift)>=0.5)window.scrollTo({top:window.scrollY+shift,behavior:'instant'});
+  }
   function sig(e){return JSON.stringify([e.name||'',!!e.user,!!e.system,e.html||'']);}
   function mes(e){
     var m=document.createElement('div');
@@ -434,8 +471,18 @@ ${lowPower ? tavernCalmJs : ''}
       e.code=x.code;e.committed=!!x.committed;e.fieldPath=x.fieldPath==null?null:x.fieldPath;
       c.no(e);
     },
+    setOlder:function(available){
+      if(!older)return;
+      if(older.hidden===available){
+        var anchor=nearBottom()?null:readingAnchor();
+        older.hidden=!available;
+        restoreReading(anchor,lastList);
+      }
+      older.disabled=false;
+    },
     render:function(list){
       var stay=nearBottom()||!chat.firstChild;
+      var anchor=stay&&!(older&&older.disabled)?null:readingAnchor();
       if(stream){stream.remove();stream=null;}
       var replied=writing;writing=false;
       // A message drawn as it was is kept, not drawn again: its HTML (and
@@ -471,7 +518,7 @@ ${lowPower ? tavernCalmJs : ''}
       if(replied&&last&&fresh.indexOf(last)>=0&&last.getAttribute('is_user')!=='true')say(fill(L.replied,'name',last.getAttribute('aria-label')||''));
       // The chat's scripts start once the story is drawn, its snapshot in.
       drawn=true;startScripts();
-      if(stay)toBottom();
+      if(anchor)restoreReading(anchor,list);else if(stay)toBottom();
     },
     stream:function(name,html){
       var stay=nearBottom();
