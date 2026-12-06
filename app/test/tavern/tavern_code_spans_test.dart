@@ -184,7 +184,7 @@ void main() {
         for (final prefix in ['', '<html><body>孤 `</body></html>\n']) {
           final input = '$prefix$before$real$after';
           expect(tavernSplitComponents(input).whereType<TavernComponent>().map((p) => p.body), ['真物']);
-          expect(tavernComponentTagsOut(input), '$prefix${before}真物$after');
+          expect(tavernComponentTagsOut(input), '$prefix$before真物$after');
         }
       }
     }
