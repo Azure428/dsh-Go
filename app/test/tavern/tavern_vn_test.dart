@@ -7,6 +7,7 @@ import 'package:dsh_app/ui/tavern/tavern_chat_page.dart';
 import 'package:dsh_app/ui/tavern/tavern_settings_page.dart';
 import 'package:dsh_app/ui/tavern/tavern_vn_view.dart';
 import 'package:dsh_app/ui/theme/theme.dart';
+import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -58,6 +59,67 @@ String? _typed(WidgetTester tester) => _bodies(tester).where((b) => b.streaming)
 String _whole(WidgetTester tester) => _bodies(tester).lastWhere((b) => !b.streaming).text;
 
 void main() {
+  testWidgets('the visual novel keeps a historical paragraph across transcript edits', (tester) async {
+    const original = {'a': 'A', 'b': 'B0\n\nB1\n\nB2', 'c': 'C', 'd': 'D'};
+    final text = ValueNotifier<Map<String, String>>(original);
+    addTearDown(text.dispose);
+    final cues = <String>[];
+    await tester.pumpWidget(
+      _app(
+        Scaffold(
+          body: ValueListenableBuilder<Map<String, String>>(
+            valueListenable: text,
+            builder: (_, lines, _) => TavernVisualNovelView(
+              name: 'Reader',
+              avatarPath: null,
+              topInset: 0,
+              pages: tavernPages([
+                for (final entry in lines.entries)
+                  TavernMessage(
+                    nodeId: entry.key,
+                    role: TavernRole.character,
+                    speaker: 'Reader',
+                    text: entry.value,
+                    at: DateTime(0),
+                  ),
+              ]),
+              onPage: (page) => cues.add(page.text),
+              onMenu: (_) {},
+              footer: (_, _) => null,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'D');
+    for (var i = 0; i < 3; i++) {
+      await tester.fling(find.byKey(_box), const Offset(300, 0), 1000);
+      await tester.pumpAndSettle();
+    }
+    expect(_whole(tester), 'B1');
+    final before = cues.length;
+    Future<void> change(Map<String, String> next, String expected) async {
+      text.value = next;
+      await tester.pumpAndSettle();
+      expect(_whole(tester), expected);
+    }
+
+    await change({...original, 'a': 'A0\n\nA1\n\nA2'}, 'B1');
+    await change({'b': original['b']!, 'c': 'C', 'd': 'D'}, 'B1');
+    await change({...original, 'b': 'new first\n\nB0\n\nB1\n\nB2'}, 'B1');
+    expect(cues, hasLength(before), reason: 'the same paragraph does not cue the stage again');
+    await change({...original, 'b': 'zero\n\none\n\nrevised'}, 'revised');
+    await change({...original, 'b': 'only survivor'}, 'only survivor');
+    await change({'a': 'A0\n\nA1\n\nA2', 'c': 'C', 'd': 'D'}, 'C');
+    await change({'a': 'A0\n\nA1', 'x': 'another branch'}, 'A1');
+    // Returning to the latest line explicitly follows the next arrival.
+    await tester.tap(find.byKey(_box));
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'another branch');
+    await change({'a': 'A', 'x': 'another branch', 'z': 'new end'}, 'new end');
+  });
+
   testWidgets('the next page is typed out; a tap while it types shows it whole', (tester) async {
     await _open(tester);
     expect(_typed(tester), isNull); // what was there on opening shows whole
