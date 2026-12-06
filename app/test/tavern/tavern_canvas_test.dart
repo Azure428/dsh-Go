@@ -26,8 +26,6 @@ import '../support/test_fonts.dart';
 class _PagingTavern extends PreviewTavern {
   final pages = <(String, int)>[];
   Completer<void>? pauseCursor, pauseReload;
-  final cursorStarted = Completer<void>();
-  final reloadStarted = Completer<void>();
 
   @override
   Future<List<TavernMessage>> path(String chatId, {int limit = 60, String? beforeNodeId}) async {
@@ -35,13 +33,11 @@ class _PagingTavern extends PreviewTavern {
     if (beforeNodeId != null) {
       pages.add((beforeNodeId, limit));
       if (pauseCursor case final gate?) {
-        if (!cursorStarted.isCompleted) cursorStarted.complete();
         await gate.future;
       }
     } else if (limit == 61 && pauseReload != null) {
       final gate = pauseReload!;
       pauseReload = null;
-      reloadStarted.complete();
       await gate.future;
     }
     return snapshot;
@@ -516,21 +512,22 @@ void main() {
     final backend = _PagingTavern();
     final (_, chat, canvas) = await _chat(tester, lines: 118, backend: backend);
     final selected = canvas.entries[10].nodeId;
-    await tester.runAsync(() async {
-      final cursor = backend.pauseCursor = Completer<void>();
-      final pending = canvas.onOlder!();
-      await backend.cursorStarted.future;
-      final reload = backend.pauseReload = Completer<void>();
-      try {
-        await backend.selectNode(chat, selected);
-        await backend.reloadStarted.future;
-        cursor.complete();
-        await pending;
-      } finally {
-        if (!cursor.isCompleted) cursor.complete();
-        reload.complete();
-      }
-    });
+    final cursor = backend.pauseCursor = Completer<void>();
+    final pending = canvas.onOlder!();
+    await tester.pump();
+    expect(backend.pages, [(canvas.entries.first.nodeId, 61)]);
+    final reload = backend.pauseReload = Completer<void>();
+    try {
+      await backend.selectNode(chat, selected);
+      // The path change reaches the widget's subscription on its test clock.
+      await tester.pump();
+      expect(backend.pauseReload, isNull);
+      cursor.complete();
+      await pending;
+    } finally {
+      if (!cursor.isCompleted) cursor.complete();
+      reload.complete();
+    }
     await tester.pumpAndSettle();
     expect(canvas.entries.last.nodeId, selected);
     expect(canvas.entries, hasLength(71));
