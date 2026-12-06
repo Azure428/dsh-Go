@@ -150,10 +150,9 @@ final _blockHtml = RegExp(
 bool _hasBlockOutsideCode(String text) {
   if (!_blockHtml.hasMatch(text)) return false;
   if (!text.contains('`') && !text.contains('~')) return true;
-  final plain = text.replaceAll(tavernFence, '\n\n');
-  final spans = tavernCodeSpans(plain);
+  final spans = tavernLiteralRanges(text);
   var span = 0;
-  return _blockHtml.allMatches(plain).any((tag) {
+  return _blockHtml.allMatches(text).any((tag) {
     while (span < spans.length && tag.start >= spans[span].end) {
       span++;
     }
@@ -201,7 +200,7 @@ List<TavernPart> tavernParts(String text, {bool islands = true}) {
 
   var at = 0;
   if (islands) {
-    for (final fence in tavernFence.allMatches(source)) {
+    for (final fence in tavernProseFences(source)) {
       final html = fence[3]!;
       // Other code stays in the text, Markdown's to draw.
       if (!tavernFenceIsHtml(fence[2]!, html)) continue;
@@ -242,7 +241,7 @@ String _htmlOf(String segment) {
   }
 
   var at = 0;
-  for (final fence in tavernFence.allMatches(segment)) {
+  for (final fence in tavernProseFences(segment)) {
     blocks(segment.substring(at, fence.start));
     final code = fence[3]!.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     out.add('<pre><code>$code</code></pre>');
