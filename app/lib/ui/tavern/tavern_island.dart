@@ -20,7 +20,7 @@ import '../../tavern/tavern_page_perf.dart';
 import '../../tavern/tavern_provider.dart' show tavernPersonaSelectionProvider;
 import '../../tavern/tavern_settings.dart';
 import '../web/web_view_guard.dart';
-import 'tavern_canvas_view.dart' show tavernCanvasLibrariesProvider, tavernLibraryNames;
+import 'tavern_canvas_view.dart' show tavernLibrariesProvider;
 import 'tavern_toasts.dart';
 
 /// Builds the island for a part's HTML. Tests swap it.
@@ -84,6 +84,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   /// YAML, what they may read of the story; not loaded while either is on
   /// its way.
   List<String> _libraries = const [];
+  ({TavernOptionalLibraries? libraries, bool readsStory})? _needs;
   Map<String, Object?>? _story;
 
   /// What of [_story] is this island's own (its floor, its words): the
@@ -111,7 +112,10 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   @override
   void didUpdateWidget(TavernHtmlIsland old) {
     super.didUpdateWidget(old);
-    if (old.html != widget.html) _open();
+    if (old.html != widget.html) {
+      _needs = null;
+      _waiting = true; // _prepare selects this HTML's libraries before loading it.
+    }
   }
 
   /// The theme's colours for the page, and the last set the loaded page was given.
@@ -276,18 +280,19 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   /// Works out what its scripts get. A page that reads its own message
   /// must wait for that actual floor, even when an older story is ready.
   ({String chatId, Object? error})? _prepare() {
-    final scripted =
-        !ref.watch(tavernSettingsProvider.select((s) => s.islandNoScripts)) && tavernIslandHasScript(widget.html);
-    final libraries = scripted ? ref.watch(tavernCanvasLibrariesProvider) : null;
-    final at = scripted && tavernIslandReadsStory(widget.html) ? TavernIslandMessage.maybeOf(context) : null;
+    final (loaded, noScripts) = ref.watch(tavernSettingsProvider.select((s) => (s.loaded, s.islandNoScripts)));
+    final needs = !loaded || noScripts
+        ? null
+        : _needs ??= tavernIslandHasScript(widget.html)
+            ? (libraries: tavernIslandOptionalLibraries(widget.html), readsStory: tavernIslandReadsStory(widget.html))
+            : (libraries: null, readsStory: false);
+    final selection = needs?.libraries;
+    final libraries = selection == null ? null : ref.watch(tavernLibrariesProvider(selection));
+    final at = (needs?.readsStory ?? false) ? TavernIslandMessage.maybeOf(context) : null;
     final story = at == null ? null : ref.watch(tavernIslandStoryProvider(at.chatId));
     // The reader's name (SillyTavern's name1).
     final persona = at == null ? null : ref.watch(tavernPersonaSelectionProvider(at.chatId));
-    // zod and YAML (over half a megabyte) only where the page could use them.
-    final libs = [
-      for (final (i, code) in (libraries?.value ?? const <String>[]).indexed)
-        if (tavernIslandNeeds(tavernLibraryNames[i], widget.html)) code,
-    ];
+    final libs = libraries?.value ?? const <String>[];
     final name1 = persona?.value?.persona?.name;
     final from = (story?.value, at?.nodeId, at?.text, name1);
     final read = from == _storyFrom
@@ -306,11 +311,12 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
         ? (chatId: at.chatId, error: story?.error)
         : null;
     final waiting =
+        !loaded ||
         missing != null ||
         (libraries?.isLoading ?? false) ||
         (story?.isLoading ?? false) ||
         (persona?.isLoading ?? false);
-    if (waiting == _waiting && libs.length == _libraries.length && from == _storyFrom) return missing;
+    if (waiting == _waiting && identical(libs, _libraries) && from == _storyFrom) return missing;
     _storyFrom = from;
     // What else moves without loading the page again.
     const told = ['latest', 'chat', 'last', 'global', 'character', 'floors'];
@@ -318,7 +324,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
     final moved = _story != null && read != null && own == _storyKey;
     // Kept for whenever it loads again (a theme change), though not a reason to.
     _story = read;
-    if (waiting == _waiting && libs.length == _libraries.length && own == _storyKey) {
+    if (waiting == _waiting && identical(libs, _libraries) && own == _storyKey) {
       // The rest of the story moved: the page is told, not loaded again.
       if (moved) _live ? _tell() : _untold = true;
       return missing;
@@ -369,8 +375,16 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   Widget build(BuildContext context) {
     // Its guards or 省电渲染 changed: load again.
     ref.listen(
-      tavernSettingsProvider.select((s) => (s.islandNoScripts, s.islandOffline, s.lowPower)),
-      (_, _) => _open(),
+      tavernSettingsProvider.select((s) => (s.loaded, s.islandNoScripts, s.islandOffline, s.lowPower)),
+      (previous, next) {
+        if (previous?.$1 != next.$1 || previous?.$2 != next.$2) {
+          // A queued load may run before the next build selects this mode's
+          // libraries and story. _prepare will reopen once they have settled.
+          _waiting = true;
+        } else {
+          _open();
+        }
+      },
     );
     final missing = _prepare();
     if (missing != null) {
