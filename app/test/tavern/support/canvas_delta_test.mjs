@@ -37,23 +37,46 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0]; }
 }
 
-function canvas() {
+function canvas({ rowHeight = 50 } = {}) {
   const chat = new Element();
   const observed = new Set();
-  const document = { body: {}, createElement: () => new Element(), getElementById: () => chat };
+  const posted = [], events = new EventTarget(), timers = new Map();
+  let layouts = 0, nextTimer = 0;
+  const body = { get scrollHeight() { return chat.children.length * rowHeight; } };
+  const document = {
+    body, getElementById: () => chat, createElement() {
+      const el = new Element();
+      el.style = {};
+      el.getBoundingClientRect = () => {
+        layouts++;
+        const top = chat.children.indexOf(el) * rowHeight - w.scrollY;
+        return { top, bottom: top + rowHeight, height: rowHeight };
+      };
+      return el;
+    },
+  };
   const w = {
-    document, setTimeout, clearTimeout, scrollTo() {},
+    document, innerHeight: 200, scrollY: 0,
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
+    scrollTo({ top }) { w.scrollY = Math.max(0, Math.min(top, body.scrollHeight - w.innerHeight)); },
     customElements: { get: () => true },
     IntersectionObserver: class {
       observe(row) { observed.add(row); }
       unobserve(row) { observed.delete(row); }
     },
-    DshTavern: { postMessage() {} },
+    DshTavern: { postMessage(raw) { posted.push(JSON.parse(raw)); } },
   };
   w.window = w;
   const script = fixture.page.match(/<script nonce="test">([\s\S]*)<\/script><\/body>/)[1];
   vm.runInNewContext(script, w);
-  return { chat, observed, render: w.dsh.render };
+  return {
+    chat, observed, render: w.dsh.render, posted, events, w,
+    get layouts() { return layouts; },
+    flush() { const work = [...timers.values()]; timers.clear(); work.forEach(f => f()); },
+  };
 }
 
 test('full draw, append, reorder, edit, remove, empty and new path', () => {
@@ -85,4 +108,36 @@ test('removing or replacing an earlier row never detaches its surviving neighbou
   assert.equal(chat.children[1], third);
   assert.equal(third.moves, 0);
   assert.deepEqual(observed, new Set(chat.children));
+});
+
+test('a replacement renderer restores the measured floor and offset after a scroll burst', () => {
+  const list = Array.from({ length: 500 }, (_, i) => ({ ...fixture.expected[0][0], node: 'r' + i, mesid: i }));
+  const old = canvas();
+  old.render(list);
+  assert.equal(old.w.scrollY, 24800); // An ordinary first draw still opens at the bottom.
+  const before = old.layouts;
+  for (let i = 0; i < 100; i++) {
+    old.w.scrollY = 834 + i;
+    old.events.dispatchEvent(new Event('scroll'));
+  }
+  old.flush();
+  const reports = old.posted.filter(e => e.type === 'reading');
+  assert.equal(reports.length, 1, 'coalesce 100 scroll positions into one bridge message');
+  assert.equal(reports[0].node, 'r18');
+  assert.equal(reports[0].top, -33);
+  assert.ok(old.layouts - before <= 12, 'only probe the top visible floor');
+  const fresh = canvas();
+  fresh.render([{ ...list[0], node: 'new' }, ...list], reports[0]);
+  assert.equal(fresh.w.scrollY, 983, 'retain the floor when the prefix changes height');
+  const missing = canvas();
+  missing.render(list.slice(100), reports[0]);
+  assert.equal(missing.w.scrollY, 19800);
+
+  old.w.scrollTo({ top: 99999 }); old.events.dispatchEvent(new Event('scroll')); old.flush();
+  assert.equal(old.posted.filter(e => e.type === 'reading').at(-1).node, null);
+  old.events.dispatchEvent(new Event('scroll')); old.flush();
+  assert.equal(old.posted.filter(e => e.type === 'reading').length, 2);
+  old.w.scrollY = 499; old.events.dispatchEvent(new Event('scroll'));
+  old.events.dispatchEvent(new Event('pagehide')); old.flush();
+  assert.equal(old.posted.filter(e => e.type === 'reading').length, 2);
 });
