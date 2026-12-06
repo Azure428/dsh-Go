@@ -124,3 +124,33 @@ for (const weak of [true, false]) {
     assert.throws(current, /not called from a message/);
   });
 }
+
+for (const weak of [true, false]) {
+  test('a retired row cannot add a delayed listener as a page listener, WeakRef ' + weak, async () => {
+    const { w, effects, calls, chat } = page(weak);
+    const entries = [{ node: 'n0', mesid: 0, name: 'C',
+      html: '<script>effects.push((add, name) => add("probe", () => effects.push(name)))</script>' }];
+    w.dsh.render(entries);
+    w.dsh.answer({ id: calls.find(c => c.method === 'snapshot').id, ok: true, result: {
+      messages: path.slice(0, 1), variables: [],
+    } });
+    await turn();
+    const registerOld = effects.pop();
+    const oldRow = chat.firstElementChild;
+    oldRow.remove();
+    w.dsh.render(entries);
+    await turn();
+    const registerCurrent = effects.pop();
+    chat.appendChild(oldRow);
+
+    const global = w.eventOn('probe', () => effects.push('page'));
+    registerCurrent(w.eventOn, 'current');
+    for (const add of [w.eventOn, w.eventOnce, w.eventMakeFirst, w.eventMakeLast]) {
+      registerOld(add, 'retired');
+    }
+    await w.eventEmit('probe');
+    assert.deepEqual(effects, ['page', 'current']);
+    global.stop();
+    assert.doesNotThrow(() => registerOld(w.eventOn, 'retired').stop());
+  });
+}

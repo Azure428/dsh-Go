@@ -1082,10 +1082,11 @@ ${lowPower ? tavernCalmJs : ''}
     var limit=Error.stackTraceLimit;Error.stackTraceLimit=200;
     var stack=String(new Error().stack||'');Error.stackTraceLimit=limit;
     var k=/dsh-mes-(\\d+)\\.js/.exec(stack),m=k?marked(+k[1]):null;
+    // A named script from a retired row is different from a page caller.
     if(k)return m&&m.isConnected&&m.dataset.node?m:null;
     if(document.currentScript)m=owner(document.currentScript);
     if(!m&&window.event&&window.event.target)m=owner(window.event.target);
-    return m&&m.isConnected&&m.dataset.node?m:null;
+    return m&&m.isConnected&&m.dataset.node?m:undefined;
   }
   // Outside a message it throws, as the public page says.
   function getCurrentMessageId(){
@@ -1181,6 +1182,7 @@ ${lowPower ? tavernCalmJs : ''}
   // 监听和发送事件 page); first and last move it to that end.
   function listen(n,fn,once,where){
     if(typeof fn!=='function')throw new TypeError('a listener is a function');
+    if(callerMessage()===null)return {stop:function(){}};
     var k=evName(n),list=on[k]||(on[k]=[]);
     var at=-1;for(var i=0;i<list.length;i++)if(list[i].fn===fn)at=i;
     if(at>=0&&!where)return {stop:function(){eventRemoveListener(n,fn);}};
