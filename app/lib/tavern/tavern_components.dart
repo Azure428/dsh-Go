@@ -75,13 +75,15 @@ List<Object> tavernSplitComponents(String text) {
   final buffer = StringBuffer();
   var at = 0;
   var pos = 0;
-  List<TavernCodeSpan>? spans;
+  List<({int start, int end})>? spans;
   var span = 0;
   while (pos < text.length) {
     final m = _tag.allMatches(text, pos).firstOrNull;
     if (m == null) break;
-    final code = spans ??= tavernCodeSpans(text);
-    while (span < code.length && m.start >= code[span].end) span++;
+    final code = spans ??= tavernLiteralRanges(text);
+    while (span < code.length && m.start >= code[span].end) {
+      span++;
+    }
     if (span < code.length && m.start >= code[span].start) {
       pos = code[span].end;
       continue;
@@ -113,7 +115,7 @@ final _outTail = RegExp(r'<(?:/?(?:d(?:s(?:h(?:-[^<>]*)?)?)?)?)?$', caseSensitiv
 String tavernComponentTagsOut(String text) {
   if (!text.contains('<')) return text;
   if (!_outTag.hasMatch(text) && !_outTail.hasMatch(text)) return text;
-  final spans = tavernCodeSpans(text);
+  final spans = tavernLiteralRanges(text);
   if (spans.isEmpty) return text.replaceAll(_outTag, '').replaceAll(_outTail, '');
   final out = StringBuffer();
   var at = 0;
