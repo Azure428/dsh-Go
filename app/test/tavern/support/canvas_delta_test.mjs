@@ -10,7 +10,11 @@ class Element {
   moves = 0;
   dataset = {};
   attrs = new Map();
-  classList = { contains: (s) => this.className === s, toggle() {} };
+  classes = new Set();
+  classList = {
+    contains: s => this.className === s || this.classes.has(s),
+    toggle: (s, on) => on ? this.classes.add(s) : this.classes.delete(s),
+  };
   addEventListener() {}
   setAttribute(key, value) { this.attrs.set(key, value); }
   getAttribute(key) { return this.attrs.get(key); }
@@ -37,17 +41,17 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0]; }
 }
 
-function canvas({ rowHeight = 50 } = {}) {
+function canvas({ rowHeight = 50, unpainted } = {}) {
   const chat = new Element();
-  const observed = new Set();
+  const observed = new Set(), samples = new Map();
   const posted = [], events = new EventTarget(), timers = new Map();
   let layouts = 0, nextTimer = 0;
   const heights = new Map(), observers = new Set();
-  const start = i => {
-    let y = i * rowHeight;
-    for (const [row,h] of heights) if (chat.children.indexOf(row) < i) y += h - rowHeight;
-    return y;
+  const height = el => {
+    if (el.dataset.node !== unpainted?.node) return heights.get(el) ?? rowHeight;
+    return el.classList.contains('dsh-off') && el.style.contentVisibility !== 'visible' ? 160 : unpainted.height;
   };
+  const start = i => chat.children.slice(0, i).reduce((y, row) => y + height(row), 0);
   const body = { get scrollHeight() { return start(chat.children.length); } };
   const document = {
     body, getElementById: () => chat, createElement() {
@@ -55,8 +59,8 @@ function canvas({ rowHeight = 50 } = {}) {
       el.style = {};
       el.getBoundingClientRect = () => {
         layouts++;
-        const top = start(chat.children.indexOf(el)) - w.scrollY, height = heights.get(el) ?? rowHeight;
-        return { top, bottom: top + height, height };
+        const top = start(chat.children.indexOf(el)) - w.scrollY, size = height(el);
+        return { top, bottom: top + size, height: size };
       };
       return el;
     },
@@ -75,17 +79,26 @@ function canvas({ rowHeight = 50 } = {}) {
     scrollTo({ top }) { w.scrollY = Math.max(0, Math.min(top, body.scrollHeight - w.innerHeight)); },
     customElements: { get: () => true },
     IntersectionObserver: class {
-      observe(row) { observed.add(row); }
+      constructor(fn) { this.fn = fn; }
+      observe(row) { samples.set(row, this.fn); observed.add(row); }
       unobserve(row) { observed.delete(row); }
     },
     DshTavern: { postMessage(raw) { posted.push(JSON.parse(raw)); } },
   };
+  if (unpainted) {
+    let y = 0;
+    Object.defineProperty(w, 'scrollY', {
+      get() { y = Math.max(0, Math.min(y, body.scrollHeight - w.innerHeight)); return y; },
+      set(value) { y = value; },
+    });
+  }
   w.window = w;
   const script = fixture.page.match(/<script nonce="test">([\s\S]*)<\/script><\/body>/)[1];
   vm.runInNewContext(script, w);
   return {
     chat, observed, render: w.dsh.render, posted, events, w,
     get layouts() { return layouts; },
+    intersect(row, seen) { samples.get(row)([{ target: row, isIntersecting: seen }]); },
     get waiting() { return observers.size; },
     queuedHeight() { return [...observers][0].callback; },
     resize(row, height) { heights.set(row, height); for (const o of [...observers]) if (o.row === row) o.callback(); },
@@ -142,6 +155,7 @@ test('a replacement renderer restores the measured floor and offset after a scro
   assert.ok(old.layouts - before <= 12, 'only probe the top visible floor');
   const fresh = canvas();
   fresh.render([{ ...list[0], node: 'new' }, ...list], reports[0]);
+  assert.equal(fresh.posted.filter(e => e.type === 'reading').at(-1).top, -33);
   assert.equal(fresh.w.scrollY, 983, 'retain the floor when the prefix changes height');
   const missing = canvas();
   missing.render(list.slice(100), reports[0]);
@@ -180,4 +194,22 @@ test('a late height restores a deep card once unless the reader moves on', () =>
     c.resize(target, 1500);
     assert.equal(c.w.scrollY, 100);
   }
+});
+
+test('the restored row retains real layout until normal offscreen recycling resumes', () => {
+  const c = canvas({ rowHeight: 1000, unpainted: { node: 'r1', height: 10000 } });
+  c.w.innerHeight = 600;
+  const rows = Array.from({ length: 4 }, (_, i) => ({ ...fixture.expected[0][0], node: 'r' + i, mesid: i }));
+  c.render(rows, { node: 'r1', top: -7400 });
+  const target = c.chat.children[1];
+  assert.equal(c.w.scrollY, 8400);
+  assert.equal(target.getBoundingClientRect().height, 10000);
+  assert.equal(target.getBoundingClientRect().top, -7400);
+  c.intersect(target, false); // Queued before the restore.
+  assert.equal(target.classList.contains('dsh-off'), false);
+  c.intersect(target, true);
+  c.w.scrollTo({ top: Infinity });
+  c.intersect(target, false);
+  assert.equal(target.classList.contains('dsh-off'), true);
+  assert.equal(target.getBoundingClientRect().height, 160);
 });

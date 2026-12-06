@@ -16,6 +16,8 @@ import '../chat/support/harness.dart';
 import '../web/support/fake_webview.dart';
 
 class _Settings extends TavernSettingsController {
+  void enableLowPower() => state = state.copyWith(lowPower: true);
+
   @override
   TavernSettings build() => const TavernSettings(loaded: true, islandNoScripts: true);
 }
@@ -23,8 +25,8 @@ class _Settings extends TavernSettingsController {
 class _UnavailableWebViewPlatform extends WebViewPlatform {}
 
 void main() {
-  for (final atBottom in [false, true]) {
-    testWidgets('renderer recovery uses the current document reading position (at bottom: $atBottom)', (tester) async {
+  for (final mode in ['reading', 'at bottom', 'settings reload']) {
+    testWidgets('renderer recovery uses the current document reading position ($mode)', (tester) async {
       final previousWeb = WebViewPlatform.instance;
       final previousIslands = IslandPlatform.instance;
       final web = FakeWebViewPlatform();
@@ -36,6 +38,7 @@ void main() {
         IslandPlatform.instance = previousIslands;
       });
       SharedPreferences.setMockInitialValues({});
+      final settings = _Settings();
       final stream = ValueNotifier<(String, String)?>(null);
       addTearDown(stream.dispose);
       await tester.pumpWidget(
@@ -49,7 +52,7 @@ void main() {
           ),
           overrides: [
             tavernProvider.overrideWith((_) => PreviewTavern(tick: Duration.zero)),
-            tavernSettingsProvider.overrideWith(_Settings.new),
+            tavernSettingsProvider.overrideWith(() => settings),
             tavernCanvasLibrariesProvider.overrideWith((_) async => const []),
             tavernSPresetRuntimeProvider.overrideWith((_) async => ''),
           ],
@@ -70,15 +73,21 @@ void main() {
       final first = web.controllers.single;
       final initial = await draw(first, 1);
       first.post('DshTavern', '{"page":1,"type":"reading","node":"floor","top":-413.5}');
-      if (atBottom) first.post('DshTavern', '{"page":1,"type":"reading","node":null}');
+      var page = 1;
+      if (mode == 'settings reload') {
+        settings.enableLowPower();
+        await tester.pumpAndSettle();
+        expect(await draw(first, ++page), isNot(contains('-413.5')));
+      }
+      if (mode == 'at bottom') first.post('DshTavern', '{"page":1,"type":"reading","node":null}');
       native.gone(webViewId: first.webViewIdentifier);
       await tester.pump();
       await tester.pumpAndSettle();
       final second = web.controllers.last;
       first.post('DshTavern', '{"page":1,"type":"reading","node":"stale","top":-1}');
-      final recovered = await draw(second, 2);
+      final recovered = await draw(second, page + 1);
       expect(initial, isNot(contains('-413.5')));
-      expect(recovered, atBottom ? isNot(contains('-413.5')) : contains('-413.5'));
+      expect(recovered, mode == 'reading' ? contains('-413.5') : isNot(contains('-413.5')));
       expect(recovered, isNot(contains('stale')));
       await tester.pumpWidget(const SizedBox());
       await tester.pump();

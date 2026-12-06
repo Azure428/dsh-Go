@@ -484,21 +484,21 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
   function readingInput(){stopReadingWait();reportReading();}
   function recoverReading(row,top){
     stopReadingWait();
+    // Blink can discard the intrinsic size again before first paint.
+    // Leave the restored row visible until a fresh observation takes over.
+    if(row.classList.contains('dsh-off'))sight.reveal(row);
     function place(first){
-      // The replacement can still give this offscreen row an intrinsic
-      // height. If it is genuinely short, show its start while it loads.
-      var off=row.classList.contains('dsh-off'),old=off&&row.style.contentVisibility;
-      if(off)row.style.contentVisibility='visible';
       var rect=row.getBoundingClientRect(),fits=-top<rect.height;
       if(first||fits)window.scrollTo({top:window.scrollY+rect.top-(fits?top:0),behavior:'instant'});
-      if(off)row.style.contentVisibility=old;
       return fits;
     }
+    if(place(true)||!window.ResizeObserver){reportReading();return;}
     readingNode=row.dataset.node;readingTop=top;
-    if(place(true))return;
-    if(!window.ResizeObserver){reportReading();return;}
+    post({type:'reading',node:readingNode,top:top});
     var observer=new ResizeObserver(function(){
-      if(waitingForHeight&&waitingForHeight.observer===observer&&place(false))stopReadingWait();
+      if(waitingForHeight&&waitingForHeight.observer===observer&&place(false)){
+        stopReadingWait();reportReading();
+      }
     });
     waitingForHeight={row:row,observer:observer,y:window.scrollY,top:row.getBoundingClientRect().top};observer.observe(row);
     ['wheel','touchstart','pointerdown','keydown'].forEach(function(name){

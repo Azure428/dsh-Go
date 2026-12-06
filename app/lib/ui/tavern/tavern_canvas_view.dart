@@ -262,6 +262,10 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     // What the old page was running (events, filters, SPreset functions)
     // will not be answered by the new one.
     _pageGone();
+    // A normal settings reload starts at the bottom. Only a lost controller
+    // carries a checkpoint into the next document.
+    if (_controller != null) _resumeReading = null;
+    _reading = null;
     _document++;
     _ready = false;
     _rendering = false;
@@ -393,7 +397,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       case 'reading':
         if (!_ready || _controller == null) return;
         if (data['node'] == null) {
-          _reading = null;
+          _reading = _resumeReading = null;
         } else if (data case {'node': final String node, 'top': final num top} when node.isNotEmpty && top.isFinite) {
           _reading = {'node': node, 'top': top};
         }
@@ -586,7 +590,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   /// drawn again, and a word that it happened.
   void _onGone(bool crashed) {
     if (!mounted) return;
-    _resumeReading = _reading;
+    _resumeReading = _reading ?? _resumeReading;
     final old = _guard;
     WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(old.destroy()));
     ScaffoldMessenger.maybeOf(context)?.showBriefNotice(context.l10n.tavernCanvasReloaded);

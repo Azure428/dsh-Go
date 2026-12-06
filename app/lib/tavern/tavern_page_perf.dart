@@ -130,7 +130,14 @@ function dshOffscreen(){
     es.forEach(function(e){
       var m=e.target;
       if(!m._dshWatched)return;
-      m._dshIn=e.isIntersecting;place(m);
+      if(m._dshAnchor&&!e.isIntersecting){
+        var rect=m.getBoundingClientRect();
+        if(rect.bottom>0&&rect.top<window.innerHeight){
+          // Request a new sample when the entry predates the reading restore.
+          io.unobserve(m);io.observe(m);return;
+        }
+      }
+      m._dshAnchor=false;m._dshIn=e.isIntersecting;place(m);
     });
   }
   var io=new IntersectionObserver(rowEntries,{rootMargin:'100% 0px'});
@@ -214,6 +221,7 @@ function dshOffscreen(){
       },true);
     },
     front:front,
+    reveal:function(m){m._dshAnchor=true;m._dshIn=true;place(m);},
     watch:function(m,tail){
       m._dshTail=tail;
       if(!m._dshWatched){
