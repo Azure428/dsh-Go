@@ -206,4 +206,21 @@ void main() {
       }
     }
   });
+
+  test('separate quoted section tags leave the fence and its following component intact', () {
+    const fence = '~~~text\n<div>example</div>\n~~~';
+    for (final ticks in ['`', '``']) {
+      final example = 'Open $ticks<section>$ticks.\n\n$fence\n\nClose $ticks</section>$ticks.';
+      for (final streaming in [false, true]) {
+        expect(tavernProseFences(example, streaming: streaming).map((match) => match[0]), [fence]);
+        final rendered = html.parseFragment(tavernStoryHtml(example, streaming: streaming));
+        expect(rendered.querySelector('pre code')?.text, '<div>example</div>');
+        expect(rendered.querySelectorAll('div, section'), isEmpty);
+      }
+      expect((tavernParts(example).single as TavernTextPart).markdown, example);
+      final pieces = tavernSplitComponents('$example\n<dsh-item>实物</dsh-item>');
+      expect(pieces.whereType<TavernComponent>().map((component) => component.body), ['实物']);
+      expect(tavernComponentTagsOut('$example\n<dsh-item>实物</dsh-item>'), '$example\n实物');
+    }
+  });
 }
