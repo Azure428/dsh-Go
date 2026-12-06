@@ -40,19 +40,82 @@ Map<String, Object?> tavernAudioState(Object? json) {
 
 String _key(String chatId) => 'tavern.audio.$chatId';
 
-/// What [chatId]'s players were left at; nothing when never set, or unreadable.
-Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
+Map<String, Object?> _readAudio(SharedPreferences prefs, String chatId) {
   try {
-    final raw = (await SharedPreferences.getInstance()).getString(_key(chatId));
+    final raw = prefs.getString(_key(chatId));
     return raw == null ? const {} : tavernAudioState(jsonDecode(raw));
   } on Object {
     return const {};
   }
 }
 
-/// Keeps what [chatId]'s page says its players are now.
-Future<void> tavernSaveAudio(String chatId, Object? state) async {
-  await (await SharedPreferences.getInstance()).setString(_key(chatId), jsonEncode(tavernAudioState(state)));
+final _audioWrites = <String, Future<void>>{};
+
+/// What [chatId]'s players were left at; nothing when never set, or unreadable.
+Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
+  try {
+    if (_audioWrites[chatId] case final pending?) await pending.catchError((_) {});
+    return _readAudio(await SharedPreferences.getInstance(), chatId);
+  } on Object {
+    return const {};
+  }
+}
+
+/// Each live page knows its own players. Apply what that page changed to
+/// the latest saved chat, preserving independent edits from other pages.
+Map<String, Object?> _applyAudioChange(Map<String, Object?> saved, Map change, String type) {
+  final stored = saved[type] as Map? ?? const {};
+  final cleaned =
+      tavernAudioState({
+            type: {'list': change['list'] ?? change['append'], 'settings': change['settings']},
+          })[type]
+          as Map;
+  var list = (stored['list'] as List?) ?? const [];
+  if (change['list'] is List) {
+    list = cleaned['list'] as List;
+  } else if (change['append'] is List) {
+    // The app's add button uses URL identity. A card's append also checks
+    // the title, including edits the other live page made meanwhile.
+    final urls = {for (final item in list) item['url']};
+    final titles = {for (final item in list) item['title']};
+    list = [
+      ...list,
+      for (final item in cleaned['list'] as List)
+        if (!urls.contains(item['url']) && (change['uniqueTitle'] != true || !titles.contains(item['title']))) item,
+    ];
+  } else if (change['settings'] is! Map) {
+    return saved;
+  }
+  return {
+    ...saved,
+    type: {
+      'list': list,
+      'settings': {...?stored['settings'] as Map?, ...cleaned['settings'] as Map},
+    },
+  };
+}
+
+/// Saves page edits in arrival order per chat. Earlier pages and backups
+/// can still submit the full two-player state.
+Future<void> tavernSaveAudio(String chatId, Object? state) {
+  final previous = _audioWrites[chatId];
+  final write = () async {
+    if (previous != null) await previous.catchError((_) {});
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, Object?> saved;
+    if (state is Map && state.containsKey('channel')) {
+      final type = state['channel'];
+      if (type is! String || !tavernAudioChannels.contains(type)) return;
+      saved = _applyAudioChange(_readAudio(prefs, chatId), state, type);
+    } else {
+      saved = tavernAudioState(state);
+    }
+    await prefs.setString(_key(chatId), jsonEncode(saved));
+  }();
+  _audioWrites[chatId] = write;
+  return write.whenComplete(() {
+    if (identical(_audioWrites[chatId], write)) _audioWrites.remove(chatId);
+  });
 }
 
 /// One of a page's players as the page last said it was: the track it is on
