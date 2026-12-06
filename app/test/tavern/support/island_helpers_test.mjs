@@ -109,10 +109,22 @@ test('the island story preload supports Markdown without lookbehind syntax', () 
   const format = window.TavernHelper.formatAsDisplayedMessage;
   for (const [source, html] of [
     ['**甲** *乙*，_丙_。*丁*', '<p><strong>甲</strong> <em>乙</em>，<em>丙</em>。<em>丁</em></p>'],
+    ['<pre>A\n\nB</pre>', '<pre>A\n\nB</pre>'],
+    ['前\n\n<PRE> A\n \t\n**B** </PRE>\n\n后', '<p>前</p>\n<pre> A\n \t\n**B** </pre>\n<p>后</p>'],
+    ['<div><div>A</div>\n\nB</div>\n\n尾', '<div><div>A</div>\n\nB</div>\n<p>尾</p>'],
+    ['<hr>\n\n尾', '<hr>\n<p>尾</p>'],
     ['a*b*c a_b_c **a ** _b _', '<p>a*b*c a_b_c **a ** _b _</p>'],
     ['````js\nfoo\n```\nbar\n`````', '<pre><code class="language-js">foo\n```\nbar</code></pre>'],
     ['~~~txt\nfoo\n```\nbar\n~~~~', '<pre><code class="language-txt">foo\n```\nbar</code></pre>'],
   ]) assert.equal(format(source), html);
+  window.document = { createElement: () => ({}) };
+  assert.throws(() => format('<pre class="note">A\n\nB</pre>'), (e) => e.code === 'unsupportedCapability');
+  let sanitizedInput;
+  window.document.createElement = () => ({
+    setHTML(value) { sanitizedInput = value; this.innerHTML = '<pre>filtered</pre>'; },
+  });
+  assert.equal(format('<pre class="note">A\n\nB</pre>'), '<pre>filtered</pre>');
+  assert.equal(sanitizedInput, '<pre class="note">A\n\nB</pre>');
 });
 
 test('the island formatter sees allowed floors and display rules without granting a script owner or story writes', async () => {
