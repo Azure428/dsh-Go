@@ -587,7 +587,10 @@ ${lowPower ? tavernCalmJs : ''}
     var up=x.upsertMessages||[];
     for(var u=0;!moved&&u<up.length;u++){
       var found=-1;for(var i=0;i<msgs.length;i++)if(sameRef(msgs[i].ref,up[u].ref))found=i;
-      if(found<0)moved=true;else msgs[found]=up[u];
+      if(found<0){moved=true;break;}
+      msgs[found]=up[u];
+      // Earlier floors publish committed variables in the message upsert.
+      var at=vars['message:'+found];if(at)at.value=up[u].data||{};
     }
     if(moved){reload();return;}
     pathRev=x.newRevision;

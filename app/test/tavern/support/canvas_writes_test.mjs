@@ -35,6 +35,11 @@ async function page() {
       {target:{scope:'message',messageRef: messages[id].ref},value:{count},version:'version-'+count},
     ]}});
   }
+  function upsert(id, count, baseRevision, newRevision) {
+    w.dsh.scripts.deliver({kind: 'cache', seq: ++seq, delta: {
+      baseRevision, newRevision, upsertMessages: [{...messages[id], data: {count}}],
+    }});
+  }
   async function recover(id,count,otherRef) {
     const index = id < 0 ? messages.length + id : id;
     const fresh = structuredClone(messages);
@@ -46,7 +51,7 @@ async function page() {
     w.dsh.answer({id:call.id,ok:true,result:{messages:fresh,variables:[],lastSeq:seq,pathRevision:'new'}});
     await w.dsh.scripts.ready();
   }
-  return { read:id=>w.getVariables(at(id)).count, write, publish, recover, calls };
+  return { read:id=>w.getVariables(at(id)).count, write, publish, upsert, recover, calls };
 }
 
 test('500 floors keep the newest successful local write across both receipt orders',async()=>{
@@ -124,4 +129,21 @@ test('a latest edit without a variable snapshot still observes the physical fina
   op.ok();assert.equal((await op.promise).count,601);
   assert.equal(read(-1),900);
   assert.equal(read(499),900);
+});
+
+test('earlier-floor upserts refresh the recovered fallback underneath a pending write', async () => {
+  for (const newerCommit of [false, true]) {
+    const {read, write, recover, upsert, calls} = await page();
+    const edit = write(42, 11);
+    await recover(42, 10, false);
+    upsert(42, 11, 'new', 'saved');
+    if (newerCommit) upsert(42, 12, 'saved', 'next');
+
+    assert.equal(read(42), 11, 'the optimistic edit remains visible until its receipt');
+    edit.ok();
+    assert.equal((await edit.promise).count, 11);
+    assert.equal(read(42), newerCommit ? 12 : 11);
+    assert.equal(read(43), 43);
+    assert.equal(calls.filter(call => call.method === 'snapshot').length, 2);
+  }
 });
