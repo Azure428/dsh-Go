@@ -42,21 +42,32 @@ function canvas({ rowHeight = 50 } = {}) {
   const observed = new Set();
   const posted = [], events = new EventTarget(), timers = new Map();
   let layouts = 0, nextTimer = 0;
-  const body = { get scrollHeight() { return chat.children.length * rowHeight; } };
+  const heights = new Map(), observers = new Set();
+  const start = i => {
+    let y = i * rowHeight;
+    for (const [row,h] of heights) if (chat.children.indexOf(row) < i) y += h - rowHeight;
+    return y;
+  };
+  const body = { get scrollHeight() { return start(chat.children.length); } };
   const document = {
     body, getElementById: () => chat, createElement() {
       const el = new Element();
       el.style = {};
       el.getBoundingClientRect = () => {
         layouts++;
-        const top = chat.children.indexOf(el) * rowHeight - w.scrollY;
-        return { top, bottom: top + rowHeight, height: rowHeight };
+        const top = start(chat.children.indexOf(el)) - w.scrollY, height = heights.get(el) ?? rowHeight;
+        return { top, bottom: top + height, height };
       };
       return el;
     },
   };
   const w = {
     document, innerHeight: 200, scrollY: 0,
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(row) { this.row = row; observers.add(this); }
+      disconnect() { observers.delete(this); }
+    },
     addEventListener: events.addEventListener.bind(events),
     removeEventListener: events.removeEventListener.bind(events),
     setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
@@ -75,6 +86,9 @@ function canvas({ rowHeight = 50 } = {}) {
   return {
     chat, observed, render: w.dsh.render, posted, events, w,
     get layouts() { return layouts; },
+    get waiting() { return observers.size; },
+    queuedHeight() { return [...observers][0].callback; },
+    resize(row, height) { heights.set(row, height); for (const o of [...observers]) if (o.row === row) o.callback(); },
     flush() { const work = [...timers.values()]; timers.clear(); work.forEach(f => f()); },
   };
 }
@@ -132,6 +146,7 @@ test('a replacement renderer restores the measured floor and offset after a scro
   const missing = canvas();
   missing.render(list.slice(100), reports[0]);
   assert.equal(missing.w.scrollY, 19800);
+  assert.equal(missing.posted.filter(e => e.type === 'reading').at(-1).node, null);
 
   old.w.scrollTo({ top: 99999 }); old.events.dispatchEvent(new Event('scroll')); old.flush();
   assert.equal(old.posted.filter(e => e.type === 'reading').at(-1).node, null);
@@ -140,4 +155,29 @@ test('a replacement renderer restores the measured floor and offset after a scro
   old.w.scrollY = 499; old.events.dispatchEvent(new Event('scroll'));
   old.events.dispatchEvent(new Event('pagehide')); old.flush();
   assert.equal(old.posted.filter(e => e.type === 'reading').length, 2);
+});
+
+test('a late height restores a deep card once unless the reader moves on', () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ ...fixture.expected[0][0], node: 'r' + i, mesid: i }));
+  for (const cancel of [null, 'wheel', 'scroll', 'pagehide']) {
+    const c = canvas();
+    c.render(rows, { node: 'r30', top: -420 });
+    assert.equal(c.w.scrollY, 1500);
+    assert.equal(c.waiting, 1);
+    const target = c.chat.children[30];
+    c.resize(target, 150);
+    assert.equal(c.w.scrollY, 1500);
+    const queued = c.queuedHeight();
+    if (cancel) {
+      c.w.scrollY = 77;
+      c.events.dispatchEvent(new Event(cancel));
+    }
+    c.resize(target, 930);
+    queued(); // An already queued observer callback can outlive its listener.
+    assert.equal(c.w.scrollY, cancel ? 77 : 1920);
+    assert.equal(c.waiting, 0);
+    c.w.scrollY = 100;
+    c.resize(target, 1500);
+    assert.equal(c.w.scrollY, 100);
+  }
 });

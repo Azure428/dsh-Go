@@ -23,61 +23,65 @@ class _Settings extends TavernSettingsController {
 class _UnavailableWebViewPlatform extends WebViewPlatform {}
 
 void main() {
-  testWidgets('renderer recovery uses only the current document reading position', (tester) async {
-    final previousWeb = WebViewPlatform.instance;
-    final previousIslands = IslandPlatform.instance;
-    final web = FakeWebViewPlatform();
-    final native = FakeIslandPlatform();
-    WebViewPlatform.instance = web;
-    IslandPlatform.instance = native;
-    addTearDown(() {
-      WebViewPlatform.instance = previousWeb ?? _UnavailableWebViewPlatform();
-      IslandPlatform.instance = previousIslands;
-    });
-    SharedPreferences.setMockInitialValues({});
-    final stream = ValueNotifier<(String, String)?>(null);
-    addTearDown(stream.dispose);
-    await tester.pumpWidget(testApp(
-      Scaffold(body: TavernCanvasView(entries: const [
-        TavernCanvasEntry(mesid: 0, nodeId: 'floor', name: 'reader', html: '<p>page</p>'),
-      ], streaming: stream, onMenu: (_) {})),
-      overrides: [
-        tavernProvider.overrideWith((_) => PreviewTavern(tick: Duration.zero)),
-        tavernSettingsProvider.overrideWith(_Settings.new),
-        tavernCanvasLibrariesProvider.overrideWith((_) async => const []),
-        tavernSPresetRuntimeProvider.overrideWith((_) async => ''),
-      ],
-    ));
-    await tester.pumpAndSettle();
-    Future<String> draw(FakeWebViewController controller, int page) async {
-      final renders = <String>[];
-      controller.results = (script) {
-        if (script.contains('dsh.render(')) renders.add(script);
-        return true;
-      };
-      controller.post('DshTavern', jsonEncode({'page': page, 'type': 'ready'}));
-      await tester.pump();
-      return renders.single;
-    }
+  for (final atBottom in [false, true]) {
+    testWidgets('renderer recovery uses the current document reading position (at bottom: $atBottom)', (tester) async {
+      final previousWeb = WebViewPlatform.instance;
+      final previousIslands = IslandPlatform.instance;
+      final web = FakeWebViewPlatform();
+      final native = FakeIslandPlatform();
+      WebViewPlatform.instance = web;
+      IslandPlatform.instance = native;
+      addTearDown(() {
+        WebViewPlatform.instance = previousWeb ?? _UnavailableWebViewPlatform();
+        IslandPlatform.instance = previousIslands;
+      });
+      SharedPreferences.setMockInitialValues({});
+      final stream = ValueNotifier<(String, String)?>(null);
+      addTearDown(stream.dispose);
+      await tester.pumpWidget(
+        testApp(
+          Scaffold(
+            body: TavernCanvasView(
+              entries: const [TavernCanvasEntry(mesid: 0, nodeId: 'floor', name: 'reader', html: '<p>page</p>')],
+              streaming: stream,
+              onMenu: (_) {},
+            ),
+          ),
+          overrides: [
+            tavernProvider.overrideWith((_) => PreviewTavern(tick: Duration.zero)),
+            tavernSettingsProvider.overrideWith(_Settings.new),
+            tavernCanvasLibrariesProvider.overrideWith((_) async => const []),
+            tavernSPresetRuntimeProvider.overrideWith((_) async => ''),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<String> draw(FakeWebViewController controller, int page) async {
+        final renders = <String>[];
+        controller.results = (script) {
+          if (script.contains('dsh.render(')) renders.add(script);
+          return true;
+        };
+        controller.post('DshTavern', jsonEncode({'page': page, 'type': 'ready'}));
+        await tester.pump();
+        return renders.single;
+      }
 
-    final first = web.controllers.single;
-    final initial = await draw(first, 1);
-    first.post('DshTavern', '{"page":1,"type":"reading","node":"floor","top":-413.5}');
-    native.gone(webViewId: first.webViewIdentifier);
-    await tester.pump();
-    await tester.pumpAndSettle();
-    final second = web.controllers.last;
-    first.post('DshTavern', '{"page":1,"type":"reading","node":"stale","top":-1}');
-    final recovered = await draw(second, 2);
-    expect(initial, isNot(contains('-413.5')));
-    expect(recovered, contains('-413.5'));
-    expect(recovered, isNot(contains('stale')));
-    second.post('DshTavern', '{"page":2,"type":"reading","node":null}');
-    native.gone(webViewId: second.webViewIdentifier);
-    await tester.pump();
-    await tester.pumpAndSettle();
-    expect(await draw(web.controllers.last, 3), isNot(contains('-413.5')));
-    await tester.pumpWidget(const SizedBox());
-    await tester.pump();
-  });
+      final first = web.controllers.single;
+      final initial = await draw(first, 1);
+      first.post('DshTavern', '{"page":1,"type":"reading","node":"floor","top":-413.5}');
+      if (atBottom) first.post('DshTavern', '{"page":1,"type":"reading","node":null}');
+      native.gone(webViewId: first.webViewIdentifier);
+      await tester.pump();
+      await tester.pumpAndSettle();
+      final second = web.controllers.last;
+      first.post('DshTavern', '{"page":1,"type":"reading","node":"stale","top":-1}');
+      final recovered = await draw(second, 2);
+      expect(initial, isNot(contains('-413.5')));
+      expect(recovered, atBottom ? isNot(contains('-413.5')) : contains('-413.5'));
+      expect(recovered, isNot(contains('stale')));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    });
+  }
 }

@@ -97,6 +97,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   int _document = 0;
   List<TavernCanvasEntry>? _rendered;
   bool _rendering = false;
+  Map<String, Object>? _reading, _resumeReading;
   Timer? _streamTimer;
   (String, String)? _streamSent;
   final _toasts = TavernToasts();
@@ -160,6 +161,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   @override
   void didUpdateWidget(TavernCanvasView old) {
     super.didUpdateWidget(old);
+    if (old.calls?.chatId != widget.calls?.chatId) _reading = _resumeReading = null;
     if (!identical(old.calls, widget.calls)) {
       if (old.calls?.deliver == _deliver) old.calls?.deliver = null;
       widget.calls?.deliver = _deliver;
@@ -388,6 +390,13 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         _pushScripts();
         _render();
         _onStream();
+      case 'reading':
+        if (!_ready || _controller == null) return;
+        if (data['node'] == null) {
+          _reading = null;
+        } else if (data case {'node': final String node, 'top': final num top} when node.isNotEmpty && top.isFinite) {
+          _reading = {'node': node, 'top': top};
+        }
       case 'menu':
         if (data['node'] case final String node when node.isNotEmpty) widget.onMenu(node);
       case 'call':
@@ -517,11 +526,14 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     _rendering = true;
     _streamSent = null;
     try {
+      final resume = _resumeReading;
+      final position = resume == null || entries.isEmpty ? '' : ',${jsonEncode(resume)}';
       final applied = await controller.runJavaScriptReturningResult(
-        '!!window.dsh&&dsh.page===$document&&(dsh.render($json),true)',
+        '!!window.dsh&&dsh.page===$document&&(dsh.render($json$position),true)',
       );
       if (!mounted || document != _document) return;
       _rendered = tavernCanvasAcknowledged(applied) ? entries : null;
+      if (_rendered != null && entries.isNotEmpty) _resumeReading = null;
     } catch (_) {
       if (!mounted || document != _document) return;
       // The page may have applied part of a draw. Recover with a full list.
@@ -574,6 +586,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   /// drawn again, and a word that it happened.
   void _onGone(bool crashed) {
     if (!mounted) return;
+    _resumeReading = _reading;
     final old = _guard;
     WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(old.destroy()));
     ScaffoldMessenger.maybeOf(context)?.showBriefNotice(context.l10n.tavernCanvasReloaded);
