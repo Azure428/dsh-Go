@@ -9,6 +9,7 @@
 import 'dart:convert';
 import 'dart:ui' show Color;
 
+import 'tavern_code_spans.dart';
 import 'tavern_components.dart';
 import 'tavern_font_styles.dart';
 import 'tavern_page_perf.dart';
@@ -155,6 +156,18 @@ final _blockHtml = RegExp(
   caseSensitive: false,
 );
 
+bool _hasBlockOutsideCode(String text) {
+  if (!_blockHtml.hasMatch(text)) return false;
+  if (!text.contains('`') && !text.contains('~')) return true;
+  final plain = text.replaceAll(tavernFence, '\n\n');
+  final spans = tavernCodeSpans(plain);
+  var span = 0;
+  return _blockHtml.allMatches(plain).any((tag) {
+    while (span < spans.length && tag.start >= spans[span].end) span++;
+    return span == spans.length || tag.start < spans[span].start;
+  });
+}
+
 /// Text that is only a little punctuation: what follows a component in the
 /// same sentence (「…`</dsh-item>`。」) goes back onto the text before it.
 final _trailing = RegExp(r'^[\s\p{P}]{1,3}$', unicode: true);
@@ -178,10 +191,7 @@ List<TavernPart> tavernParts(String text, {bool islands = true}) {
       }
     }
     parts.add(
-      // HTML in a code block is code, not a reason for a page.
-      islands && _blockHtml.hasMatch(segment.replaceAll(tavernFence, ''))
-          ? TavernIslandPart(_htmlOf(segment))
-          : TavernTextPart(segment.trim()),
+      islands && _hasBlockOutsideCode(segment) ? TavernIslandPart(_htmlOf(segment)) : TavernTextPart(segment.trim()),
     );
   }
 
@@ -217,14 +227,24 @@ List<TavernPart> tavernParts(String text, {bool islands = true}) {
 /// italics.
 String _htmlOf(String segment) {
   final out = <String>[];
+  final emphasis = RegExp(r'\*([^*\n]+)\*');
+  String prose(String text) {
+    String words(String s) => s.replaceAllMapped(emphasis, (m) => '<em>${m[1]}</em>').replaceAll('\n', '<br>');
+    final result = StringBuffer();
+    var at = 0;
+    for (final span in tavernCodeSpans(text)) {
+      result.write(words(text.substring(at, span.start)));
+      final code = tavernCodeText(text, span).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      result.write('<code>$code</code>');
+      at = span.end;
+    }
+    return (result..write(words(text.substring(at)))).toString();
+  }
+
   void blocks(String text) {
     for (final block in tavernHtmlBlocks(text.trim())) {
       if (block.trim().isEmpty) continue;
-      out.add(
-        block.trimLeft().startsWith('<')
-            ? block
-            : '<p>${block.trim().replaceAllMapped(RegExp(r'\*([^*\n]+)\*'), (m) => '<em>${m[1]}</em>').replaceAll('\n', '<br>')}</p>',
-      );
+      out.add(block.trimLeft().startsWith('<') ? block : '<p>${prose(block.trim())}</p>');
     }
   }
 
