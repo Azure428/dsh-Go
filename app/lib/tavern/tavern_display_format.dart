@@ -122,9 +122,9 @@ const tavernDisplayFormatJs = r'''
       return escape(t).replace(/&amp;(?=(?:amp|lt|gt|quot|apos|nbsp|#(?:[0-9]+|x[0-9a-f]+));)/gi,'&');
     }
     function words(t){
-      return textHtml(t).replace(/\*\*(?!\s)([^*\n]+?)(?<!\s)\*\*/g,'<strong>$1</strong>')
-        .replace(/(?<![*\w])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![*\w])/g,'<em>$1</em>')
-        .replace(/(?<![\w_])_(?![\s_])([^_\n]+?)(?<!\s)_(?![\w_])/g,'<em>$1</em>')
+      return textHtml(t).replace(/\*\*(?!\s)([^*\n]*?[^*\s])\*\*/g,'<strong>$1</strong>')
+        .replace(/(^|[^*\w])\*(?![\s*])([^*\n]*?[^*\s])\*(?![*\w])/g,'$1<em>$2</em>')
+        .replace(/(^|[^\w])_(?![\s_])([^_\n]*?[^_\s])_(?!\w)/g,'$1<em>$2</em>')
         .replace(/“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|«[^»\n]*»|＂[^＂\n]*＂|&quot;(?:(?!&quot;)[^\n])*&quot;/g,'<q>$&</q>');
     }
     var markup=/`([^`\n]+)`|<(?:\/?[a-z][\w:.-]*|!--|!doctype)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
@@ -162,11 +162,12 @@ const tavernDisplayFormatJs = r'''
       }
     }
     var pos=0,s=source.replace(/\r\n/g,'\n');
-    var fence=/^[ ]{0,3}(`{3,}(?!`)|~{3,}(?!~))([^\n`]*)\n([\s\S]*?)\n?^[ ]{0,3}\1(?:(?<=`)`*|(?<=~)~*)[ \t]*$/gm,f;
+    // Capture the full opener and its character so a longer closing fence also matches.
+    var fence=/^[ ]{0,3}(([`~])\2{2,}(?!\2))([^\n`]*)\n([\s\S]*?)\n?^[ ]{0,3}\1\2*[ \t]*$/gm,f;
     while((f=fence.exec(s))!==null){
       prose(s.slice(pos,f.index));
-      var lang=/^[\w-]*/.exec(f[2].trim())[0].toLowerCase();
-      out.push('<pre><code'+(lang?' class="language-'+lang+'"':'')+'>'+escape(f[3])+'</code></pre>');
+      var lang=/^[\w-]*/.exec(f[3].trim())[0].toLowerCase();
+      out.push('<pre><code'+(lang?' class="language-'+lang+'"':'')+'>'+escape(f[4])+'</code></pre>');
       pos=f.index+f[0].length;
     }
     prose(s.slice(pos));
@@ -179,6 +180,7 @@ const tavernDisplayFormatJs = r'''
     var last=getLastMessageId(),id=o&&o.message_id!==undefined?o.message_id:'last';
     if(id==='last')id=last;
     else if(id==='last_user'||id==='last_char')id=lastDisplayRole(id==='last_user'?'user':'assistant');
+    else if(Number.isInteger(id)&&id<0)id=last+1+id;
     if(!Number.isInteger(id)||id<0||id>last)throw new RangeError('No such display floor: '+id);
     var m=displayMessage(id);
     if(!m)throw displayError('This island only reads its own, first and latest floors.');
