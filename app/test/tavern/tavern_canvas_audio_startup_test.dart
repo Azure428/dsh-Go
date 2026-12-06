@@ -137,6 +137,21 @@ Future<(_Page, _Settings, ValueNotifier<String>, _Web)> _open(WidgetTester teste
   return (page, settings, room, web);
 }
 
+Future<String> firstCard(WidgetTester tester, _Page controller, List<String> commands, {bool touched = false}) async {
+  return (await tester.runAsync(() async {
+    final dir = await Directory.systemTemp.createTemp('dsh-first-audio-');
+    try {
+      final file = await File('${dir.path}/page.json')
+          .writeAsString(jsonEncode({'html': controller.html, 'commands': commands, 'touched': touched}));
+      final run = await Process.run('node', ['test/tavern/support/canvas_first_audio.mjs', file.path]);
+      expect(run.exitCode, 0, reason: '${run.stderr}');
+      return run.stdout as String;
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  }))!;
+}
+
 void main() {
   testWidgets('the first card can use the saved tracks before changing one player', (tester) async {
     final (controller, _, _, _) = await _open(tester);
@@ -151,19 +166,8 @@ void main() {
     await tester.pumpAndSettle();
 
     // Use the first card's real save envelope, including its page identity.
-    final update = await tester.runAsync(() async {
-      final dir = await Directory.systemTemp.createTemp('dsh-first-audio-');
-      try {
-        final file = await File('${dir.path}/page.json')
-            .writeAsString(jsonEncode({'html': controller.html, 'commands': beforeDraw}));
-        final run = await Process.run('node', ['test/tavern/support/canvas_first_audio.mjs', file.path]);
-        expect(run.exitCode, 0, reason: '${run.stderr}');
-        return run.stdout as String;
-      } finally {
-        await dir.delete(recursive: true);
-      }
-    });
-    controller.post('DshTavern', update!);
+    final update = await firstCard(tester, controller, beforeDraw);
+    controller.post('DshTavern', update);
     await tester.pump();
     final stored = await tavernLoadAudio('chat');
     final music = stored['bgm'] as Map, ambient = stored['ambient'] as Map;
@@ -221,6 +225,13 @@ void main() {
         controller.post('DshTavern', '{"page":1,"type":"ready"}');
         await tester.pumpAndSettle();
         expect(draws, 2);
+        final restore = controller.scripts.lastWhere((s) => s.contains('dsh.setAudioState('));
+        final changed = await firstCard(tester, controller, [restore], touched: true);
+        controller.post('DshTavern', changed);
+        await tester.pump();
+        final restored = await tavernLoadAudio('chat');
+        expect((restored['bgm'] as Map)['list'], tracks['bgm']!['list']);
+        expect((restored['ambient'] as Map)['list'], tracks['ambient']!['list']);
       }
       controller.post('DshTavern', '{"page":1,"type":"audio","state":{"bgm":{"list":[{"url":"user.ogg"}]}}}');
       await tester.pump();

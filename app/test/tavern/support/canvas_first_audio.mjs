@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const { html, commands } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+const { html, commands, touched } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
 const start = html.indexOf('>', html.lastIndexOf('<script nonce=')) + 1;
 const script = html.slice(start, html.lastIndexOf('</script></body>'));
 const chat = { addEventListener() {} };
@@ -18,6 +18,7 @@ const page = {
 page.window = page;
 vm.createContext(page);
 vm.runInContext(script, page);
+if (touched) page.TavernHelper.setAudioSettings('bgm', { volume: 18 });
 for (const command of commands) vm.runInContext(command, page);
 page.TavernHelper.setAudioSettings('bgm', { volume: 20 });
-process.stdout.write(JSON.stringify(messages.find(m => m.type === 'audio')));
+process.stdout.write(JSON.stringify(messages.filter(m => m.type === 'audio').at(-1)));

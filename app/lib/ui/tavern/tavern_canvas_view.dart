@@ -448,6 +448,9 @@ class _TavernCanvasViewState extends ConsumerState<_ChatCanvas> {
     final document = _document;
     if (controller == null || _starting == document) return;
     _starting = document;
+    // A page allowed to draw after failed restoration may already have
+    // touched an empty player. Its next successful restore must replace it.
+    final restoreTouched = _ready && !_audioWritable;
     _ready = false;
     _audioWritable = false;
     _audio?.report(null);
@@ -457,7 +460,7 @@ class _TavernCanvasViewState extends ConsumerState<_ChatCanvas> {
       if (!current()) return;
       var restored = state.isEmpty;
       if (!restored) {
-        final command = '!!window.dsh&&dsh.page===$document&&(dsh.setAudioState(${jsonEncode(state)}),true)';
+        final command = '!!window.dsh&&dsh.page===$document&&(dsh.setAudioState(${jsonEncode(state)},$restoreTouched),true)';
         for (var attempt = 0; attempt < 2 && !restored; attempt++) {
           try {
             restored = tavernCanvasAcknowledged(await controller.runJavaScriptReturningResult(command));
