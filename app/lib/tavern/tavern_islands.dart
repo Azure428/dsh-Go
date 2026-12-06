@@ -244,7 +244,7 @@ String _htmlOf(String segment) {
   void blocks(String text) {
     for (final block in tavernHtmlBlocks(text.trim())) {
       if (block.trim().isEmpty) continue;
-      out.add(block.trimLeft().startsWith('<') ? block : '<p>${prose(block.trim())}</p>');
+      out.add(block.trimLeft().startsWith('<') ? tavernHtmlBlockCode(block) : '<p>${prose(block.trim())}</p>');
     }
   }
 
