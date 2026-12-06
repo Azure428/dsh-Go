@@ -149,17 +149,38 @@ const tavernDisplayFormatJs = r'''
       return out+text(t.slice(pos));
     }
     var out=[];
+    var block=/^<(div|p|style|script|table|details|section|article|center|ul|ol|blockquote|pre|h[1-6]|hr|img|svg|iframe|form|figure|dsh-[\w-]+)\b/i;
+    function paragraph(chunk){
+      var t=chunk.trim();if(!t)return;
+      if(block.test(t)){out.push(inline(t,true));return;}
+      var h=/^(#{1,6})\s+([^\n]*)$/.exec(t);
+      if(h){var n=h[1].length;out.push('<h'+n+'>'+inline(h[2])+'</h'+n+'>');}
+      else if(t.split('\n').every(function(l){return /^\s*>/.test(l);}))out.push('<blockquote><p>'+inline(t.replace(/^\s*>[ \t]*/gm,'')).replace(/\n/g,'<br>')+'</p></blockquote>');
+      else out.push('<p>'+inline(t).replace(/\n/g,'<br>')+'</p>');
+    }
     function prose(s){
-      for(var chunk of s.split(/\n[ \t]*\n/)){
-        var t=chunk.trim();if(!t)continue;
-        if(/^<(?:div|p|style|script|table|details|section|article|center|ul|ol|blockquote|pre|h[1-6]|hr|img|svg|iframe|form|figure|dsh-[\w-]+)\b/i.test(t)){
-          out.push(inline(t,true));continue;
+      var chunks=s.split(/(\n[ \t]*\n)/),start=0,root='',depth=0;
+      for(var i=0;i<chunks.length;i+=2){
+        var chunk=chunks[i];
+        if(!depth){
+          start=i;
+          var first=block.exec(chunk.trim());
+          root=first?first[1].toLowerCase():'';
         }
-        var h=/^(#{1,6})\s+([^\n]*)$/.exec(t);
-        if(h){var n=h[1].length;out.push('<h'+n+'>'+inline(h[2])+'</h'+n+'>');}
-        else if(t.split('\n').every(function(l){return /^\s*>/.test(l);}))out.push('<blockquote><p>'+inline(t.replace(/^\s*>[ \t]*/gm,'')).replace(/\n/g,'<br>')+'</p></blockquote>');
-        else out.push('<p>'+inline(t).replace(/\n/g,'<br>')+'</p>');
+        if(depth||(i+1<chunks.length&&root&&root!=='hr'&&root!=='img')){
+          // The outer element owns internal blank lines, including the space
+          // and tabs between them. Nested elements of the same name count.
+          htmlToken.lastIndex=0;
+          var token;
+          while((token=htmlToken.exec(chunk))!==null){
+            var name=/^<(\/?)([\w:-]+)/.exec(token[0]);
+            if(name&&name[2].toLowerCase()===root)depth=Math.max(0,depth+(name[1]?-1:1));
+          }
+        }
+        if(!depth)paragraph(i===start?chunk:chunks.slice(start,i+1).join(''));
       }
+      // An incomplete tag keeps the usual paragraph boundaries.
+      if(depth)for(var k=start;k<chunks.length;k+=2)paragraph(chunks[k]);
     }
     var pos=0,s=source.replace(/\r\n/g,'\n');
     // Capture the full opener and its character so a longer closing fence also matches.
