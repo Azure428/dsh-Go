@@ -97,6 +97,38 @@ test('selected role and depth choose the display regex and message variables bef
   assert.equal(w.getChatMessages(1)[0].data.stat_data.value,'乙');
 });
 
+test('TavernHelper event constants subscribe to the same events as the canvas', async () => {
+  const {w} = page();
+  const seen = [];
+  w.TavernHelper.eventOn(w.TavernHelper.tavern_events.MESSAGE_RECEIVED, id => seen.push(id));
+  await w.eventEmit(w.tavern_events.MESSAGE_RECEIVED, 7);
+  assert.deepEqual(seen, [7]);
+});
+
+test('relative floors count hidden messages, while role selectors skip them', async () => {
+  const {w, sent, snapshot} = page(), ready = w.dsh.scripts.ready();
+  snapshot(sent.at(-1), 0, 'r', [
+    floor(0, '旧回复'), {...floor(1, '旧输入'), role: 'user'},
+    {...floor(2, '新输入'), role: 'user', hidden: true}, {...floor(3, '新回复'), hidden: true},
+  ]);
+  await ready;
+  const read = message_id => w.formatAsDisplayedMessage('{{get_message_variable::stat_data.value}}', {message_id});
+  assert.equal(read('last_char'), '<p>旧回复</p>');
+  assert.equal(read('last_user'), '<p>旧输入</p>');
+  assert.equal(read(-1), '<p>新回复</p>');
+  assert.equal(read(-4), '<p>旧回复</p>');
+  assert.throws(() => read(-5), /No such display floor/);
+});
+
+test('role selectors fail when every matching floor is hidden', async () => {
+  const {w, sent, snapshot} = page(), ready = w.dsh.scripts.ready();
+  snapshot(sent.at(-1), 0, 'r', [{...floor(0, '隐藏'), hidden: true}]);
+  await ready;
+  for (const message_id of ['last_char', 'last_user']) {
+    assert.throws(() => w.formatAsDisplayedMessage('A', {message_id}), /No such display floor/);
+  }
+});
+
 test('refresh uses the real display entry point and absent floors do not call the bridge', async () => {
   const {w,sent,chat,snapshot}=page();
   w.dsh.render([{mesid:0,node:'n0',name:'C',html:'正文'}]);
