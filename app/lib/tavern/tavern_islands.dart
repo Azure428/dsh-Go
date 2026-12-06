@@ -412,7 +412,7 @@ const _storyJs = r'''
     var role=o.role||'all',hide=o.hide_state||'all',out=[];
     // A range can cover hundreds of messages while this island holds only
     // a few floors. A single-floor getter still needs just one lookup.
-    var floors=d.floors||{},ids=a===b?[a]:Object.keys(floors).filter(function(k){
+    var floors=d.floors||{},ids=a===b?[Math.max(a,0)]:Object.keys(floors).filter(function(k){
       return /^(0|[1-9]\d*)$/.test(k);
     }).map(Number).sort(function(x,y){return x-y;});
     for(var i=0;i<ids.length;i++){
