@@ -45,6 +45,7 @@ void main() {
     final container = ProviderContainer(overrides: [tavernProvider.overrideWith((_) => engine)]);
     await container.read(tavernGenerationProvider.future);
     final edit = container.read(tavernGenerationProvider.notifier);
+    late (int, int, double) shown;
     try {
       await Future.wait([
         edit.setMaxContext(16384),
@@ -52,8 +53,8 @@ void main() {
         edit.setMaxReply(1000),
         edit.setTemperature(0.7),
       ]);
-      final shown = container.read(tavernGenerationProvider).requireValue;
-      expect((shown.maxContext, shown.maxReply, shown.temperature), (32768, 1000, 0.7));
+      final view = container.read(tavernGenerationProvider).requireValue;
+      shown = (view.maxContext, view.maxReply, view.temperature);
     } finally {
       container.dispose();
       await engine.close();
@@ -61,8 +62,11 @@ void main() {
     final reopened = await openTavern(dir.path);
     addTearDown(reopened.close);
     final preset = _preset(await reopened.readSettings());
+    expect(
+      (shown, preset[_context], preset[_reply], preset[_temperature], (await reopened.listPresets()).length - before),
+      ((32768, 1000, 0.7), 32768, 1000, 0.7, 1),
+    );
     expect(preset, {...stored, _context: 32768, _reply: 1000, _temperature: 0.7});
-    expect((await reopened.listPresets()).length, before + 1);
   });
 
   test('changes arriving during a write are saved together without copying an already selected preset', () async {
@@ -85,8 +89,30 @@ void main() {
       {_temperature: 1.5, _reply: 2000},
     ]);
     expect(_preset(await tavern.readSettings()), {
-      _context: 32768, _reply: 2000, _temperature: 1.5, 'mine': 'edited elsewhere',
+      _context: 32768,
+      _reply: 2000,
+      _temperature: 1.5,
+      'mine': 'edited elsewhere',
     });
+  });
+
+  test('choices remain editable during a save and can switch back to their previous value', () async {
+    final tavern = _HeldSave();
+    await tavern.seed({_context: 4095, _reply: 300, _temperature: 1});
+    final container = ProviderContainer(overrides: [tavernProvider.overrideWith((_) => tavern)]);
+    addTearDown(container.dispose);
+    await container.read(tavernGenerationProvider.future);
+    final edit = container.read(tavernGenerationProvider.notifier);
+    final first = edit.setMaxContext(16384);
+    await tavern.first.future;
+    expect(container.read(tavernGenerationProvider).requireValue.maxContext, 16384);
+    final restore = edit.setMaxContext(4095);
+    await tavern.seed({_temperature: 1.5});
+    tavern.release.complete();
+    await Future.wait([first, restore]);
+    final shown = container.read(tavernGenerationProvider).requireValue;
+    expect((shown.maxContext, shown.temperature), (4095, 1.5));
+    expect(_preset(await tavern.readSettings()), {_context: 4095, _reply: 300, _temperature: 1.5});
   });
 
   test('a failed batch rejects its callers while the next batch commits from the saved preset', () async {

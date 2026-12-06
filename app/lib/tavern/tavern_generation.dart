@@ -43,10 +43,12 @@ class TavernGeneration {
   final int maxReply;
   final double temperature;
 
-  static TavernGeneration of(Map<String, Object?> preset) => TavernGeneration(
-    maxContext: (preset['openai_max_context'] as num?)?.toInt() ?? standard.maxContext,
-    maxReply: (preset['openai_max_tokens'] as num?)?.toInt() ?? standard.maxReply,
-    temperature: (preset['temperature'] as num?)?.toDouble() ?? standard.temperature,
+  static TavernGeneration of(Map<String, Object?> preset) => standard._with(preset);
+
+  TavernGeneration _with(Map<String, Object?> patch) => TavernGeneration(
+    maxContext: (patch['openai_max_context'] as num?)?.toInt() ?? maxContext,
+    maxReply: (patch['openai_max_tokens'] as num?)?.toInt() ?? maxReply,
+    temperature: (patch['temperature'] as num?)?.toDouble() ?? temperature,
   );
 }
 
@@ -55,15 +57,22 @@ class TavernGenerationController extends AsyncNotifier<TavernGeneration> {
   static const replyKey = 'openai_max_tokens';
   static const temperatureKey = 'temperature';
 
-  @override
-  Future<TavernGeneration> build() async => TavernGeneration.of(await _preset());
+  TavernGeneration _saved = TavernGeneration.standard;
+  Future<void> _tail = Future.value();
+  Future<void>? _scheduled;
+  Map<String, Object?> _changes = {};
 
-  /// The default preset as the engine has it: ST's own when none is set.
-  Future<Map<String, Object?>> _preset() async {
-    final settings = await ref.read(tavernProvider).readSettings();
+  @override
+  Future<TavernGeneration> build() async {
+    final preset = await _preset(ref.read(tavernProvider));
+    return _saved = TavernGeneration.of(preset ?? ChatPreset.stDefault().raw);
+  }
+
+  Future<Map<String, Object?>?> _preset(Tavern engine) async {
+    final settings = await engine.readSettings();
     return switch (settings['preset']) {
       final Map<String, Object?> preset when preset.isNotEmpty => preset,
-      _ => ChatPreset.stDefault().raw,
+      _ => null,
     };
   }
 
@@ -71,12 +80,37 @@ class TavernGenerationController extends AsyncNotifier<TavernGeneration> {
   Future<void> setMaxReply(int tokens) => _set(replyKey, tokens);
   Future<void> setTemperature(double value) => _set(temperatureKey, value);
 
-  /// Writes the whole preset back with [key] changed: a preset the engine is
-  /// given is all of it, so one field alone would lose the prompts.
-  Future<void> _set(String key, Object value) async {
-    final preset = {...await _preset(), key: value};
-    state = AsyncData(TavernGeneration.of(preset));
-    await ref.read(tavernProvider).setSettings({'preset': preset});
+  Future<void> _set(String key, Object value) {
+    final ready = future;
+    _changes[key] = value;
+    if (state.value case final shown?) state = AsyncData(shown._with(_changes));
+    if (_scheduled case final scheduled?) return scheduled;
+    final owner = ref;
+    final engine = ref.read(tavernProvider);
+    final saving = _tail.then((_) async {
+      // Let the initial read publish first. A failed read can be retried by this edit.
+      await ready.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+      final changes = _changes;
+      _changes = {};
+      _scheduled = null;
+      var confirmed = _saved;
+      try {
+        final selected = await _preset(engine);
+        final base = selected ?? ChatPreset.stDefault().raw;
+        confirmed = TavernGeneration.of(base);
+        final patch = selected == null ? {...base, ...changes} : changes;
+        await engine.setSettings({'preset': patch});
+        confirmed = confirmed._with(changes);
+      } finally {
+        if (owner.mounted) {
+          _saved = confirmed;
+          state = AsyncData(confirmed._with(_changes));
+        }
+      }
+    });
+    // The caller receives its own error. A subsequent batch can still run.
+    _tail = saving.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return _scheduled = saving;
   }
 }
 
