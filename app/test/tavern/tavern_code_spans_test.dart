@@ -1,4 +1,6 @@
 import 'package:dsh_app/tavern/tavern_canvas.dart';
+import 'package:dsh_app/tavern/tavern_code_spans.dart';
+import 'package:dsh_app/tavern/tavern_components.dart';
 import 'package:dsh_app/tavern/tavern_islands.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:html/parser.dart' as html;
@@ -46,5 +48,62 @@ void main() {
       final page = html.parseFragment(tavernStoryHtml('$prefix\n<html><body>面板</body></html>\n$tail'));
       expect(page.querySelectorAll('template'), hasLength(1), reason: prefix);
     }
+  });
+
+  test('custom tag names cannot swallow later Markdown examples', () {
+    const example = '`<div>样例</div>`';
+    const front = '<html><body>实页</body></html>';
+    for (final name in ['pre-card', 'style-demo', 'title:card', 'iframe.part', 'script1']) {
+      final prose = '<$name>前</$name> 后 $example 尾';
+      final span = tavernCodeSpans(prose).single;
+      expect(prose.substring(span.start, span.end), example);
+      final live = html.parseFragment(tavernStoryHtml(prose, streaming: true));
+      expect(live.querySelector('code')?.text, '<div>样例</div>');
+      final settled = html.parseFragment(tavernStoryHtml('$prose\n\n$front'));
+      expect(settled.querySelector('code')?.text, '<div>样例</div>');
+      expect(settled.querySelector('template')?.text, front);
+    }
+  });
+
+  test('examples between real HTML elements in a raw paragraph are still prose', () {
+    const card = '<div data-sample="`code`">作者 `保留` <div>内层</div></div>';
+    for (final name in ['hello-card', 'pre-card', 'div']) {
+      final input = '<$name>说明</$name> 例 `<div>样例</div>` $card';
+      final island = tavernParts(input).single as TavernIslandPart;
+      for (final rendered in [island.html, tavernStoryHtml(input)]) {
+        final doc = html.parseFragment(rendered);
+        expect(doc.querySelector('code')?.text, '<div>样例</div>');
+        expect(doc.querySelectorAll('code'), hasLength(1));
+        expect(rendered, contains(card));
+      }
+    }
+  });
+
+  test('an unmatched tick in a preceding real card cannot take the example after it', () {
+    const front = '<html><body>真卡内 `</body></html>';
+    const line = '说明 `<div>样例</div>`。';
+    const second = '<html><body>第二页</body></html>';
+    for (final streaming in [false, true]) {
+      final rendered = html.parseFragment(tavernStoryHtml('$front\n$line\n$second', streaming: streaming));
+      expect(rendered.querySelector('code')?.text, '<div>样例</div>');
+      expect(rendered.querySelectorAll('template').map((e) => e.text), streaming ? isEmpty : [front, second]);
+    }
+  });
+
+  test('a long unfinished tag name still leaves visible prose code', () {
+    final input = '<${'x' * (100 * 1024)} `草`';
+    final span = tavernCodeSpans(input).single;
+    expect(input.substring(span.start, span.end), '`草`');
+  });
+
+  test('draft and visual novel preparation preserve component examples', () {
+    const example = '`` <dsh-item name="叶">枝</dsh-item> ``';
+    const input = '示例 $example 真 <dsh-item>外</dsh-item> 末<dsh-';
+    final prepared = tavernComponentTagsOut(input);
+    expect(prepared, '示例 $example 真 外 末');
+    final live = html.parseFragment(tavernStoryHtml(prepared, streaming: true));
+    expect(live.querySelector('code')?.text, '<dsh-item name="叶">枝</dsh-item>');
+    expect(live.querySelector('dsh-item'), isNull);
+    expect(live.text, '示例 <dsh-item name="叶">枝</dsh-item> 真 外 末');
   });
 }
