@@ -58,39 +58,47 @@ String? _typed(WidgetTester tester) => _bodies(tester).where((b) => b.streaming)
 /// The page whole (the last: the page left may still be fading out).
 String _whole(WidgetTester tester) => _bodies(tester).lastWhere((b) => !b.streaming).text;
 
+Future<void> _historyView(
+  WidgetTester tester,
+  ValueNotifier<Map<String, String>> text, {
+  ValueChanged<TavernPage>? onPage,
+}) async {
+  await tester.pumpWidget(
+    _app(
+      Scaffold(
+        body: ValueListenableBuilder<Map<String, String>>(
+          valueListenable: text,
+          builder: (_, lines, _) => TavernVisualNovelView(
+            name: 'Reader',
+            avatarPath: null,
+            topInset: 0,
+            pages: tavernPages([
+              for (final entry in lines.entries)
+                TavernMessage(
+                  nodeId: entry.key,
+                  role: TavernRole.character,
+                  speaker: 'Reader',
+                  text: entry.value,
+                  at: DateTime(0),
+                ),
+            ]),
+            onPage: onPage,
+            onMenu: (_) {},
+            footer: (_, _) => null,
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
 void main() {
   testWidgets('the visual novel keeps a historical paragraph across transcript edits', (tester) async {
     const original = {'a': 'A', 'b': 'B0\n\nB1\n\nB2', 'c': 'C', 'd': 'D'};
     final text = ValueNotifier<Map<String, String>>(original);
     addTearDown(text.dispose);
     final cues = <String>[];
-    await tester.pumpWidget(
-      _app(
-        Scaffold(
-          body: ValueListenableBuilder<Map<String, String>>(
-            valueListenable: text,
-            builder: (_, lines, _) => TavernVisualNovelView(
-              name: 'Reader',
-              avatarPath: null,
-              topInset: 0,
-              pages: tavernPages([
-                for (final entry in lines.entries)
-                  TavernMessage(
-                    nodeId: entry.key,
-                    role: TavernRole.character,
-                    speaker: 'Reader',
-                    text: entry.value,
-                    at: DateTime(0),
-                  ),
-              ]),
-              onPage: (page) => cues.add(page.text),
-              onMenu: (_) {},
-              footer: (_, _) => null,
-            ),
-          ),
-        ),
-      ),
-    );
+    await _historyView(tester, text, onPage: (page) => cues.add(page.text));
     await tester.pumpAndSettle();
     expect(_whole(tester), 'D');
     for (var i = 0; i < 3; i++) {
@@ -110,14 +118,58 @@ void main() {
     await change({...original, 'b': 'new first\n\nB0\n\nB1\n\nB2'}, 'B1');
     expect(cues, hasLength(before), reason: 'the same paragraph does not cue the stage again');
     await change({...original, 'b': 'zero\n\none\n\nrevised'}, 'revised');
+    expect(cues.last, 'revised');
     await change({...original, 'b': 'only survivor'}, 'only survivor');
     await change({'a': 'A0\n\nA1\n\nA2', 'c': 'C', 'd': 'D'}, 'C');
     await change({'a': 'A0\n\nA1', 'x': 'another branch'}, 'A1');
-    // Returning to the latest line explicitly follows the next arrival.
+    // Deleting the suffix leaves this historical paragraph at the end.
+    // An incoming line still belongs after the paragraph the reader held.
+    await change({'a': 'A0\n\nA1'}, 'A1');
+    await change({'a': 'A0\n\nA1', 'x': 'newly arrived'}, 'A1');
+    await change({'a': 'A0\n\nA1'}, 'A1');
+    // An explicit forward action at that end resumes following.
     await tester.tap(find.byKey(_box));
     await tester.pumpAndSettle();
-    expect(_whole(tester), 'another branch');
+    expect(_whole(tester), 'A1');
     await change({'a': 'A', 'x': 'another branch', 'z': 'new end'}, 'new end');
+  });
+
+  testWidgets('the held paragraph keeps its expression when equal words appear on another page', (tester) async {
+    const calm = '[表情:平静]同一句。', excited = '[表情:兴奋]同一句。';
+    final text = ValueNotifier<Map<String, String>>({'a': 'A', 'b': '$calm\n\n$excited', 'c': 'C'});
+    addTearDown(text.dispose);
+    final markers = <String?>[];
+    await _historyView(tester, text, onPage: (page) => markers.add(page.marker));
+    await tester.pumpAndSettle();
+    await tester.fling(find.byKey(_box), const Offset(300, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(markers.last, '兴奋');
+    final calls = markers.length;
+    text.value = {'a': 'A', 'b': '[表情:新增]同一句。\n\n$calm\n\n$excited', 'c': 'C'};
+    await tester.pumpAndSettle();
+    expect(find.text('4/5'), findsOneWidget);
+    expect(markers, hasLength(calls));
+  });
+
+  testWidgets('auto lets an edited historical paragraph keep its full reading time', (tester) async {
+    final text = ValueNotifier<Map<String, String>>({'a': 'A', 'b': 'b', 'c': 'C'});
+    addTearDown(text.dispose);
+    await _historyView(tester, text);
+    await tester.pumpAndSettle();
+    await tester.fling(find.byKey(_box), const Offset(300, 0), 1000);
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'b');
+    await tester.tap(find.byKey(const ValueKey('tavern-vn-auto')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 900));
+    final long = List.filled(168, '字').join();
+    text.value = {'a': 'A', 'b': long, 'c': 'C'};
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(_whole(tester), long);
+    await tester.pump(const Duration(seconds: 8));
+    await tester.pumpAndSettle();
+    expect(_whole(tester), 'C');
   });
 
   testWidgets('the next page is typed out; a tap while it types shows it whole', (tester) async {

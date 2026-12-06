@@ -281,7 +281,7 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
   /// A historical page can move when earlier messages gain or lose paragraphs.
   int? _historicalPage(List<TavernPage> before, int at) {
     final after = widget.pages;
-    if (at >= before.length - 1 || after.isEmpty) return null;
+    if (after.isEmpty) return null;
     final page = before[at], node = page.message.nodeId;
     if (at < after.length && identical(after[at], page)) return at;
     final start = after.indexWhere((p) => p.message.nodeId == node);
@@ -292,12 +292,19 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
       }
       final expected = start + at - oldStart;
       int? nearest;
+      var bestMatch = 0, distance = 0;
       var end = start;
       while (end < after.length && after[end].message.nodeId == node) {
         final candidate = after[end];
         if (identical(candidate, page)) return end;
-        if (candidate.text == page.text && (nearest == null || (end - expected).abs() < (nearest - expected).abs())) {
-          nearest = end;
+        if (candidate.text == page.text) {
+          final match = candidate.marker == page.marker && candidate.streaming == page.streaming ? 2 : 1;
+          final gap = (end - expected).abs();
+          if (match > bestMatch || (match == bestMatch && gap < distance)) {
+            nearest = end;
+            bestMatch = match;
+            distance = gap;
+          }
         }
         end++;
       }
@@ -328,16 +335,27 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
     if (_page case final before?) {
       final next = _historicalPage(old.pages, before);
       _page = next;
-      if (next != null && next != before) {
+      if (next != null) {
         final prior = old.pages[before], current = widget.pages[next];
-        if (current.message.nodeId == prior.message.nodeId && current.text == prior.text) {
+        final sameNode = current.message.nodeId == prior.message.nodeId;
+        if (next != before && sameNode && current.text == prior.text) {
           if (_typing case final typing? when typing.at == before) typing.at = next;
-          if (_told == (prior.message.nodeId, before, prior.streaming) &&
-              prior.streaming == current.streaming &&
-              prior.marker == current.marker) {
-            _told = (current.message.nodeId, next, current.streaming);
-          }
         }
+        final sameCue =
+            sameNode &&
+            prior.streaming == current.streaming &&
+            (current.streaming ||
+                (prior.text == current.text &&
+                    prior.marker == current.marker &&
+                    prior.message.role == current.message.role));
+        // Moving the same paragraph keeps its reading time. Changed words
+        // need their own interval, even when there is no stage callback.
+        if (!sameCue || next == _last) _cancelAuto();
+        if (_told == (prior.message.nodeId, before, prior.streaming)) {
+          _told = sameCue ? (current.message.nodeId, next, current.streaming) : null;
+        }
+      } else {
+        _cancelAuto();
       }
     }
     // The page being typed out moved off screen or changed: no more typing.
@@ -374,7 +392,12 @@ class _TavernVisualNovelViewState extends State<TavernVisualNovelView> with Sing
 
   void _next() {
     final at = _page ?? _last;
-    if (at < _last) _go(at + 1 == _last ? null : at + 1, type: true);
+    if (at < _last) {
+      _go(at + 1 == _last ? null : at + 1, type: true);
+    } else if (_page != null) {
+      // The held historical paragraph became the end after a deletion.
+      _go(null);
+    }
   }
 
   void _previous() {
