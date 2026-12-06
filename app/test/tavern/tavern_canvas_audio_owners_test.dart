@@ -1,7 +1,9 @@
 // ignore_for_file: depend_on_referenced_packages
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:dsh_app/tavern/tavern_canvas.dart';
 import 'package:dsh_app/tavern/tavern_canvas_audio.dart';
 import 'package:dsh_app/tavern/tavern_canvas_calls.dart';
 import 'package:dsh_app/tavern/tavern_preview.dart';
@@ -25,6 +27,43 @@ class _Settings extends TavernSettingsController {
 
 class _UnavailablePlatform extends WebViewPlatform {}
 
+const _saved = {
+  'bgm': {
+    'list': [
+      {'title': 'Rain', 'url': 'rain.ogg'},
+    ],
+    'settings': {'volume': 80},
+  },
+};
+
+Future<Map<String, dynamic>> _players(WidgetTester tester, {String? restore, String? command}) async {
+  return (await tester.runAsync(() async {
+    const ink = Color(0xff112233);
+    final html = tavernCanvasDocument(
+      text: ink,
+      accent: ink,
+      muted: ink,
+      quote: ink,
+      emphasis: ink,
+      userTint: ink,
+      fontSize: 15,
+      lineHeight: 1.6,
+      nonce: 'audio',
+      page: 1,
+    );
+    final dir = await Directory.systemTemp.createTemp('dsh-return-audio-');
+    try {
+      final file = await File('${dir.path}/commands.json')
+          .writeAsString(jsonEncode({'html': html, 'saved': _saved, 'restore': restore, 'command': command}));
+      final run = await Process.run('node', ['test/tavern/support/canvas_audio_return.mjs', file.path]);
+      expect(run.exitCode, 0, reason: '${run.stderr}');
+      return jsonDecode(run.stdout as String) as Map<String, dynamic>;
+    } finally {
+      await dir.delete(recursive: true);
+    }
+  }))!;
+}
+
 void main() {
   testWidgets('the audio panel follows the top canvas and returns to the covered player on pop', (tester) async {
     final oldWeb = WebViewPlatform.instance;
@@ -37,6 +76,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final tavern = PreviewTavern(tick: Duration.zero);
     final chat = await tavern.createChat('sample-innkeeper');
+    await tavernSaveAudio(chat, _saved);
     final stream = ValueNotifier<(String, String)?>(null);
     addTearDown(stream.dispose);
     Widget page() => Scaffold(
@@ -83,7 +123,7 @@ void main() {
       );
     }
 
-    int toggles(FakeWebViewController page) => page.scripts.where((s) => s.contains('audioControl(')).length;
+    int controls(FakeWebViewController page) => page.scripts.where((s) => s.contains('audioControl(')).length;
 
     final first = web.controller;
     ready(first);
@@ -108,12 +148,35 @@ void main() {
     expect(title(), 'Second');
     playing(first, 'Latest from first');
     await container.read(provider.notifier).toggle('bgm');
-    expect([toggles(first), toggles(second)], [0, 1]);
+    expect([controls(first), controls(second)], [0, 1]);
 
+    // Another canvas adds Forest. The restored page still plays Rain.
+    final upstairs = await _players(tester);
+    second.post('DshTavern', jsonEncode(upstairs['newer']));
+    await tester.pump();
+    final restores = <String>[];
+    first.results = (script) {
+      if (script.contains('dsh.setAudioState(')) {
+        restores.add(script);
+        if (restores.length == 1) throw StateError('temporary bridge failure');
+      }
+      return true;
+    };
     navigator.pop();
     await tester.pumpAndSettle();
     expect(title(), 'Latest from first');
-    await container.read(provider.notifier).toggle('bgm');
-    expect([toggles(first), toggles(second)], [1, 1]);
+    await container.read(provider.notifier).settle('bgm', {'volume': 40});
+    expect([controls(first), controls(second)], [1, 1]);
+    expect(restores, hasLength(2));
+    final returned = await _players(tester, restore: restores.last, command: first.scripts.last);
+    expect(returned['playing'], containsPair('playing', true));
+    expect(returned['playing'], containsPair('progress', 43));
+    expect(returned['playing'], containsPair('src', 'rain.ogg'));
+    expect((returned['local'] as List).map((item) => item['url']), ['rain.ogg', 'forest.ogg']);
+    first.post('DshTavern', jsonEncode(returned['returned']));
+    await tester.pump();
+    final latest = (await tavernLoadAudio(chat))['bgm'] as Map;
+    expect((latest['list'] as List).map((item) => item['url']), ['rain.ogg', 'forest.ogg']);
+    expect(latest['settings'], containsPair('volume', 40));
   });
 }

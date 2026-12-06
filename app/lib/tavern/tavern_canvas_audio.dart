@@ -44,9 +44,20 @@ String _key(String chatId) => 'tavern.audio.$chatId';
 /// What [chatId]'s players were left at; nothing when never set, or unreadable.
 Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
   try {
-    final raw = (await SharedPreferences.getInstance()).getString(_key(chatId));
-    return raw == null ? const {} : tavernAudioState(jsonDecode(raw));
+    return await _loadSavedAudio(chatId);
   } on Object {
+    return const {};
+  }
+}
+
+Future<Map<String, Object?>> _loadSavedAudio(String chatId) async {
+  final prefs = await SharedPreferences.getInstance();
+  try {
+    final raw = prefs.getString(_key(chatId));
+    return raw == null ? const {} : tavernAudioState(jsonDecode(raw));
+  } on FormatException {
+    return const {};
+  } on TypeError {
     return const {};
   }
 }
@@ -123,16 +134,25 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   final String chatId;
   final _pages = <TavernAudioCommandSender, Map<String, TavernAudioNow>>{};
   TavernAudioCommandSender? _send;
+  final _restore = <TavernAudioCommandSender, Future<void> Function(Map<String, Object?>)>{};
+  final _writes = <Future<void>>{};
+  var _owner = 0, _revision = 0;
+  var _needsRestore = false;
+  Future<void>? _restoring;
 
   @override
   Map<String, TavernAudioNow> build() => const {};
 
   /// The last page opened takes commands until it leaves the chat.
-  void attach(TavernAudioCommandSender send) {
+  void attach(TavernAudioCommandSender send, {Future<void> Function(Map<String, Object?>)? restore}) {
+    if (restore != null) _restore[send] = restore;
     if (_send == send) return;
     final last = _pages.remove(send) ?? (_send == null ? state : const <String, TavernAudioNow>{});
     _pages[send] = last;
     _send = send;
+    _owner++;
+    _needsRestore = false;
+    _restoring = null;
     if (identical(last, state)) return;
     // A page attaches in initState, while the widget tree is building.
     scheduleMicrotask(() {
@@ -143,9 +163,14 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   /// Return control and the last live report to the page exposed underneath.
   void detach(TavernAudioCommandSender send) {
     _pages.remove(send);
+    _restore.remove(send);
     if (_send != send) return;
     _send = _pages.keys.lastOrNull;
     _publish(_pages[_send] ?? const {});
+    _owner++;
+    _restoring = null;
+    _needsRestore = _restore.containsKey(_send);
+    if (_needsRestore) unawaited(_restorePage().catchError((_) {}));
   }
 
   /// The page's current players. Covered pages keep their own readout for
@@ -165,6 +190,39 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
     if (next.length != state.length || next.entries.any((e) => state[e.key] != e.value)) state = next;
   }
 
+  /// Let a returning page read the result of earlier page saves.
+  Future<void> save(Object? value) {
+    _revision++;
+    final write = tavernSaveAudio(chatId, value);
+    _writes.add(write);
+    return write.whenComplete(() => _writes.remove(write));
+  }
+
+  Future<void> _restorePage() {
+    final pending = _restoring;
+    if (pending != null) return pending;
+    final owner = _owner, restore = _restore[_send]!;
+    final operation = () async {
+      while (owner == _owner) {
+        final revision = _revision;
+        await Future.wait([for (final write in _writes) write.catchError((_) {})]);
+        if (owner != _owner) return;
+        final saved = await _loadSavedAudio(chatId);
+        if (owner != _owner) return;
+        if (revision != _revision) continue;
+        await restore(saved);
+        if (owner == _owner && revision == _revision) {
+          _needsRestore = false;
+          return;
+        }
+      }
+    }();
+    _restoring = operation;
+    return operation.whenComplete(() {
+      if (identical(_restoring, operation)) _restoring = null;
+    });
+  }
+
   /// Plays or pauses [type]'s player.
   Future<void> toggle(String type) => _command({'type': type, 'action': 'toggle'});
 
@@ -182,7 +240,9 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
 
   Future<void> _command(Map<String, Object?> command) async {
     try {
-      await _send?.call(command);
+      final owner = _owner;
+      if (_needsRestore) await _restorePage();
+      if (owner == _owner) await _send?.call(command);
     } on Object {
       // The page went: nothing to tell.
     }

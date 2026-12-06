@@ -113,7 +113,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     _audioLifecycle = TavernCanvasAudioLifecycle(_suspendAudio);
     if (widget.calls?.chatId case final chat?) {
       final audio = ref.read(tavernCanvasAudioProvider(chat).notifier);
-      audio.attach(_sendAudio);
+      audio.attach(_sendAudio, restore: _restorePanelAudio);
       _audio = audio;
     }
   }
@@ -134,6 +134,17 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     final controller = _controller;
     if (!_ready || controller == null) return;
     unawaited(controller.runJavaScript('window.dsh&&dsh.audioSuspend($on)').catchError((_) {}));
+  }
+
+  Future<void> _restorePanelAudio(Map<String, Object?> saved) async {
+    final controller = _controller, document = _document;
+    if (!mounted || !_ready || controller == null) throw StateError('Canvas is not ready');
+    final accepted = await controller.runJavaScriptReturningResult(
+      '!!window.dsh&&dsh.page===$document&&(dsh.setAudioState(${jsonEncode(saved)},true),true)',
+    );
+    if (!mounted || controller != _controller || document != _document || (accepted != true && accepted != 'true')) {
+      throw StateError('Audio state was not restored');
+    }
   }
 
   Future<void> _sendAudio(Map<String, Object?> command) async {
@@ -429,7 +440,9 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
           });
         }
       case 'audio':
-        if (widget.calls?.chatId case final chat?) unawaited(tavernSaveAudio(chat, data['state']).catchError((_) {}));
+        if (widget.calls?.chatId case final chat?) {
+          unawaited(ref.read(tavernCanvasAudioProvider(chat).notifier).save(data['state']).catchError((_) {}));
+        }
       case 'audioNow':
         _audio?.report(data['now'], source: _sendAudio);
       case 'perf':
