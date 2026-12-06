@@ -314,7 +314,8 @@ $html
 </div>
 <script nonce="$nonce">
 (function(){
-  var last=0;
+  // The first report also tells the app that the island can receive its story.
+  var last=null;
   function report(){
     var h=Math.ceil(document.getElementById('dsh-island').getBoundingClientRect().height);
     if(h!==last&&window.TavernIsland){last=h;TavernIsland.postMessage(String(h));}

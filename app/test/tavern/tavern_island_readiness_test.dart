@@ -170,10 +170,11 @@ void main() {
       feed.controller.add(newer);
       await tester.pump();
       await tester.pumpAndSettle();
-      controller.height(96);
+      final updates = controller.scripts.where((js) => js.contains('dshStoryUpdate('));
+      expect(updates, isEmpty);
+      controller.height(0); // An empty card can wait for its first data before drawing.
       await tester.pumpAndSettle();
       expect(controller.documents, hasLength(1));
-      final updates = controller.scripts.where((js) => js.contains('dshStoryUpdate('));
       expect(updates.single, contains('"data":{"n":9}'));
     } finally {
       await _unmount(tester, [feed]);
