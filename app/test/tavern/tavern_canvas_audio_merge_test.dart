@@ -1,0 +1,125 @@
+// ignore_for_file: depend_on_referenced_packages
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui';
+
+import 'package:dsh_app/tavern/tavern_canvas.dart';
+import 'package:dsh_app/tavern/tavern_canvas_audio.dart';
+import 'package:dsh_app/tavern/tavern_preview.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
+
+class _SlowStore extends InMemorySharedPreferencesStore {
+  _SlowStore() : super.empty();
+
+  final started = Completer<void>(), release = Completer<void>();
+  final calls = <String>[];
+
+  @override
+  Future<bool> setValue(String type, String key, Object value) async {
+    calls.add(key);
+    if (!started.isCompleted) {
+      started.complete();
+      await release.future;
+    }
+    return super.setValue(type, key, value);
+  }
+}
+
+void main() {
+  test('two pages open on the same chat save only their player changes', () async {
+    final engine = PreviewTavern();
+    final first = await engine.createChat('sample-innkeeper');
+    final second = (await engine.watchChats(characterId: 'sample-innkeeper').first).single.id;
+    final other = await engine.createChat('sample-navigator');
+    expect(second, first);
+    expect(other, isNot(first));
+    const initial = {
+      'bgm': {
+        'list': [
+          {'title': 'old', 'url': 'old.ogg'},
+        ],
+        'settings': {'volume': 70},
+      },
+      'ambient': {
+        'list': [
+          {'title': 'rain', 'url': 'rain.ogg'},
+        ],
+        'settings': {'volume': 30},
+      },
+    };
+    SharedPreferences.setMockInitialValues({'tavern.audio.$first': jsonEncode(initial)});
+    const color = Color(0xff112233);
+    final page = tavernCanvasDocument(
+      text: color,
+      accent: color,
+      muted: color,
+      quote: color,
+      emphasis: color,
+      userTint: color,
+      fontSize: 15,
+      lineHeight: 1.6,
+      nonce: 'audio-merge',
+      page: 1,
+    );
+    final dir = await Directory.systemTemp.createTemp('dsh-audio-pages-');
+    addTearDown(() => dir.delete(recursive: true));
+    final fixture = await File('${dir.path}/page.json').writeAsString(
+      jsonEncode({'html': page, 'initial': await tavernLoadAudio(first), 'other': await tavernLoadAudio(other)}),
+    );
+    final run = await Process.run('node', ['test/tavern/support/canvas_audio_changes.mjs', fixture.path]);
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    final events = jsonDecode(run.stdout as String) as List;
+    expect(events, hasLength(9));
+    final rooms = {'first': first, 'second': second, 'other': other};
+    // The paged bridge accepts these messages without awaiting earlier writes.
+    final writes = [for (final event in events) tavernSaveAudio(rooms[event['room']]!, event['state'])];
+    await Future.wait(writes);
+    final state = await tavernLoadAudio(first), separate = await tavernLoadAudio(other);
+    final music = state['bgm'] as Map, ambient = state['ambient'] as Map;
+    List<String> urls(Map channel) => [for (final v in channel['list'] as List) v['url'] as String];
+    expect(urls(music), ['a.ogg', 'b.ogg', 'different-url.ogg']);
+    expect(music['settings'], containsPair('muted', true));
+    expect(music['settings'], containsPair('volume', 80));
+    expect(urls(ambient), ['rain.ogg']);
+    expect(ambient['settings'], containsPair('volume', 24));
+    expect(ambient['settings'], containsPair('muted', true));
+    expect(urls(separate['ambient'] as Map), ['other.ogg']);
+    expect(separate.containsKey('bgm'), isFalse);
+  });
+  for (final failed in [false, true]) {
+    test('same-chat receipts keep their order across a slow provider (failure: $failed)', () async {
+      final original = SharedPreferencesStorePlatform.instance;
+      final store = _SlowStore();
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = store;
+      addTearDown(() {
+        SharedPreferences.resetStatic();
+        SharedPreferencesStorePlatform.instance = original;
+      });
+      Map<String, Object> volume(int n) => {
+        'channel': 'bgm',
+        'settings': {'volume': n},
+      };
+      final first = tavernSaveAudio('one', volume(10));
+      final checked = failed ? expectLater(first, throwsStateError) : first;
+      await store.started.future;
+      final latest = tavernSaveAudio('one', volume(80));
+      final read = tavernLoadAudio('one');
+      await tavernSaveAudio('two', volume(30));
+      expect(store.calls, ['flutter.tavern.audio.one', 'flutter.tavern.audio.two']);
+      if (failed) {
+        store.release.completeError(StateError('first write failed'));
+      } else {
+        store.release.complete();
+      }
+      await checked;
+      await latest;
+      expect(((await read)['bgm'] as Map)['settings'], {'volume': 80});
+      final committed = await store.getAll();
+      expect(jsonDecode(committed['flutter.tavern.audio.one']! as String)['bgm']['settings'], {'volume': 80});
+    });
+  }
+}
