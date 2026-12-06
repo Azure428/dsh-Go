@@ -155,4 +155,18 @@ void main() {
     expect(tavernComponentTagsOut(withTick), 'A ` B 尾 `');
     expect(tavernComponentTagsOut('举例 `$real` 真 $real'), '举例 `$real` 真 钥匙');
   });
+  test('fence-like lines inside a real card cannot consume prose or its next fence', () {
+    const real = '<dsh-item>已取得</dsh-item>';
+    const literal = '<dsh-item>示例</dsh-item>';
+    for (final tag in ['html', 'div', 'pre', 'script', 'hello-card']) {
+      for (final mark in ['~~~', '```']) {
+        final front = '<$tag>作者原文\n$mark\n</$tag>';
+        final fenced = '${mark}text\n$literal\n$mark';
+        final input = '$front\n$real\n$fenced\n$real';
+        expect(tavernSplitComponents(input).whereType<TavernComponent>().map((p) => p.body), ['已取得', '已取得']);
+        expect(tavernComponentTagsOut(input), '$front\n已取得\n$fenced\n已取得');
+        expect(tavernParts(input).whereType<TavernComponentPart>().map((p) => p.component.body), ['已取得', '已取得']);
+      }
+    }
+  });
 }
