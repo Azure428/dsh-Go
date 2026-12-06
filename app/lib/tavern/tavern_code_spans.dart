@@ -36,6 +36,8 @@ List<_Range> _htmlRanges(String source, bool Function(String) preserve) {
   final ranges = <_Range>[];
   final open = <String, List<int>>{};
   final unclosedRaw = <String>{};
+  final firstTick = source.indexOf('`');
+  late final citedOpenings = _citedOpenings(source);
   var pos = 0;
   while (pos < source.length) {
     final tag = _markup.allMatches(source, pos).firstOrNull;
@@ -50,8 +52,15 @@ List<_Range> _htmlRanges(String source, bool Function(String) preserve) {
       final starts = open[name];
       if (starts != null && starts.isNotEmpty) {
         final first = starts.removeLast();
-        ranges[first] = (start: ranges[first].start, end: pos);
+        if (first >= 0) ranges[first] = (start: ranges[first].start, end: pos);
       }
+    } else if (firstTick >= 0 &&
+        firstTick < tag.start &&
+        (preserve(name) || _rawClosings.containsKey(name)) &&
+        citedOpenings.contains(tag.start)) {
+      // Keep its place in the tag stack without extending an example into
+      // the surrounding prose or a real nested element of the same name.
+      if (!source.startsWith('/>', pos - 2)) (open[name] ??= []).add(-1);
     } else if (_rawClosings[name] case final raw?) {
       if (unclosedRaw.contains(name)) continue;
       final close = raw.allMatches(source, pos).firstOrNull;
@@ -69,7 +78,10 @@ List<_Range> _htmlRanges(String source, bool Function(String) preserve) {
 }
 
 List<RegExpMatch> _proseRuns(String source, bool Function(String) preserve) {
-  final tags = _htmlRanges(source, preserve);
+  return _uncoveredRuns(source, _htmlRanges(source, preserve));
+}
+
+List<RegExpMatch> _uncoveredRuns(String source, List<_Range> tags) {
   final runs = <RegExpMatch>[];
   var range = 0;
   var through = 0;
@@ -134,7 +146,10 @@ const tavernVoidTags = {
 
 List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) preserveElement = _documentOrComponent}) {
   if (!source.contains('`')) return const [];
-  final runs = _proseRuns(source, preserveElement);
+  return _spans(source, _proseRuns(source, preserveElement));
+}
+
+List<TavernCodeSpan> _spans(String source, List<RegExpMatch> runs) {
   late final closers = _closingRuns(source, runs);
   final spans = <TavernCodeSpan>[];
   var pos = 0;
@@ -149,6 +164,99 @@ List<TavernCodeSpan> tavernCodeSpans(String source, {bool Function(String) prese
   }
   return spans;
 }
+
+/// Determine whether an opening tag is itself being cited before pairing it
+/// with an HTML closing tag. The lexical pass treats attributes as indivisible
+/// but does not give a tag ownership of later Markdown. A lone quoted tag or
+/// an opening and closing mentioned in separate code spans are examples.
+Set<int> _citedOpenings(String source) {
+  final tokens = _markup.allMatches(source).toList();
+  final runs = _uncoveredRuns(source, [for (final tag in tokens) (start: tag.start, end: tag.end)]);
+  final openings = <int>{};
+  final candidates = <int>{};
+  final closings = <int>{};
+  void inspect(Iterable<TavernCodeSpan> spans) {
+    var cursor = 0;
+    for (final code in spans) {
+      final bodyEnd = code.end - (code.contentStart - code.start);
+      while (cursor < tokens.length && tokens[cursor].start < code.contentStart) {
+        cursor++;
+      }
+      final first = cursor;
+      while (cursor < tokens.length && tokens[cursor].end <= bodyEnd) {
+        cursor++;
+      }
+      if (cursor == first) continue;
+      var left = tokens[first].start, right = tokens[cursor - 1].end;
+      while (left > code.contentStart && _codeSpace(source.codeUnitAt(left - 1))) {
+        left--;
+      }
+      while (right < bodyEnd && _codeSpace(source.codeUnitAt(right))) {
+        right++;
+      }
+      // An entire, balanced element belongs together. Only tags which would
+      // have to pair outside the citation can swallow independent prose.
+      final unmatched = <String, List<int>>{};
+      for (var j = first; j < cursor; j++) {
+        final tag = tokens[j];
+        final name = tag[2]?.toLowerCase();
+        if (name == null || tavernVoidTags.contains(name)) continue;
+        if (tag[1] == '/') {
+          final local = unmatched[name];
+          if (local != null && local.isNotEmpty) {
+            local.removeLast();
+          } else if (left == code.contentStart || right < bodyEnd) {
+            closings.add(tag.start);
+          }
+        } else if (!source.startsWith('/>', tag.end - 2)) {
+          (unmatched[name] ??= []).add(tag.start);
+        }
+      }
+      for (final tag in unmatched.entries) {
+        for (final start in tag.value) {
+          if (first + 1 == cursor && left == code.contentStart && right == bodyEnd) {
+            openings.add(start);
+          } else if (left > code.contentStart || right == bodyEnd) {
+            candidates.add(start);
+          }
+        }
+      }
+    }
+  }
+
+  inspect(_spans(source, runs));
+  // A real document immediately before prose may contain an unmatched tick.
+  // Local pairs are independent of that earlier document's delimiter parity.
+  inspect(_localPairs(source, runs));
+  if (candidates.isEmpty || closings.isEmpty) return openings;
+  final pending = <String, List<int>>{};
+  for (final tag in tokens) {
+    final name = tag[2]?.toLowerCase();
+    if (name == null || tavernVoidTags.contains(name)) continue;
+    if (tag[1] != '/') {
+      if (!source.startsWith('/>', tag.end - 2)) (pending[name] ??= []).add(tag.start);
+    } else {
+      final starts = pending[name];
+      if (starts == null || starts.isEmpty) continue;
+      final start = starts.removeLast();
+      if (candidates.contains(start) && closings.contains(tag.start)) openings.add(start);
+    }
+  }
+  return openings;
+}
+
+Iterable<TavernCodeSpan> _localPairs(String source, List<RegExpMatch> runs) sync* {
+  for (var i = 1; i < runs.length; i++) {
+    final left = runs[i - 1], right = runs[i];
+    if (source.codeUnitAt(left.start) == 10 || source.codeUnitAt(right.start) == 10) continue;
+    final start = tavernCodeStart(source, left.start);
+    if (left.end - start == right.end - right.start) {
+      yield (start: start, contentStart: left.end, end: right.end);
+    }
+  }
+}
+
+bool _codeSpace(int c) => c == 32 || c == 9 || c == 10 || c == 13;
 
 final _fenceStart = RegExp(_fenceOpen, multiLine: true);
 const _htmlBlocks = {
