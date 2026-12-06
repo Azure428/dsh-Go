@@ -140,7 +140,7 @@ final class TavernIslandStory {
         'display': {
           'rules': displayRules?.call() ?? const [],
           for (final role in ['assistant', 'user'])
-            role: words.entries.where((e) => e.value.role == role).lastOrNull?.key ?? -1,
+            role: words.entries.where((e) => !e.value.hidden && e.value.role == role).lastOrNull?.key ?? -1,
         },
       'messageId': at.floor,
       'last': last.floor,
