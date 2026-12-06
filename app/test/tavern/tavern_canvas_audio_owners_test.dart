@@ -34,6 +34,12 @@ const _saved = {
     ],
     'settings': {'volume': 80},
   },
+  'ambient': {
+    'list': [
+      {'title': 'Wind', 'url': 'wind.ogg'},
+    ],
+    'settings': {'volume': 35},
+  },
 };
 
 Future<Map<String, dynamic>> _players(WidgetTester tester, {String? restore, String? command}) async {
@@ -152,19 +158,29 @@ void main() {
 
     // Another canvas adds Forest. The restored page still plays Rain.
     final upstairs = await _players(tester);
-    second.post('DshTavern', jsonEncode(upstairs['newer']));
+    for (final write in upstairs['newer'] as List) {
+      second.post('DshTavern', jsonEncode(write));
+    }
     await tester.pump();
     final restores = <String>[];
     first.results = (script) {
       if (script.contains('dsh.setAudioState(')) {
         restores.add(script);
-        if (restores.length == 1) throw StateError('temporary bridge failure');
+        if (restores.length == 1) {
+          first.post('DshTavern', jsonEncode(upstairs['duringReturn']));
+          throw StateError('temporary bridge failure');
+        }
       }
       return true;
     };
     navigator.pop();
     await tester.pumpAndSettle();
     expect(title(), 'Latest from first');
+    final during = await tavernLoadAudio(chat);
+    expect((during['bgm'] as Map)['settings'], containsPair('volume', 37));
+    List<String> urls(Object? state) => [for (final track in (state as Map)['list'] as List) track['url'] as String];
+    expect(urls(during['bgm']), ['rain.ogg', 'forest.ogg']);
+    expect(urls(during['ambient']), ['wind.ogg', 'birds.ogg']);
     await container.read(provider.notifier).settle('bgm', {'volume': 40});
     expect([controls(first), controls(second)], [1, 1]);
     expect(restores, hasLength(2));
@@ -178,5 +194,8 @@ void main() {
     final latest = (await tavernLoadAudio(chat))['bgm'] as Map;
     expect((latest['list'] as List).map((item) => item['url']), ['rain.ogg', 'forest.ogg']);
     expect(latest['settings'], containsPair('volume', 40));
+    expect(latest['settings'], containsPair('muted', true));
+    expect((returned['ambient'] as List).map((item) => item['url']), ['wind.ogg', 'birds.ogg']);
+    expect(urls((await tavernLoadAudio(chat))['ambient']), ['wind.ogg', 'birds.ogg']);
   });
 }

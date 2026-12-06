@@ -41,6 +41,17 @@ Map<String, Object?> tavernAudioState(Object? json) {
 
 String _key(String chatId) => 'tavern.audio.$chatId';
 
+Map<String, Object?> _readAudio(SharedPreferences prefs, String chatId) {
+  try {
+    final raw = prefs.getString(_key(chatId));
+    return raw == null ? const {} : tavernAudioState(jsonDecode(raw));
+  } on Object {
+    return const {};
+  }
+}
+
+final _audioWrites = <String, Future<void>>{};
+
 /// What [chatId]'s players were left at; nothing when never set, or unreadable.
 Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
   try {
@@ -50,21 +61,92 @@ Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
   }
 }
 
+// The panel needs a confirmed read before letting a returned canvas save.
 Future<Map<String, Object?>> _loadSavedAudio(String chatId) async {
-  final prefs = await SharedPreferences.getInstance();
-  try {
-    final raw = prefs.getString(_key(chatId));
-    return raw == null ? const {} : tavernAudioState(jsonDecode(raw));
-  } on FormatException {
-    return const {};
-  } on TypeError {
-    return const {};
-  }
+  if (_audioWrites[chatId] case final pending?) await pending.catchError((_) {});
+  return _readAudio(await SharedPreferences.getInstance(), chatId);
 }
 
-/// Keeps what [chatId]'s page says its players are now.
-Future<void> tavernSaveAudio(String chatId, Object? state) async {
-  await (await SharedPreferences.getInstance()).setString(_key(chatId), jsonEncode(tavernAudioState(state)));
+/// Each live page knows its own players. Apply what that page changed to
+/// the latest saved chat, preserving independent edits from other pages.
+Map<String, Object?> _applyAudioChange(Map<String, Object?> saved, Map change, String type) {
+  final stored = saved[type] as Map? ?? const {};
+  final cleaned =
+      tavernAudioState({
+            type: {'list': change['list'] ?? change['append'], 'settings': change['settings']},
+          })[type]
+          as Map;
+  var list = (stored['list'] as List?) ?? const [];
+  if (change['list'] is List) {
+    list = cleaned['list'] as List;
+  } else if (change['append'] is List) {
+    // The app's add button uses URL identity. A card's append also checks
+    // the title, including edits the other live page made meanwhile.
+    final urls = {for (final item in list) item['url']};
+    final titles = {for (final item in list) item['title']};
+    final merged = [...list];
+    for (final item in cleaned['list'] as List) {
+      if (urls.contains(item['url']) || (change['uniqueTitle'] == true && titles.contains(item['title']))) continue;
+      merged.add(item);
+      urls.add(item['url']);
+      titles.add(item['title']);
+    }
+    list = merged;
+  } else if (change['settings'] is! Map) {
+    return saved;
+  }
+  return {
+    ...saved,
+    type: {
+      'list': list,
+      'settings': {...?stored['settings'] as Map?, ...cleaned['settings'] as Map},
+    },
+  };
+}
+
+/// Saves page edits in arrival order per chat. Earlier pages and backups
+/// can still submit the full two-player state.
+Future<void> tavernSaveAudio(String chatId, Object? state) {
+  final previous = _audioWrites[chatId];
+  final write = () async {
+    if (previous != null) await previous.catchError((_) {});
+    final prefs = await SharedPreferences.getInstance();
+    final Map<String, Object?> saved;
+    if (state is Map && state.containsKey('channel')) {
+      final type = state['channel'];
+      if (type is! String || !tavernAudioChannels.contains(type)) return;
+      saved = _applyAudioChange(_readAudio(prefs, chatId), state, type);
+    } else {
+      saved = tavernAudioState(state);
+    }
+    final key = _key(chatId);
+    final prior = prefs.get(key);
+    final encoded = jsonEncode(saved);
+    if (prior == encoded) return;
+    try {
+      if (!await prefs.setString(key, encoded)) throw StateError('Audio preferences were not saved');
+    } on Object {
+      // Legacy SharedPreferences updates its cache before the platform replies.
+      // Restore this key before handing the next edit its input snapshot.
+      try {
+        await switch (prior) {
+          String v => prefs.setString(key, v),
+          bool v => prefs.setBool(key, v),
+          int v => prefs.setInt(key, v),
+          double v => prefs.setDouble(key, v),
+          List v when v.every((item) => item is String) => prefs.setStringList(key, v.cast<String>()),
+          _ => prefs.remove(key),
+        };
+      } on Object {
+        // The synchronous cache has the prior value even if storage stays unavailable.
+      }
+      rethrow;
+    }
+  }();
+  _audioWrites[chatId] = write;
+  return write.whenComplete(() {
+    if (identical(_audioWrites[chatId], write)) _audioWrites.remove(chatId);
+  });
 }
 
 /// One of a page's players as the page last said it was: the track it is on
@@ -135,7 +217,6 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   final _pages = <TavernAudioCommandSender, Map<String, TavernAudioNow>>{};
   TavernAudioCommandSender? _send;
   final _restore = <TavernAudioCommandSender, Future<void> Function(Map<String, Object?>)>{};
-  final _writes = <Future<void>>{};
   var _owner = 0, _revision = 0;
   var _needsRestore = false;
   Future<void>? _restoring;
@@ -193,9 +274,7 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
   /// Let a returning page read the result of earlier page saves.
   Future<void> save(Object? value) {
     _revision++;
-    final write = tavernSaveAudio(chatId, value);
-    _writes.add(write);
-    return write.whenComplete(() => _writes.remove(write));
+    return tavernSaveAudio(chatId, value);
   }
 
   Future<void> _restorePage() {
@@ -205,8 +284,6 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
     final operation = () async {
       while (owner == _owner) {
         final revision = _revision;
-        await Future.wait([for (final write in _writes) write.catchError((_) {})]);
-        if (owner != _owner) return;
         final saved = await _loadSavedAudio(chatId);
         if (owner != _owner) return;
         if (revision != _revision) continue;

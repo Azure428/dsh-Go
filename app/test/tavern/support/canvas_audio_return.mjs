@@ -30,9 +30,13 @@ const first = player(), second = player();
 first.page.TavernHelper.playAudio('bgm', {url: 'rain.ogg'});
 first.page.TavernHelper.setAudioSettings('bgm', {volume: 80});
 second.page.dsh.audioControl({type:'bgm',append:[{title:'Forest',url:'forest.ogg'}]});
+second.page.dsh.audioControl({type:'ambient',append:[{title:'Birds',url:'birds.ogg'}]});
+// The lower card can edit its own player while the platform is restoring it.
+first.page.TavernHelper.setAudioSettings('bgm', {volume: 37, muted: true});
+const duringReturn = first.writes.at(-1);
 if (restore) vm.runInContext(restore, first.page);
 if (command) vm.runInContext(command, first.page);
 process.stdout.write(JSON.stringify({
-  newer:second.writes.at(-1), returned:first.writes.at(-1),
-  local:first.page.TavernHelper.getAudioList('bgm'), playing:first.page.TavernHelper.getCurrentAudio('bgm'),
+  newer:second.writes, duringReturn, returned:first.writes.at(-1),
+  local:first.page.TavernHelper.getAudioList('bgm'), ambient:first.page.TavernHelper.getAudioList('ambient'), playing:first.page.TavernHelper.getCurrentAudio('bgm'),
 }));
