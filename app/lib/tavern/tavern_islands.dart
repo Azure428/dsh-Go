@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'dart:ui' show Color;
 
 import 'tavern_components.dart';
+import 'tavern_display_format.dart';
 import 'tavern_page_perf.dart';
 
 /// Where islands and 整页画布 are loaded from: their pages' origin, so a card's
@@ -238,13 +239,18 @@ String _htmlOf(String segment) {
 /// Whether [html]'s scripts read the story or use 酒馆助手's interfaces (a
 /// status bar drawing its floor's variables, a notice by toastr): then its
 /// island is told the story and given them (tavern_island_story.dart).
-bool tavernIslandReadsStory(String html) => _readsStory.hasMatch(html);
+bool tavernIslandReadsStory(String html) => _readsStory.hasMatch(html) || tavernIslandFormatsMessages(html);
 
 final _readsStory = RegExp(
   r'(<script\b|\son[a-z]+\s*=)[\s\S]*\b(getVariables|getAllVariables|Mvu|getChatMessages|getCurrentMessageId|'
-  r'getLastMessageId|waitGlobalInitialized|initializeGlobal|SillyTavern|getContext|toastr|eventOn|eventOnce)\b',
+  r'TavernHelper|formatAsDisplayedMessage|refreshOneMessage|eventOnButton|getButtonEvent|getLastMessageId|waitGlobalInitialized|initializeGlobal|SillyTavern|getContext|toastr|eventOn|eventOnce)\b',
   caseSensitive: false,
 );
+
+/// Dynamic namespace or imported scripts can call the synchronous formatter.
+bool tavernIslandFormatsMessages(String html) => _formatsMessages.hasMatch(_scriptsOf(html)) || _externalScript.hasMatch(html);
+final _formatsMessages = RegExp(r'\b(?:formatAsDisplayedMessage|import)\b|\bTavernHelper\b(?!\s*(?:\.|\?\.)\s*[a-zA-Z_$])');
+final _externalScript = RegExp(r'<script\b[^>]*\ssrc\s*=', caseSensitive: false);
 
 /// Whether [html] carries a script of its own, or an inline handler.
 bool tavernIslandHasScript(String html) => _script.hasMatch(html);
@@ -503,7 +509,19 @@ const _storyJs = r'''
   }
   var toastr={options:{},info:toast('info'),success:toast('success'),warning:toast('warning'),error:toast('error'),
     clear:clearToast,remove:clearToast,subscribe:function(){}};
-  var api={Mvu:Mvu,getVariables:getVariables,getAllVariables:getAllVariables,
+  function getLastMessageId(){return d.last;}
+  function getCurrentPersonaName(){return d.name1;}
+  function getCurrentCharacterName(){return d.name2;}
+  function messageVariables(){return d.data||{};}
+  function displayRules(){
+    if(!d.display)throw displayError('Display regexes were not requested by this island.');
+    return d.display.rules;
+  }
+  function displayMessage(id){return d.floors&&d.floors[id];}
+  function lastDisplayRole(role){return d.display?d.display[role]:-1;}
+''' + tavernDisplayFormatJs + r'''
+  var api={formatAsDisplayedMessage:formatAsDisplayedMessage,refreshOneMessage:readOnly,
+    getButtonEvent:readOnlyNow,eventOnButton:readOnlyNow,Mvu:Mvu,getVariables:getVariables,getAllVariables:getAllVariables,
     getCurrentMessageId:function(){return d.messageId;},getLastMessageId:function(){return d.last;},
     getChatMessages:getChatMessages,SillyTavern:context,toastr:toastr,
     waitGlobalInitialized:waitGlobalInitialized,initializeGlobal:initializeGlobal,
@@ -511,6 +529,7 @@ const _storyJs = r'''
     eventRemoveListener:eventRemoveListener,eventEmit:eventEmit,
     tavern_events:{},replaceVariables:readOnly,insertOrAssignVariables:readOnly,insertVariables:readOnly,
     updateVariablesWith:readOnly,deleteVariable:readOnly};
+  window.TavernHelper=api;
   for(var k in api)if(window[k]===undefined)window[k]=api[k];
 })();
 ''';

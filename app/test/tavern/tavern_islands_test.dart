@@ -290,8 +290,22 @@ void main() {
     expect(story.forMessage('gone', text: '', name: '', user: false), isNull);
   });
 
+  test('unrelated named reads do not copy display regexes, dynamic helper use does', () {
+    expect(tavernIslandFormatsMessages('<script>TavernHelper.getVariables()</script>'), isFalse);
+    expect(tavernIslandFormatsMessages('<script>formatAsDisplayedMessage(text)</script>'), isTrue);
+    expect(tavernIslandFormatsMessages('<script>const H=TavernHelper; H[method](text)</script>'), isTrue);
+    expect(tavernIslandFormatsMessages('<script>TavernHelper?.[method](text)</script>'), isTrue);
+    expect(tavernIslandFormatsMessages('<p>formatAsDisplayedMessage</p>'), isFalse);
+  });
+
   test("an island's scripts find 酒馆助手's interfaces: zod, YAML, variables, floors, context, events, toastr", () async {
     final story = TavernIslandStory(
+      displayRules: () => [
+        {
+          'effective': true,
+          'raw': {'placement': [2], 'markdownOnly': true, 'findRegex': '/晴/g', 'replaceString': '**晴朗**'},
+        },
+      ],
       floors: {
         'n0': (floor: 0, data: const {}),
         'n2': (
@@ -326,7 +340,7 @@ void main() {
         File('assets/tavern/zod-4.6.7.min.js').readAsStringSync(),
         File('assets/tavern/yaml-2.9.1.min.js').readAsStringSync(),
       ],
-      story: story.forMessage('n2', text: '她坐下。', name: '沈鹿笙', user: false, persona: '阿青', chatId: 'c1'),
+      story: story.forMessage('n2', text: '她坐下。', name: '沈鹿笙', user: false, persona: '阿青', chatId: 'c1', format: true),
     );
     // Our scripts before the card's HTML, as the page runs them.
     final preload = document.substring(0, document.indexOf('<div id="dsh-island">'));

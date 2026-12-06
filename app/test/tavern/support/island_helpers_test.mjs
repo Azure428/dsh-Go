@@ -101,3 +101,16 @@ test("toastr is the app's notice, its text only", () => {
     { type: 'toastClear', id: null },
   ]);
 });
+
+test('the island formatter sees allowed floors and display rules without granting a script owner or story writes', async () => {
+  const {run}=island();
+  run('String.prototype.matchAll=undefined');
+  assert.equal(run('TavernHelper.formatAsDisplayedMessage("{{get_message_variable::stat_data.世界.天气}}", {message_id:"last_char"})'),'<p><strong>晴朗</strong></p>');
+  assert.equal(run('formatAsDisplayedMessage("{{user}} {{char}} {{lastMessageId}}")'),'<p>阿青 沈鹿笙 4</p>');
+  assert.equal(run('formatAsDisplayedMessage("<span><b>天气</b>晴</span>")'),'<p><span><b>天气</b>晴</span></p>');
+  assert.throws(()=>run('formatAsDisplayedMessage("other",{message_id:1})'),e=>e.code==='unsupportedCapability');
+  assert.throws(()=>run('formatAsDisplayedMessage("missing",{message_id:8})'),/No such display floor/);
+  assert.throws(()=>run('TavernHelper.getButtonEvent("推进")'),e=>e.code==='unsupportedCapability');
+  assert.throws(()=>run('eventOnButton("推进",()=>{})'),e=>e.code==='unsupportedCapability');
+  await assert.rejects(run('refreshOneMessage(2)'),e=>e.code==='unsupportedCapability');
+});

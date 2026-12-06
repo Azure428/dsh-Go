@@ -33,6 +33,7 @@ final class TavernIslandStory {
     this.character = const {},
     this.characterName = '',
     this.characterId,
+    this.displayRules,
   });
 
   final Map<String, TavernIslandFloor> floors;
@@ -50,6 +51,8 @@ final class TavernIslandStory {
   /// The chat's character (SillyTavern's name2), and its id; none for a group.
   final String characterName;
   final String? characterId;
+  final List<Object?> Function()? displayRules;
+
 
   factory TavernIslandStory.of(TavernScriptSnapshot s) {
     final floors = <String, TavernIslandFloor>{};
@@ -70,7 +73,11 @@ final class TavernIslandStory {
       for (final v in s.variableSnapshots)
         if (v.resolvedTarget.scope == scope) ...v.value,
     };
+    // Materialize this narrow view only for an island that formats messages.
+    final readRegex = s.resourceReader('regex');
+    late final rules = _displayRules(readRegex());
     return TavernIslandStory(
+      displayRules: () => rules,
       floors: floors,
       last: last,
       words: words,
@@ -80,6 +87,27 @@ final class TavernIslandStory {
       characterName: characterName,
       characterId: s.memberCharacterIds.length == 1 ? s.memberCharacterIds.single : null,
     );
+  }
+
+  static List<Object?> _displayRules(Object? view) {
+    if (view case {'rules': final List<Object?> rules}) {
+      return [
+        for (final rule in rules)
+          if (rule case {'effective': true, 'raw': final Map<String, Object?> raw})
+            if (raw['markdownOnly'] == true || (raw['placement'] is List && (raw['placement'] as List).contains(0)))
+              {
+                'effective': true,
+                'raw': {
+                  for (final key in const [
+                    'placement', 'markdownOnly', 'minDepth', 'maxDepth', 'findRegex',
+                    'substituteRegex', 'replaceString', 'trimStrings',
+                  ])
+                    if (raw.containsKey(key)) key: raw[key],
+                },
+              },
+      ];
+    }
+    return const [];
   }
 
   /// What the island in [nodeId]'s message is told (its page's
@@ -95,6 +123,7 @@ final class TavernIslandStory {
     required bool user,
     String persona = '',
     String? chatId,
+    bool format = false,
   }) {
     final at = floors[nodeId];
     if (at == null) return null;
@@ -107,6 +136,12 @@ final class TavernIslandStory {
     };
     final role = user ? 'user' : 'assistant';
     return {
+      if (format)
+        'display': {
+          'rules': displayRules?.call() ?? const [],
+          for (final role in ['assistant', 'user'])
+            role: words.entries.where((e) => e.value.role == role).lastOrNull?.key ?? -1,
+        },
       'messageId': at.floor,
       'last': last.floor,
       'data': at.data,

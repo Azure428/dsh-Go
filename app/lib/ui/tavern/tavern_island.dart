@@ -91,7 +91,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
   /// 酒馆助手, an island already drawn is not loaded again for them — its
   /// page is told them (dshStoryUpdate), and MVU's update events fire.
   String? _storyKey;
-  (Object?, String?, String?, String?)? _storyFrom;
+  (Object?, String?, String?, String?, bool)? _storyFrom;
   bool _waiting = true;
 
   /// The page's script has run (it reported a height): it can be told the
@@ -289,7 +289,8 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
         if (tavernIslandNeeds(tavernLibraryNames[i], widget.html)) code,
     ];
     final name1 = persona?.value?.persona?.name;
-    final from = (story?.value, at?.nodeId, at?.text, name1);
+    final format = at != null && tavernIslandFormatsMessages(widget.html);
+    final from = (story?.value, at?.nodeId, at?.text, name1, format);
     final read = from == _storyFrom
         ? _story
         : at == null
@@ -301,6 +302,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
             user: at.user,
             persona: name1 ?? '',
             chatId: at.chatId,
+            format: format,
           );
     final missing = at != null && (read == null || (story?.hasError ?? false))
         ? (chatId: at.chatId, error: story?.error)
@@ -313,7 +315,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
     if (waiting == _waiting && libs.length == _libraries.length && from == _storyFrom) return missing;
     _storyFrom = from;
     // What else moves without loading the page again.
-    const told = ['latest', 'chat', 'last', 'global', 'character', 'floors'];
+    const told = ['display', 'latest', 'chat', 'last', 'global', 'character', 'floors'];
     final own = read == null ? null : jsonEncode({...read}..removeWhere((k, _) => told.contains(k)));
     final moved = _story != null && read != null && own == _storyKey;
     // Kept for whenever it loads again (a theme change), though not a reason to.

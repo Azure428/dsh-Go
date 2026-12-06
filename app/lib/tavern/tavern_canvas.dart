@@ -767,7 +767,7 @@ ${lowPower ? tavernCalmJs : ''}
       return Promise.resolve();
     });
   }
-  [['retrieveDisplayedMessage',retrieveDisplayedMessage],['renderOneMessage',renderOneMessage]].forEach(function(f){
+  [['retrieveDisplayedMessage',retrieveDisplayedMessage],['renderOneMessage',renderOneMessage],['refreshOneMessage',renderOneMessage]].forEach(function(f){
     dsh.scripts[f[0]]=f[1];if(!window[f[0]])window[f[0]]=f[1];
   });
   // SillyTavern (酒馆助手's 访问酒馆接口 page: the context ST gives its
@@ -1495,7 +1495,7 @@ ${lowPower ? tavernCalmJs : ''}
     'getCurrentMessageId','getIframeName','getMessageId','toastr','injectPrompts','uninjectPrompts','generate',
     'generateRaw','stopGenerationById','stopAllGeneration','getScriptId','getScriptName','getButtonEvent',
     'eventMakeFirst','eventMakeLast','eventEmitAndWait','eventClearEvent','eventClearListener','eventClearAll',
-    'retrieveDisplayedMessage','renderOneMessage','SillyTavern','getCurrentCharacterName','getCurrentCharacterId',
+    'retrieveDisplayedMessage','renderOneMessage','refreshOneMessage','eventOnButton','SillyTavern','getCurrentCharacterName','getCurrentCharacterId',
     'getCharacter','getCharData','getCharAvatarPath','getPersonaNames','getPersonaIds','getCurrentPersonaName',
     'getCurrentPersonaId','getPersona','getPersonaAvatarPath','playAudio','pauseAudio','getCurrentAudio',
     'getAudioList','replaceAudioList','appendAudioList','getAudioSettings','setAudioSettings','triggerSlash','getTavernRegexes',
@@ -1519,12 +1519,18 @@ ${lowPower ? tavernCalmJs : ''}
   // The event a script's button sends when pressed (named after its frame);
   // the buttons themselves are the app's (above the composer).
   function buttonEvent(s,name){return 'dsh_button__'+(s?s.n:'')+'__'+String(name);}
-  function getButtonEvent(name){return buttonEvent(callerScript(),name);}
-  [['getScriptId',getScriptId],['getScriptName',getScriptName],['getButtonEvent',getButtonEvent]].forEach(function(f){
+  function getButtonEvent(name){
+    var s=callerScript();if(!s)throw refused('unsupportedCapability','Script buttons belong to an embedded script.');
+    return buttonEvent(s,name);
+  }
+  function eventOnButton(name,fn){eventOn(getButtonEvent(name),fn);}
+  [['getScriptId',getScriptId],['getScriptName',getScriptName],['getButtonEvent',getButtonEvent],['eventOnButton',eventOnButton]].forEach(function(f){
     dsh.scripts[f[0]]=f[1];if(!window[f[0]])window[f[0]]=f[1];
   });
 ${tavernCanvasHelpersJs(mvu: mvu)}
 $tavernCanvasHostJs
+  window.TavernHelper={};
+  shared.forEach(function(k){if(Object.prototype.hasOwnProperty.call(dsh.scripts,k))window.TavernHelper[k]=window[k];});
   // MVU (when the card uses it) is on for this chat and Mvu shared before
   // any of them runs.
   function startScripts(){
@@ -1560,6 +1566,7 @@ $tavernCanvasHostJs
     frame.onload=function(){
       var w=frame.contentWindow;if(!w||frames[s.key]!==f)return;
       shared.forEach(function(k){if(window[k]!==undefined)w[k]=window[k];});
+      w.TavernHelper=window.TavernHelper;
       own.then(function(){
         if(frames[s.key]!==f)return;
         var el=w.document.createElement('script');el.type='module';
