@@ -313,23 +313,47 @@ class TavernCanvasPersonaAvatars {
   /// A picture file as the page shows it.
   final Future<String?> Function(String? path) read;
 
-  final _sent = <String, ({String? path, int request})>{};
+  final _sent = <String, ({String? path, int request, bool started})>{};
   int _nextRequest = 0;
 
-  void reset() => _sent.clear();
+  int _roster = 0;
+
+  void reset() {
+    _roster++;
+    _sent.clear();
+  }
 
   /// A snapshot of the changes ready to be applied together.
   Future<List<(String, String?)>> changes(List<TavernPersona> personas) async => (await updates(personas)).toList();
 
   /// Check that each picture still belongs to this page and selection when the
   /// caller advances the iterator, including after an earlier bridge write.
-  Future<Iterable<(String, String?)>> updates(List<TavernPersona> personas) async {
+  Future<Iterable<(String, String?)>> updates(List<TavernPersona> personas, {Future<void>? selection}) async {
+    final roster = ++_roster;
+    final present = <String>{};
+    for (final persona in personas) {
+      present.add(persona.id);
+      if (_sent[persona.id]?.path != persona.avatarPath) {
+        _sent[persona.id] = (path: persona.avatarPath, request: ++_nextRequest, started: false);
+      }
+    }
+    _sent.removeWhere((id, _) => !present.contains(id));
+    if (selection != null) {
+      // A page can use a picture only after it has accepted the roster.
+      // A later roster or document owns the next read when this one loses.
+      try {
+        await selection;
+      } on Object {
+        return const [];
+      }
+      if (roster != _roster) return const [];
+    }
     final changed = <(String, String?, int)>[];
     for (final persona in personas) {
-      if (_sent[persona.id]?.path == persona.avatarPath) continue;
-      final request = ++_nextRequest;
-      _sent[persona.id] = (path: persona.avatarPath, request: request);
-      changed.add((persona.id, persona.avatarPath, request));
+      final picture = _sent[persona.id];
+      if (picture == null || picture.started) continue;
+      _sent[persona.id] = (path: picture.path, request: picture.request, started: true);
+      changed.add((persona.id, picture.path, picture.request));
     }
     final ready = <(String, int, String?)>[];
     for (final (id, path, request) in changed) {

@@ -195,7 +195,13 @@ const tavernCanvasTail = 2;
 Map<String, Object?> tavernCanvasPersonas(List<TavernPersona> personas, PersonaSelection? selection) => {
   'list': [
     for (final p in personas)
-      {'id': p.id, 'name': p.name, 'description': p.description, 'position': p.descriptionPosition},
+      {
+        'id': p.id,
+        'name': p.name,
+        'description': p.description,
+        'position': p.descriptionPosition,
+        if (p.avatarPath != null) 'hasAvatar': true,
+      },
   ],
   'current': selection?.persona?.id,
   'default': selection?.defaultPersonaId,
@@ -874,7 +880,15 @@ ${lowPower ? tavernCalmJs : ''}
   // carries what is kept of it here — id, name, description, position (ST's
   // numbers), whether it is the default; nothing more is made up.
   var personas={list:[],current:null,'default':null};
-  dsh.setPersonas=function(p){personas=p&&Array.isArray(p.list)?p:{list:[],current:null,'default':null};};
+  var personaAvatars=new Map();
+  dsh.setPersonas=function(p){
+    personas=p&&Array.isArray(p.list)?p:{list:[],current:null,'default':null};
+    var next=new Map();
+    personas.list.forEach(function(persona){
+      if(persona.hasAvatar)next.set(persona.id,personaAvatars.get(persona.id)||null);
+    });
+    personaAvatars=next;
+  };
   function getPersonaNames(){return personas.list.map(function(p){return p.name;});}
   function getPersonaIds(){return personas.list.map(function(p){return p.id;});}
   function personaById(id){for(var i=0;i<personas.list.length;i++)if(personas.list[i].id===id)return personas.list[i];return null;}
@@ -899,11 +913,10 @@ ${lowPower ? tavernCalmJs : ''}
   // Their pictures, as the app sends them (dsh.setPersonaAvatar: a data: URL,
   // or null for none), each once until it changes; asked for, one is there
   // at once, or null — never a throw.
-  var personaAvatars={};
-  dsh.setPersonaAvatar=function(id,url){if(url)personaAvatars[id]=url;else delete personaAvatars[id];};
+  dsh.setPersonaAvatar=function(id,url){if(personaAvatars.has(id))personaAvatars.set(id,url||null);};
   function getPersonaAvatarPath(which){
     var p=personaFor(which===undefined?'current':String(which));
-    return p&&personaAvatars[p.id]||null;
+    return p&&personaAvatars.get(p.id)||null;
   }
   Object.defineProperty(SillyTavern,'name1',{get:function(){return getCurrentPersonaName()||undefined;},enumerable:true});
   [['getPersonaNames',getPersonaNames],['getPersonaIds',getPersonaIds],['getCurrentPersonaName',getCurrentPersonaName],

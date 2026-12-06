@@ -207,6 +207,71 @@ void main() {
     expect(old.moveNext(), isFalse);
   });
 
+  test('removing and restoring a persona discards its pending picture and rereads the same path', () async {
+    final slow = Completer<String?>();
+    var reads = 0;
+    final avatars = TavernCanvasPersonaAvatars(read: (path) {
+      if (path == '/kept.png') return Future.value('kept');
+      return ++reads == 1 ? slow.future : Future.value('fresh');
+    });
+    final kept = TavernPersona(id: 'p', name: 'P', avatarPath: '/kept.png');
+    final returning = TavernPersona(id: 'q', name: 'Q', avatarPath: '/same.png');
+    expect(await avatars.changes([kept]), [('p', 'kept')]);
+    final previous = avatars.changes([kept, returning]);
+    expect(await avatars.changes([kept]), isEmpty);
+    expect(await avatars.changes([kept, returning]), [('q', 'fresh')]);
+    slow.complete('retired');
+    expect(await previous, isEmpty);
+    expect(reads, 2);
+  });
+
+  test('pictures follow a successful roster, including after a failed or overtaken selection', () async {
+    final reads = <String?>[];
+    final avatars = TavernCanvasPersonaAvatars(read: (path) async {
+      reads.add(path);
+      return path;
+    });
+    final p = TavernPersona(id: 'p', name: 'P', avatarPath: '/p.png');
+    final q = TavernPersona(id: 'q', name: 'Q', avatarPath: '/q.png');
+    final first = Completer<void>();
+    final stale = avatars.updates([p], selection: first.future);
+    expect(await avatars.updates([q], selection: Future.error(StateError('unavailable'))), isEmpty);
+    expect(reads, isEmpty);
+    expect((await avatars.updates([q], selection: Future.value())).toList(), [('q', '/q.png')]);
+    first.complete();
+    expect(await stale, isEmpty);
+    expect(reads, ['/q.png']);
+
+    final removed = Completer<void>();
+    final removing = avatars.updates([], selection: removed.future);
+    final returned = avatars.updates([q], selection: Future.value());
+    removed.complete();
+    expect(await removing, isEmpty);
+    expect((await returned).toList(), [('q', '/q.png')]);
+    expect(reads, ['/q.png', '/q.png']);
+  });
+
+  test('changing a picture invalidates the old read while its replacement roster is pending', () async {
+    final file = Completer<String?>();
+    final reads = <String?>[];
+    final avatars = TavernCanvasPersonaAvatars(read: (path) {
+      reads.add(path);
+      return reads.length == 1 ? file.future : Future.value(path);
+    });
+    TavernPersona persona(String? path) => TavernPersona(id: 'p', name: 'P', avatarPath: path);
+    final old = avatars.updates([persona('/a')]);
+    final roster = Completer<void>();
+    final superseded = avatars.updates([persona('/b')], selection: roster.future);
+    file.complete('old');
+    expect(await old, isEmpty);
+    final returned = avatars.updates([persona('/a')], selection: Future.value());
+    roster.complete();
+    expect(await superseded, isEmpty);
+    expect((await returned).toList(), [('p', '/a')]);
+    expect((await avatars.updates([persona(null)], selection: Future.value())).toList(), [('p', null)]);
+    expect(reads, ['/a', '/a', null]);
+  });
+
   test('queued selection and picture commands only reach the canvas they belong to', () async {
     final dir = await Directory.systemTemp.createTemp('dsh-canvas-personas-');
     addTearDown(() => dir.delete(recursive: true));
@@ -222,10 +287,8 @@ void main() {
       nonce: 'n0nce',
       page: 7,
     );
-    Map<String, Object?> selection(String id) => {
-      'list': [for (final id in ['p', 'q']) {'id': id, 'name': id}],
-      'current': id,
-    };
+    final pictured = [for (final id in ['p', 'q']) TavernPersona(id: id, name: id, avatarPath: '/$id.png')];
+    Map<String, Object?> selection(String id) => {...tavernCanvasPersonas(pictured, null), 'current': id};
     final fixture = File('${dir.path}/personas.json');
     await fixture.writeAsString(jsonEncode({
       'page': page,

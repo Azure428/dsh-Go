@@ -483,15 +483,20 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     final personas = ref.read(tavernPersonasProvider).value ?? const <TavernPersona>[];
     final json = tavernCanvasPersonas(personas, ref.read(tavernPersonaSelectionProvider(chat)).value);
     final page = _document;
-    unawaited(controller.runJavaScript(tavernCanvasPersonasJs(page, json)).catchError((_) {}));
-    unawaited(_pushAvatars(controller, page, personas));
+    final selection = controller.runJavaScript(tavernCanvasPersonasJs(page, json));
+    unawaited(_pushAvatars(controller, page, personas, selection));
   }
 
   /// The personas' pictures the page does not have yet, each as it is read.
   final _avatars = TavernCanvasPersonaAvatars();
 
-  Future<void> _pushAvatars(WebViewController controller, int page, List<TavernPersona> personas) async {
-    for (final (id, url) in await _avatars.updates(personas)) {
+  Future<void> _pushAvatars(
+    WebViewController controller,
+    int page,
+    List<TavernPersona> personas,
+    Future<void> selection,
+  ) async {
+    for (final (id, url) in await _avatars.updates(personas, selection: selection)) {
       if (!mounted || !_ready || page != _document || !identical(controller, _controller)) return;
       await controller.runJavaScript(tavernCanvasPersonaAvatarJs(page, id, url)).catchError((_) {});
     }
