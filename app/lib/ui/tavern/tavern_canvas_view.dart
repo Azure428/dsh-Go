@@ -456,10 +456,10 @@ class _TavernCanvasViewState extends ConsumerState<_ChatCanvas> {
     _audio?.report(null);
     bool current() => mounted && document == _document && identical(controller, _controller);
     if (widget.calls?.chatId case final chat?) {
-      final state = await tavernLoadAudio(chat);
+      final state = await tavernReadAudioForRestore(chat);
       if (!current()) return;
-      var restored = state.isEmpty;
-      if (!restored) {
+      var restored = state?.isEmpty ?? false;
+      if (state != null && !restored) {
         final command = '!!window.dsh&&dsh.page===$document&&(dsh.setAudioState(${jsonEncode(state)},$restoreTouched),true)';
         for (var attempt = 0; attempt < 2 && !restored; attempt++) {
           try {

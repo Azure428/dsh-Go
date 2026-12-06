@@ -14,6 +14,7 @@ import 'package:dsh_app/ui/tavern/tavern_canvas_view.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:webview_flutter_platform_interface/webview_flutter_platform_interface.dart';
 
 import '../chat/support/harness.dart';
@@ -24,6 +25,17 @@ class _Settings extends TavernSettingsController {
 
   @override
   TavernSettings build() => const TavernSettings(loaded: true);
+}
+
+class _RefusedRead extends InMemorySharedPreferencesStore {
+  _RefusedRead() : super.withData({'flutter.tavern.audio.chat': jsonEncode(tracks)});
+  var reads = 0;
+
+  @override
+  Future<Map<String, Object>> getAll() {
+    if (++reads == 1) throw StateError('temporary preference read failure');
+    return super.getAll();
+  }
 }
 
 class _Page extends FakeWebViewController {
@@ -176,6 +188,38 @@ void main() {
     expect(ambient['list'], tracks['ambient']!['list']);
     expect((ambient['settings'] as Map)['volume'], 32);
   });
+  testWidgets('a failed preference read keeps the first card from replacing saved tracks', (tester) async {
+    final (page, _, _, _) = await _open(tester);
+    final original = SharedPreferencesStorePlatform.instance;
+    final store = _RefusedRead();
+    SharedPreferences.resetStatic();
+    SharedPreferencesStorePlatform.instance = store;
+    addTearDown(() {
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = original;
+    });
+
+    page.results = (_) => true;
+    page.post('DshTavern', '{"page":1,"type":"ready"}');
+    await tester.pumpAndSettle();
+    final commands = page.scripts.where((s) => s.contains('dsh.setAudioState(')).toList();
+    final unsynced = await _firstCard(tester, page, commands);
+    page.post('DshTavern', unsynced);
+    await tester.pumpAndSettle();
+    final kept = await tavernLoadAudio('chat');
+    expect((kept['bgm'] as Map)['list'], tracks['bgm']!['list']);
+    expect((kept['ambient'] as Map)['list'], tracks['ambient']!['list']);
+
+    page.post('DshTavern', '{"page":1,"type":"ready"}');
+    await tester.pumpAndSettle();
+    final restored = page.scripts.lastWhere((s) => s.contains('dsh.setAudioState('));
+    page.post('DshTavern', await _firstCard(tester, page, [restored], touched: true));
+    await tester.pumpAndSettle();
+    final saved = await tavernLoadAudio('chat');
+    expect((saved['bgm'] as Map)['settings'], containsPair('volume', 20));
+    expect((saved['ambient'] as Map)['list'], tracks['ambient']!['list']);
+  });
+
   testWidgets('a replaced document cannot open the new page before its audio state is ready', (tester) async {
     final (controller, settings, _, _) = await _open(tester);
     final oldLoad = controller.holdAudio = Completer<void>();
