@@ -115,6 +115,50 @@ test('five independent front ends read and update their own floor after ready, a
   }
 });
 
+test('two front ends can subscribe the same callback with different lifetimes', async () => {
+  const { host } = canvas();
+  const first = front(host, 0), second = front(host, 1);
+  const seen = [], shared = word => seen.push(word);
+  first.child.TavernHelper.eventOn('changed', shared);
+  first.child.TavernHelper.eventOn('changed', shared);
+  const once = second.child.getContext().eventSource.once('changed', shared);
+  await host.eventEmit('changed', 'both');
+  await host.eventEmit('changed', 'persistent');
+  assert.deepEqual(seen, ['both', 'both', 'persistent']);
+
+  second.child.eventOn('changed', shared);
+  once.stop(); // The expired subscription cannot stop its replacement.
+  first.events.dispatchEvent(new Event('pagehide'));
+  await host.eventEmit('changed', 'second');
+  assert.deepEqual(seen, ['both', 'both', 'persistent', 'second']);
+});
+
+test('removing and reordering a shared callback only changes its owning front end', async () => {
+  const { host } = canvas();
+  const a = front(host, 0).child, b = front(host, 1).child;
+  const seen = [], fn = () => seen.push('shared');
+  const emit = async name => { seen.length = 0; await host.eventEmit(name); return seen.slice(); };
+  const handle = a.eventOn('one', fn);
+  host.eventOn('one', () => seen.push('middle'));
+  b.eventOn('one', fn);
+  b.eventMakeFirst('one', fn);
+  assert.deepEqual(await emit('one'), ['shared', 'shared', 'middle']);
+  b.eventMakeLast('one', fn);
+  assert.deepEqual(await emit('one'), ['shared', 'middle', 'shared']);
+  a.getContext().eventSource.removeListener('one', fn);
+  assert.deepEqual(await emit('one'), ['middle', 'shared']);
+  a.eventOn('one', fn);
+  handle.stop();
+  assert.deepEqual(await emit('one'), ['middle', 'shared', 'shared']);
+  const scoped = a.eventOn('two', fn);
+  b.eventOn('two', fn);
+  b.eventClearListener(fn);
+  assert.deepEqual(await emit('one'), ['middle', 'shared']);
+  assert.deepEqual(await emit('two'), ['shared']);
+  scoped.stop(); // The caller need not be inside the registering frame.
+  assert.deepEqual(await emit('two'), []);
+});
+
 test('growing front ends keep a bottom reader attached and leave a reader of earlier rows alone', async () => {
   const { host } = canvas();
   await host.waitGlobalInitialized('Mvu');
