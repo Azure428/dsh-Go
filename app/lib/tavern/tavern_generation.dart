@@ -101,6 +101,15 @@ class TavernGenerationController extends AsyncNotifier<TavernGeneration> {
         final patch = selected == null ? {...base, ...changes} : changes;
         await engine.setSettings({'preset': patch});
         confirmed = confirmed._with(changes);
+        if (owner.mounted) {
+          // A separate preset edit can commit while our field patch is saving.
+          try {
+            final current = await _preset(engine);
+            confirmed = TavernGeneration.of(current ?? ChatPreset.stDefault().raw);
+          } catch (_) {
+            // The write succeeded. Keep its known values if the refresh fails.
+          }
+        }
       } finally {
         if (owner.mounted) {
           _saved = confirmed;

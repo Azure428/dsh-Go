@@ -18,6 +18,17 @@ class _HeldSave extends PreviewTavern {
   final first = Completer<void>();
   final release = Completer<void>();
   final writes = <Map<String, Object?>>[];
+  bool failRefresh = false;
+  bool _failNextRead = false;
+
+  @override
+  Future<Map<String, Object?>> readSettings({String? chatId}) {
+    if (_failNextRead) {
+      _failNextRead = false;
+      throw StateError('refresh unavailable');
+    }
+    return super.readSettings(chatId: chatId);
+  }
 
   Future<void> seed(Map<String, Object?> preset) => super.setSettings({'preset': preset});
 
@@ -29,6 +40,7 @@ class _HeldSave extends PreviewTavern {
       await release.future;
     }
     await super.setSettings(patch, chatId: chatId);
+    _failNextRead = failRefresh;
   }
 }
 
@@ -114,6 +126,29 @@ void main() {
     expect((shown.maxContext, shown.temperature), (4095, 1.5));
     expect(_preset(await tavern.readSettings()), {_context: 4095, _reply: 300, _temperature: 1.5});
   });
+
+  for (final failRefresh in [false, true]) {
+    test(
+      'the last save refreshes the committed view without rejecting a durable write (refresh fails: $failRefresh)',
+      () async {
+        final tavern = _HeldSave()..failRefresh = failRefresh;
+        await tavern.seed({_context: 4095, _temperature: 1});
+        final container = ProviderContainer(overrides: [tavernProvider.overrideWith((_) => tavern)]);
+        addTearDown(container.dispose);
+        await container.read(tavernGenerationProvider.future);
+        final edit = container.read(tavernGenerationProvider.notifier);
+        final saving = edit.setMaxContext(16384);
+        await tavern.first.future;
+        await tavern.seed({_temperature: 1.5});
+        tavern.release.complete();
+        await saving;
+
+        final shown = container.read(tavernGenerationProvider).requireValue;
+        expect((shown.maxContext, shown.temperature), (16384, failRefresh ? 1.0 : 1.5));
+        expect(_preset(await tavern.readSettings()), {_context: 16384, _temperature: 1.5});
+      },
+    );
+  }
 
   test('a failed batch rejects its callers while the next batch commits from the saved preset', () async {
     final tavern = _HeldSave();
