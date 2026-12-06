@@ -14,7 +14,7 @@ const variable = (m) => ({
   target: { scope: 'message', messageRef: m.ref }, value: m.data, version: 'v-' + m.data.stat_data.value,
 });
 
-function page() {
+function page(prepare = source => source) {
   const calls = [];
   const chat = { addEventListener() {} };
   const w = {
@@ -28,7 +28,7 @@ function page() {
     } },
   };
   w.window = w;
-  vm.runInNewContext(script, w);
+  vm.runInNewContext(prepare(script), w);
   const messages = [message(0, 'opening')];
   const answer = (id, result) => w.dsh.answer({ id, ok: true, result });
   const snapshot = (seq, rev, rows = messages) => {
@@ -271,4 +271,44 @@ test('catalog replacement retires explicit button writes before the hidden frame
   w.dsh.answer({ id: oldId, ok: true, result: { buttons: [] } });
   await write;
   assert.equal(w.getScriptButtons('A')[0].name, '接替实例');
+});
+
+
+test('the button owner retains only the live overlays during a continuous handoff', async () => {
+  // Count the object graph the real owner keeps, independently of the
+  // pending collection's representation. The inspection hook is test-only.
+  const { w, calls, answer } = page(source => source.replace(
+    'function getScriptButtons(id){', 'window.testButtonOwner=buttonList;function getScriptButtons(id){',
+  ));
+  w.dsh.setScripts([scriptWithButtons('A', 'saved')]);
+  const owner = w.testButtonOwner('A');
+  function retainedObjects() {
+    const seen = new Set();
+    function visit(value) {
+      if (!value || typeof value !== 'object' || seen.has(value)) return;
+      seen.add(value);
+      Object.values(value).forEach(visit);
+    }
+    visit(owner);
+    return seen.size;
+  }
+  const start = i => {
+    const result = w.replaceScriptButtons('A', [String(i)]).catch(e => e.code);
+    return { id: calls.at(-1).id, result };
+  };
+  let previous = start(0), limit;
+  for (let i = 1; i <= 256; i++) {
+    const next = start(i);
+    if (i % 3 === 0) w.dsh.answer({ id: previous.id, ok: false, error: { code: 'storage' } });
+    else answer(previous.id, { buttons: [{ name: 'saved-' + (i - 1), visible: true }] });
+    await previous.result;
+    assert.equal(w.getScriptButtons('A')[0].name, String(i));
+    const retained = retainedObjects();
+    if (limit === undefined) limit = retained;
+    assert.ok(retained <= limit, 'one outstanding write, retained ' + retained + ' objects instead of ' + limit);
+    previous = next;
+  }
+  w.dsh.answer({ id: previous.id, ok: false, error: { code: 'storage' } });
+  await previous.result;
+  assert.equal(w.getScriptButtons('A')[0].name, 'saved-255');
 });

@@ -322,7 +322,7 @@ const _js = r'''
     s=current;
     if(!buttonLists[s.key]){
       var saved=clone(s.buttonList||[]);
-      buttonLists[s.key]={key:s.key,saved:saved,shown:saved,pending:[],next:0,accepted:0};
+      buttonLists[s.key]={key:s.key,saved:saved,shown:saved,pending:null};
     }
     return buttonLists[s.key];
   }
@@ -337,23 +337,27 @@ const _js = r'''
   function getScriptButtons(id){return clone(buttonList(id).shown);}
   function setButtons(owner,list){
     if(buttonLists[owner.key]!==owner)return Promise.reject(refused('noContext','The button owner is no longer active.'));
-    var write={order:++owner.next,list:list};
-    owner.pending.push(write);showButtons(owner,list);
+    var write={list:list,older:owner.pending,newer:null};
+    if(owner.pending)owner.pending.newer=write;
+    owner.pending=write;showButtons(owner,list);
     function settle(accepted){
-      if(buttonLists[owner.key]!==owner)return;
-      write.list=null;
-      if(accepted&&write.order>owner.accepted){
-        owner.saved=accepted;owner.accepted=write.order;
+      if(buttonLists[owner.key]!==owner||!write.list)return;
+      var older=write.older,newer=write.newer;
+      if(accepted){
+        owner.saved=accepted;
+        // This accepted edit supersedes every older overlay. Drop their
+        // links and values now, even if an older bridge answer never comes.
+        while(older){
+          var previous=older.older;
+          older.list=older.older=older.newer=null;
+          older=previous;
+        }
+      }else if(older){
+        older.newer=newer;
       }
-      // Pop each finished overlay once. An older bridge answer can settle
-      // its own promise, but cannot undo a newer accepted edit.
-      while(owner.pending.length){
-        var last=owner.pending[owner.pending.length-1];
-        if(last.order<=owner.accepted){owner.pending.length=0;break;}
-        if(last.list){showButtons(owner,last.list);return;}
-        owner.pending.pop();
-      }
-      showButtons(owner,owner.saved);
+      if(newer)newer.older=older;else owner.pending=older;
+      write.list=write.older=write.newer=null;
+      showButtons(owner,owner.pending?owner.pending.list:owner.saved);
     }
     return call('replaceScriptButtons',{asScript:owner.key,buttons:list}).then(function(r){
       settle(r.buttons);
@@ -362,7 +366,7 @@ const _js = r'''
   function listButtons(key,list){
     var owner=buttonLists[key];if(!owner)return;
     owner.saved=clone(list||[]);
-    if(!owner.pending.length)showButtons(owner,owner.saved);
+    if(!owner.pending)showButtons(owner,owner.saved);
   }
   function replaceScriptButtons(a,b){return attempt(function(){
     var owner=b===undefined?buttonList():buttonList(a);return setButtons(owner,asButtons(b===undefined?a:b));
