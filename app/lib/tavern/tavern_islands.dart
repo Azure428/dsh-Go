@@ -14,6 +14,8 @@ import 'tavern_components.dart';
 import 'tavern_font_styles.dart';
 import 'tavern_page_perf.dart';
 
+export 'tavern_code_spans.dart' show tavernFence, tavernStreamFence;
+
 /// Where islands and 整页画布 are loaded from: their pages' origin, so a card's
 /// localStorage works (a page with no base URL has the origin "null", which
 /// has none) and is the tavern's own. `.invalid` never resolves: nothing a
@@ -86,17 +88,6 @@ Map<String, String> tavernPageColors(Map<String, Color> colors) => {
 String tavernPageColorsJs(Map<String, Color> colors) =>
     '(function(s){${tavernPageColors(colors).entries.map((e) => 's.setProperty(${jsonEncode(e.key)},${jsonEncode(e.value)});').join()}})(document.documentElement.style)';
 
-/// A fenced code block (up to three spaces in, as Markdown allows): its
-/// fence, its info string, its body. As CommonMark has it, the whole opening
-/// run is the fence, and it closes on a run of the same mark at least as long.
-const _fenceOpen = r'^[ ]{0,3}(`{3,}(?!`)|~{3,}(?!~))([^\n`]*)';
-const _fenceClose = r'\n?^[ ]{0,3}\1(?:(?<=`)`*|(?<=~)~*)[ \t]*$';
-final tavernFence = RegExp('$_fenceOpen\n([\\s\\S]*?)$_fenceClose', multiLine: true);
-
-/// While a reply is being written its last fence may still be open. Match it
-/// through the end of the input so its body never goes through the prose path.
-final tavernStreamFence = RegExp('$_fenceOpen(?:\n|\$)([\\s\\S]*?)(?:$_fenceClose|(?![\\s\\S]))', multiLine: true);
-
 /// Whether a code block with [info] (its info string) and [body] is a page
 /// to show rather than code: an ```html block, or — whatever its language,
 /// or none — a whole page, as 酒馆助手 renders any code block whose text has
@@ -163,7 +154,9 @@ bool _hasBlockOutsideCode(String text) {
   final spans = tavernCodeSpans(plain);
   var span = 0;
   return _blockHtml.allMatches(plain).any((tag) {
-    while (span < spans.length && tag.start >= spans[span].end) span++;
+    while (span < spans.length && tag.start >= spans[span].end) {
+      span++;
+    }
     return span == spans.length || tag.start < spans[span].start;
   });
 }
