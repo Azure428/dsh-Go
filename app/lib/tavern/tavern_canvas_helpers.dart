@@ -122,7 +122,7 @@ const _js = r'''
   function displayRules(){return (res.regex||{}).rules||[];}
   function displayMessage(id){return msgs[id];}
   function lastDisplayRole(role){
-    for(var i=msgs.length-1;i>=0;i--)if(msgs[i].role===role)return i;
+    for(var i=msgs.length-1;i>=0;i--)if(!msgs[i].hidden&&msgs[i].role===role)return i;
     return -1;
   }
   function messageVariables(){
