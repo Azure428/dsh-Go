@@ -267,6 +267,7 @@ String tavernIslandDocument(
   required Color accent,
   required double fontSize,
   required String nonce,
+  int page = 0,
   bool noScripts = false,
   bool offline = false,
   List<String> libraries = const [],
@@ -314,10 +315,11 @@ $html
 </div>
 <script nonce="$nonce">
 (function(){
-  var last=0;
+  // The first height is also the readiness signal, including for empty cards.
+  var page=window.dshIslandPage=$page,last=null;
   function report(){
     var h=Math.ceil(document.getElementById('dsh-island').getBoundingClientRect().height);
-    if(h!==last&&window.TavernIsland){last=h;TavernIsland.postMessage(String(h));}
+    if(h!==last&&window.TavernIsland){last=h;TavernIsland.postMessage(JSON.stringify({type:'height',page:page,height:h}));}
   }
   if(window.ResizeObserver){new ResizeObserver(report).observe(document.getElementById('dsh-island'));}
   window.addEventListener('load',report);
@@ -326,6 +328,10 @@ $html
 })();
 </script>${lowPower ? '\n<script nonce="$nonce">(function(){$tavernCalmJs  dshCalm();window.addEventListener(\'load\',function(){dshCalm();});})();</script>' : ''}${perf ? '\n<script nonce="$nonce">(function(){$tavernPerfJs  dshPerf(function(o){TavernIsland.postMessage(JSON.stringify(o));},function(){return {};});})();</script>' : ''}</body></html>''';
 }
+
+/// Delayed platform evaluations can land after a navigation on the same controller.
+String tavernIslandStoryUpdateJs(int page, Map<String, Object?> story) =>
+    'window.dshIslandPage===$page&&window.dshStoryUpdate&&dshStoryUpdate(${jsonEncode(story)});';
 
 /// An island's helpers over dshStory, as 酒馆助手's pages have them: its
 /// getters (variables, floors, SillyTavern's context) and MVU's, its events

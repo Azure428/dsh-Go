@@ -133,6 +133,63 @@ void main() {
     }
   });
 
+  testWidgets('only the replacement document may request its pending story on the same controller', (tester) async {
+    final feed = _StoryFeed();
+    final settings = _Settings(false);
+    final initial = _story(current: true);
+    try {
+      feed.controller.add(initial);
+      await _mount(tester, () => feed.controller.stream, settings: settings);
+      final controller = platform.controllers.single;
+      int page(String html) => int.parse(RegExp(r'window\.dshIslandPage=(\d+)').firstMatch(html)![1]!);
+      final old = page(controller.documents.single);
+      final retained = controller.delegate!;
+      controller.keepDelegate = true;
+      settings.enableLowPower();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pumpAndSettle();
+      expect(controller.documents, hasLength(2));
+      final current = page(controller.documents.last);
+      expect(current, isNot(old));
+      expect(_loadedStory(controller.documents.last)['latest'], isEmpty);
+
+      feed.controller.add(TavernIslandStory(
+        floors: initial.floors,
+        chat: initial.chat,
+        last: (floor: 2, data: const {'n': 9}),
+      ));
+      await tester.pump();
+      await tester.pumpAndSettle();
+      Iterable<String> updates() => controller.scripts.where((s) => s.contains('dshStoryUpdate('));
+      expect(updates(), isEmpty);
+      final animation = find.descendant(of: find.byType(TavernHtmlIsland), matching: find.byType(AnimatedSize));
+      double height() => (tester.widget<AnimatedSize>(animation).child! as SizedBox).height!;
+      final before = height();
+      void report(int id, int h) => controller.post(jsonEncode({'type': 'height', 'page': id, 'height': h}));
+
+      report(old, 390);
+      controller.post('390');
+      retained.finished!('about:blank');
+      await tester.pumpAndSettle();
+      expect(height(), before);
+      expect(updates(), isEmpty);
+      report(current, 0);
+      await tester.pumpAndSettle();
+      expect(height(), TavernHtmlIsland.minHeight);
+      expect(updates().single, contains('window.dshIslandPage===$current'));
+      expect(updates().single, contains('"latest":{"n":9}'));
+      report(old, 390);
+      report(current, 0);
+      await tester.pumpAndSettle();
+      expect(height(), TavernHtmlIsland.minHeight);
+      expect(updates(), hasLength(1));
+      expect(controller.documents, hasLength(2));
+    } finally {
+      await _unmount(tester, [feed]);
+    }
+  });
+
   testWidgets('an old ready story does not load a page before its own floor arrives', (tester) async {
     final stories = _StoryFeed();
     try {
@@ -281,6 +338,9 @@ class _Controller extends PlatformWebViewController {
   Completer<void>? firstSetup;
 
   _Navigation? delegate;
+  JavaScriptChannelParams? channel;
+
+  void post(String text) => channel!.onMessageReceived(JavaScriptMessage(message: text));
   bool keepDelegate = false;
   final scripts = <String>[];
   final documents = <String>[];
@@ -303,7 +363,10 @@ class _Controller extends PlatformWebViewController {
   Future<void> setBackgroundColor(Color color) async {}
 
   @override
-  Future<void> addJavaScriptChannel(JavaScriptChannelParams javaScriptChannelParams) async {}
+  Future<void> addJavaScriptChannel(JavaScriptChannelParams javaScriptChannelParams) async {
+    // Also cover a platform which keeps the first channel across navigations.
+    channel ??= javaScriptChannelParams;
+  }
 
   @override
   Future<void> setPlatformNavigationDelegate(PlatformNavigationDelegate handler) async {
