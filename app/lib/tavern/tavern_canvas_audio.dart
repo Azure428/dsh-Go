@@ -50,6 +50,9 @@ Map<String, Object?> _readAudio(SharedPreferences prefs, String chatId) {
 }
 
 final _audioWrites = <String, Future<void>>{};
+// A page has already applied these edits to its player. Keep just the edits,
+// so the next confirmed write can rebase them on the latest stored chat.
+final _unsavedEdits = <String, List<Map>>{};
 
 /// What [chatId]'s players were left at; nothing when never set, or unreadable.
 Future<Map<String, Object?>> tavernLoadAudio(String chatId) async {
@@ -100,40 +103,30 @@ Map<String, Object?> _applyAudioChange(Map<String, Object?> saved, Map change, S
 
 /// Saves page edits in arrival order per chat. Earlier pages and backups
 /// can still submit the full two-player state.
-Future<void> tavernSaveAudio(String chatId, Object? state) {
+Future<void> tavernSaveAudio(String chatId, Object? state) => _saveAudio(chatId, state, retainOnFailure: false);
+
+Future<void> _saveAudio(String chatId, Object? state, {required bool retainOnFailure}) {
   final previous = _audioWrites[chatId];
   final write = () async {
     if (previous != null) await previous.catchError((_) {});
-    final prefs = await SharedPreferences.getInstance();
-    final Map<String, Object?> saved;
-    if (state is Map && state.containsKey('channel')) {
-      final type = state['channel'];
-      if (type is! String || !tavernAudioChannels.contains(type)) return;
-      saved = _applyAudioChange(_readAudio(prefs, chatId), state, type);
-    } else {
-      saved = tavernAudioState(state);
-    }
-    final key = _key(chatId);
-    final prior = prefs.get(key);
-    final encoded = jsonEncode(saved);
-    if (prior == encoded) return;
+    final delta = state is Map && state.containsKey('channel') ? state : null;
+    if (delta != null && !tavernAudioChannels.contains(delta['channel'])) return;
     try {
-      if (!await prefs.setString(key, encoded)) throw StateError('Audio preferences were not saved');
-    } on Object {
-      // Legacy SharedPreferences updates its cache before the platform replies.
-      // Restore this key before handing the next edit its input snapshot.
-      try {
-        await switch (prior) {
-          String v => prefs.setString(key, v),
-          bool v => prefs.setBool(key, v),
-          int v => prefs.setInt(key, v),
-          double v => prefs.setDouble(key, v),
-          List v when v.every((item) => item is String) => prefs.setStringList(key, v.cast<String>()),
-          _ => prefs.remove(key),
-        };
-      } on Object {
-        // The synchronous cache has the prior value even if storage stays unavailable.
+      final prefs = await SharedPreferences.getInstance();
+      final Map<String, Object?> saved;
+      if (delta == null) {
+        saved = tavernAudioState(state);
+      } else {
+        var current = _readAudio(prefs, chatId);
+        for (final edit in _unsavedEdits[chatId] ?? const <Map>[]) {
+          current = _applyAudioChange(current, edit, edit['channel'] as String);
+        }
+        saved = _applyAudioChange(current, delta, delta['channel'] as String);
       }
+      await _writeAudio(prefs, chatId, saved);
+      _unsavedEdits.remove(chatId);
+    } on Object {
+      if (retainOnFailure && delta != null) (_unsavedEdits[chatId] ??= []).add(delta);
       rethrow;
     }
   }();
@@ -141,6 +134,32 @@ Future<void> tavernSaveAudio(String chatId, Object? state) {
   return write.whenComplete(() {
     if (identical(_audioWrites[chatId], write)) _audioWrites.remove(chatId);
   });
+}
+
+Future<void> _writeAudio(SharedPreferences prefs, String chatId, Map<String, Object?> saved) async {
+  final key = _key(chatId);
+  final prior = prefs.get(key);
+  final encoded = jsonEncode(saved);
+  if (prior == encoded) return;
+  try {
+    if (!await prefs.setString(key, encoded)) throw StateError('Audio preferences were not saved');
+  } on Object {
+    // Legacy SharedPreferences updates its cache before the platform replies.
+    // Restore this key before handing the next edit its input snapshot.
+    try {
+      await switch (prior) {
+        String v => prefs.setString(key, v),
+        bool v => prefs.setBool(key, v),
+        int v => prefs.setInt(key, v),
+        double v => prefs.setDouble(key, v),
+        List v when v.every((item) => item is String) => prefs.setStringList(key, v.cast<String>()),
+        _ => prefs.remove(key),
+      };
+    } on Object {
+      // The synchronous cache has the prior value even if storage stays unavailable.
+    }
+    rethrow;
+  }
 }
 
 /// One of a page's players as the page last said it was: the track it is on
@@ -229,6 +248,10 @@ class TavernCanvasAudio extends Notifier<Map<String, TavernAudioNow>> {
     };
     if (next.length != state.length || next.entries.any((e) => state[e.key] != e.value)) state = next;
   }
+
+  /// A live player has already applied this edit. Keep its intent if the
+  /// platform refuses to save it, for the next write from either page.
+  Future<void> save(Object? value) => _saveAudio(chatId, value, retainOnFailure: true);
 
   /// Plays or pauses [type]'s player.
   Future<void> toggle(String type) => _command({'type': type, 'action': 'toggle'});

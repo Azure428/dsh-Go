@@ -429,7 +429,13 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
           });
         }
       case 'audio':
-        if (widget.calls?.chatId case final chat?) unawaited(tavernSaveAudio(chat, data['state']).catchError((_) {}));
+        if (widget.calls?.chatId case final chat?) {
+          unawaited(
+            ref.read(tavernCanvasAudioProvider(chat).notifier).save(data['state']).catchError((Object error) {
+              debugPrint('tavern: canvas audio save failed (${error.runtimeType})');
+            }),
+          );
+        }
       case 'audioNow':
         _audio?.report(data['now']);
       case 'perf':

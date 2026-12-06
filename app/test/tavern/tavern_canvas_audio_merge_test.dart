@@ -7,6 +7,7 @@ import 'dart:ui';
 import 'package:dsh_app/tavern/tavern_canvas.dart';
 import 'package:dsh_app/tavern/tavern_canvas_audio.dart';
 import 'package:dsh_app/tavern/tavern_preview.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
@@ -148,6 +149,49 @@ void main() {
       expect(((await read)['bgm'] as Map)['settings'], {'volume': 80});
       final committed = await store.getAll();
       expect(jsonDecode(committed['flutter.tavern.audio.one']! as String)['bgm']['settings'], {'volume': 80});
+    });
+  }
+  for (final refusal in [false, true]) {
+    test('a refused page append survives writes from both players (false result: $refusal)', () async {
+      final original = SharedPreferencesStorePlatform.instance;
+      final store = _FailOnce(refusal);
+      SharedPreferences.resetStatic();
+      SharedPreferencesStorePlatform.instance = store;
+      addTearDown(() {
+        SharedPreferences.resetStatic();
+        SharedPreferencesStorePlatform.instance = original;
+      });
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final audio = container.read(tavernCanvasAudioProvider('one').notifier);
+      await expectLater(
+        audio.save({
+          'channel': 'bgm',
+          'append': [
+            {'url': 'forest.ogg'},
+          ],
+        }),
+        throwsStateError,
+      );
+      expect(((await tavernLoadAudio('one'))['bgm'] as Map)['list'], isEmpty);
+      await audio.save({
+        'channel': 'ambient',
+        'append': [
+          {'url': 'birds.ogg'},
+        ],
+      });
+      await audio.save({
+        'channel': 'bgm',
+        'settings': {'volume': 40},
+      });
+      final durable = jsonDecode((await store.getAll())['flutter.tavern.audio.one'] as String) as Map;
+      expect(durable['bgm']['list'], [
+        {'title': '', 'url': 'forest.ogg'},
+      ]);
+      expect(durable['bgm']['settings'], {'volume': 40});
+      expect(durable['ambient']['list'], [
+        {'title': '', 'url': 'birds.ogg'},
+      ]);
     });
   }
   test('a refused edit restores a platform-decoded string-list preference', () async {
