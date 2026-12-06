@@ -87,7 +87,7 @@ void main() {
       Future<Map<String, Object?>> snapshot(int id) => calls.handle({
         'id': id,
         'method': 'snapshot',
-        'params': {if (key != null) 'asScript': key},
+        'params': {'asScript': ?key},
       });
 
       final delayed = snapshot(1);
