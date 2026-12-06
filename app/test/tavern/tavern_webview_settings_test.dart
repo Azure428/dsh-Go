@@ -19,6 +19,17 @@ class _Settings extends TavernSettingsController {
   TavernSettings build() => const TavernSettings(islandNoScripts: true, islandOffline: true, lowPower: true);
 }
 
+// Large Android text settings can enlarge body text while leaving 100sp unchanged.
+class _BodyScaler extends TextScaler {
+  const _BodyScaler();
+
+  @override
+  double scale(double fontSize) => fontSize >= 100 ? fontSize : fontSize * 1.6;
+
+  @override
+  double get textScaleFactor => 1;
+}
+
 class _Guard extends FakeIslandPlatform {
   final opening = Completer<void>();
   final zoomCalls = <(int, int)>[];
@@ -47,11 +58,11 @@ void main() {
         if (previousWeb != null) WebViewPlatform.instance = previousWeb;
         IslandPlatform.instance = previousGuard;
       });
-      final appearance = ValueNotifier((1.0, Brightness.light));
+      final appearance = ValueNotifier<(TextScaler, Brightness)>((TextScaler.noScaling, Brightness.light));
       final streaming = ValueNotifier<(String, String)?>(null);
       await tester.pumpWidget(
         testApp(
-          ValueListenableBuilder<(double, Brightness)>(
+          ValueListenableBuilder<(TextScaler, Brightness)>(
             valueListenable: appearance,
             child: canvas
                 ? TavernCanvasView(entries: const [], streaming: streaming, onMenu: (_) {})
@@ -59,7 +70,7 @@ void main() {
             builder: (context, settings, child) => Theme(
               data: testTheme(settings.$2),
               child: MediaQuery(
-                data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(settings.$1)),
+                data: MediaQuery.of(context).copyWith(textScaler: settings.$1),
                 child: child!,
               ),
             ),
@@ -74,16 +85,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       final id = platform.controller.webViewIdentifier;
       expect(guard.attached, [(id: id, dark: false, textZoom: 100)]);
-      appearance.value = (1.4, Brightness.dark);
+      appearance.value = (const TextScaler.linear(1.4), Brightness.dark);
       await tester.pump();
       guard.opening.complete();
       await tester.pump();
       expect(guard.darkCalls, [(id, true)]);
       for (final scale in [1.8, 1.8001, 3.5, 0.3]) {
-        appearance.value = (scale, Brightness.dark);
+        appearance.value = (TextScaler.linear(scale), Brightness.dark);
         await tester.pump();
       }
-      expect(guard.zoomCalls, [(id, 140), (id, 180), (id, 300), (id, 50)]);
+      appearance.value = (const _BodyScaler(), Brightness.dark);
+      await tester.pump();
+      expect(guard.zoomCalls, [(id, 140), (id, 180), (id, 300), (id, 50), (id, 160)]);
       expect(guard.darkCalls, [(id, true)]);
       expect(guard.attached, hasLength(1));
       expect(platform.controller.calls.where((c) => c == 'loadHtmlString'), hasLength(1));

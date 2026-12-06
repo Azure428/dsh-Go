@@ -46,6 +46,11 @@ typedef TavernCanvasBuilder = Widget Function({
   TavernCanvasCalls? calls,
 });
 
+/// WebView has one zoom percentage. Use the scale of the document's body
+/// text; a nonlinear system scaler may leave large sizes unchanged.
+int tavernWebViewTextZoom(TextScaler scaler, double bodySize) =>
+    (100 * scaler.scale(bodySize) / bodySize).round().clamp(50, 300);
+
 /// The libraries card scripts find on the canvas page, as 酒馆助手's pages
 /// give them: jQuery, lodash, zod (`z`) and `YAML` (bundled; licences in
 /// THIRD_PARTY_NOTICES.md). Islands get them too.
@@ -252,7 +257,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     };
     _appearance = (
       dark: theme.brightness == Brightness.dark,
-      zoom: MediaQuery.textScalerOf(context).scale(100).round().clamp(50, 300),
+      zoom: tavernWebViewTextZoom(MediaQuery.textScalerOf(context), reading.$1),
     );
     _syncAppearance();
     final key = (noScripts, offline, reading, themeCss, card, character, lowPower);
@@ -285,6 +290,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       lineHeight: reading.$2,
       nonce: _nonce(),
       page: _document,
+      webKitTextZoom: defaultTargetPlatform == TargetPlatform.iOS,
       userLabel: context.l10n.tavernYou,
       labels: TavernCanvasLabels(
         letter: context.l10n.tavernLetter,

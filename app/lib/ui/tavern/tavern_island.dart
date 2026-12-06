@@ -20,7 +20,7 @@ import '../../tavern/tavern_page_perf.dart';
 import '../../tavern/tavern_provider.dart' show tavernPersonaSelectionProvider;
 import '../../tavern/tavern_settings.dart';
 import '../web/web_view_guard.dart';
-import 'tavern_canvas_view.dart' show tavernCanvasLibrariesProvider, tavernLibraryNames;
+import 'tavern_canvas_view.dart' show tavernCanvasLibrariesProvider, tavernLibraryNames, tavernWebViewTextZoom;
 import 'tavern_toasts.dart';
 
 /// Builds the island for a part's HTML. Tests swap it.
@@ -151,9 +151,10 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
     // what they write, once per step.
     final (text, accent) = (theme.colorScheme.onSurface, theme.colorScheme.primary);
     _colors = {'text': text, 'accent': accent};
+    final bodySize = theme.textTheme.bodyLarge?.fontSize ?? 15.0;
     _appearance = (
       dark: theme.brightness == Brightness.dark,
-      zoom: MediaQuery.textScalerOf(context).scale(100).round().clamp(50, 300),
+      zoom: tavernWebViewTextZoom(MediaQuery.textScalerOf(context), bodySize),
     );
     _syncAppearance();
     final key = (widget.html, noScripts, offline, lowPower, _libraries.length, _storyKey);
@@ -173,7 +174,7 @@ class _TavernHtmlIslandState extends ConsumerState<TavernHtmlIsland> {
       widget.html,
       text: text,
       accent: accent,
-      fontSize: theme.textTheme.bodyLarge?.fontSize ?? 15,
+      fontSize: bodySize,
       nonce: _nonce(),
       noScripts: noScripts,
       offline: offline,
