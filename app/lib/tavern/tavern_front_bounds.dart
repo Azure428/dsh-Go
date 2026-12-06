@@ -8,7 +8,6 @@ final _rawEnd = {
   for (final name in ['script', 'style', 'textarea', 'title', 'iframe'])
     name: RegExp('</$name\\s*>', caseSensitive: false),
 };
-const _void = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'};
 
 final _nextHtml = RegExp(r'<!--|<(/?)(!?[a-z][\w:.-]*)', caseSensitive: false);
 final _nextMarkup = RegExp(r'<!--|`+|<(/?)(!?[a-z][\w:.-]*)', caseSensitive: false);
@@ -29,7 +28,7 @@ int? tavernFrontStart(
   Map<int, int> Function()? readCodeEnds,
 }) {
   final markup = rawHtml ? _nextHtml : _nextMarkup;
-  late final ends = readCodeEnds?.call() ?? {for (final span in tavernCodeSpans(segment)) span.start: span.end};
+  late final ends = readCodeEnds?.call() ?? tavernCodeRunEnds(segment);
   while (from < segment.length) {
     final token = markup.allMatches(segment, from).firstOrNull;
     if (token == null) break;
@@ -41,7 +40,8 @@ int? tavernFrontStart(
     }
     final tag = token[2]?.toLowerCase();
     if (tag == null) {
-      from = ends[token.start] ?? ends[token.start + 1] ?? token.end;
+      final start = tavernCodeStart(segment, token.start);
+      from = start < token.end ? ends[start] ?? token.end : token.end;
       continue;
     }
     final opening = token[1] != '/';
@@ -108,7 +108,7 @@ int? tavernFrontEnd(String source, int start) {
     if (root.isEmpty) {
       root = name;
       document = _pageTags.contains(root);
-      if (_void.contains(root) || (root == 'svg' && source.startsWith('/>', at - 2))) return at;
+      if (tavernVoidTags.contains(root) || (root == 'svg' && source.startsWith('/>', at - 2))) return at;
     }
     if (!closing && name == 'pre' && root != 'pre') {
       final close = tavernFrontEnd(source, next);
