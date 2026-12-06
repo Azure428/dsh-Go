@@ -120,7 +120,7 @@ void main() {
     expect(live.text, '示例 <dsh-item name="叶">枝</dsh-item> 真 外 末');
   });
   test('a card owns its internal backticks and an example can wrap the whole card', () {
-    for (final internal in ['<script>let x = `字`;</script>', '<i title="`">正文</i>', '正文只有 `']) {
+    for (final internal in ['<script>let x = `字`;</script>', '<i title="`">正文</i>', '正文只有 `', '<em>正文</em>`名字` 后续']) {
       final front = '<html><body>卡 $internal</body></html>';
       final ordinary = '分隔符 `.\n$front\n尾。';
       final settled = html.parseFragment(tavernStoryHtml(ordinary));
@@ -166,6 +166,43 @@ void main() {
         expect(tavernSplitComponents(input).whereType<TavernComponent>().map((p) => p.body), ['已取得', '已取得']);
         expect(tavernComponentTagsOut(input), '$front\n已取得\n$fenced\n已取得');
         expect(tavernParts(input).whereType<TavernComponentPart>().map((p) => p.component.body), ['已取得', '已取得']);
+      }
+    }
+  });
+  test('separately cited opening and closing tags leave the components between them live', () {
+    const real = '<dsh-item>真物</dsh-item>';
+    for (final mark in ['`', '``']) {
+      for (final (opening, closing) in [
+        ('<dsh-item>', '</dsh-item>'),
+        ('写 <dsh-item> 标签', '用 </dsh-item> 结束'),
+        ('<dsh-item><em>', '</em></dsh-item>'),
+        ('<dsh-item><strong>x</strong>', '</dsh-item>'),
+        ('<dsh-item><i/>', '</dsh-item>'),
+      ]) {
+        final before = '例 $mark$opening$mark，中间';
+        final after = '，末 $mark$closing$mark';
+        for (final prefix in ['', '<html><body>孤 `</body></html>\n']) {
+          final input = '$prefix$before$real$after';
+          expect(tavernSplitComponents(input).whereType<TavernComponent>().map((p) => p.body), ['真物']);
+          expect(tavernComponentTagsOut(input), '$prefix${before}真物$after');
+        }
+      }
+    }
+  });
+
+  test('tags in separate inline examples cannot hide an ordinary prose fence', () {
+    for (final name in ['section', 'pre', 'hello-card']) {
+      for (final mark in ['~~~', '```']) {
+        final before = '开 `<$name>`。';
+        final after = '关 `</$name>`。';
+        final fence = '${mark}text\n<div>例</div>\n$mark';
+        final input = '$before\n\n$fence\n\n$after';
+        expect(tavernProseFences(input).map((m) => m[0]), [fence]);
+        expect((tavernParts(input).single as TavernTextPart).markdown, input);
+        final mixed = tavernParts('$input\n\n<div>真</div>').single as TavernIslandPart;
+        final rendered = html.parseFragment(mixed.html);
+        expect(rendered.querySelectorAll('div').map((d) => d.text), ['真']);
+        expect(rendered.querySelector('pre code')?.text, '<div>例</div>');
       }
     }
   });
