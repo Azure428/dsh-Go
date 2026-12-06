@@ -128,12 +128,12 @@ const tavernDisplayFormatJs = r'''
         .replace(/“[^”\n]*”|「[^」\n]*」|『[^』\n]*』|«[^»\n]*»|＂[^＂\n]*＂|&quot;(?:(?!&quot;)[^\n])*&quot;/g,'<q>$&</q>');
     }
     var markup=/`([^`\n]+)`|<(?:\/?[a-z][\w:.-]*|!--|!doctype)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
-    var htmlToken=/<(?:\/?[a-z][\w:.-]*|!--|!doctype)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+    var htmlToken=/<!--[\s\S]*?(?:-->|$)|<(?:\/?[a-z][\w:.-]*|!--|!doctype)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
     var basic=/^<(\/?)(span|div|p|br|hr|b|strong|i|em|u|s|del|ins|sub|sup|q|code|pre|kbd|mark|small|blockquote|h[1-6]|ul|ol|li|table|thead|tbody|tfoot|tr|th|td|caption|details|summary|section|article)([ \t]*)(\/?)>$/i;
-    function tag(text){
+    function basicTag(text){
       var m=basic.exec(text);
       if(m&&(!m[4]||(!m[1]&&/^(?:br|hr)$/i.test(m[2]))))return '<'+m[1]+m[2].toLowerCase()+'>';
-      raw=true;return text;
+      return null;
     }
     function inline(t,htmlBlock){
       var pos=0,out='';
@@ -143,7 +143,16 @@ const tavernDisplayFormatJs = r'''
       while((m=token.exec(t))!==null){
         out+=text(t.slice(pos,m.index));
         if(m[1]!==undefined)out+='<code>'+escape(m[1])+'</code>';
-        else out+=tag(m[0]);
+        else {
+          var plain=basicTag(m[0]);
+          if(plain===null){
+            raw=true;
+            // Rich block HTML is parsed as a complete fragment by setHTML.
+            if(htmlBlock)return t;
+            plain=m[0];
+          }
+          out+=plain;
+        }
         pos=m.index+m[0].length;
       }
       return out+text(t.slice(pos));
@@ -158,40 +167,46 @@ const tavernDisplayFormatJs = r'''
       else if(t.split('\n').every(function(l){return /^\s*>/.test(l);}))out.push('<blockquote><p>'+inline(t.replace(/^\s*>[ \t]*/gm,'')).replace(/\n/g,'<br>')+'</p></blockquote>');
       else out.push('<p>'+inline(t).replace(/\n/g,'<br>')+'</p>');
     }
-    function prose(s){
-      var chunks=s.split(/(\n[ \t]*\n)/),start=0,root='',depth=0;
-      for(var i=0;i<chunks.length;i+=2){
-        var chunk=chunks[i];
-        if(!depth){
-          start=i;
-          var first=block.exec(chunk.trim());
-          root=first?first[1].toLowerCase():'';
-        }
-        if(depth||(i+1<chunks.length&&root&&root!=='hr'&&root!=='img')){
-          // The outer element owns internal blank lines, including the space
-          // and tabs between them. Nested elements of the same name count.
-          htmlToken.lastIndex=0;
-          var token;
-          while((token=htmlToken.exec(chunk))!==null){
-            var name=/^<(\/?)([\w:-]+)/.exec(token[0]);
-            if(name&&name[2].toLowerCase()===root)depth=Math.max(0,depth+(name[1]?-1:1));
-          }
-        }
-        if(!depth)paragraph(i===start?chunk:chunks.slice(start,i+1).join(''));
+    var s=source.replace(/\r\n/g,'\n'),at=0,firstAt=0,first=true,root='',depth=0;
+    // Scan original offsets. A quoted attribute, comment or raw-text element
+    // can contain both blank lines and strings that look like the root tag.
+    var marks=/\n[ \t]*\n|<!--[\s\S]*?(?:-->|$)|<(\/?)([a-z][\w:.-]*)(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+    var rawClose={script:/<\/script\s*>/gi,style:/<\/style\s*>/gi,textarea:/<\/textarea\s*>/gi,title:/<\/title\s*>/gi,iframe:/<\/iframe\s*>/gi};
+    var fence=/^[ ]{0,3}(([`~])\2{2,}(?!\2))([^\n`]*)\n([\s\S]*?)\n?^[ ]{0,3}\1\2*[ \t]*$/gm;
+    var f=fence.exec(s),mark=marks.exec(s);
+    while(mark||f){
+      if(!depth&&f&&(!mark||f.index<=mark.index)){
+        paragraph(s.slice(at,f.index));
+        var lang=/^[\w-]*/.exec(f[3].trim())[0].toLowerCase();
+        out.push('<pre><code'+(lang?' class="language-'+lang+'"':'')+'>'+escape(f[4])+'</code></pre>');
+        firstAt=at=marks.lastIndex=fence.lastIndex;first=true;
+        f=fence.exec(s);mark=marks.exec(s);continue;
       }
-      // An incomplete tag keeps the usual paragraph boundaries.
-      if(depth)for(var k=start;k<chunks.length;k+=2)paragraph(chunks[k]);
+      if(!mark)break;
+      if(mark[0].charAt(0)==='\n'){
+        if(!depth){paragraph(s.slice(at,mark.index));firstAt=at=marks.lastIndex;first=true;}
+      }else{
+        var name=(mark[2]||'').toLowerCase(),closing=!!mark[1];
+        if(first){
+          first=false;
+          if(!closing&&block.test(mark[0])&&!s.slice(firstAt,mark.index).trim()&&name!=='hr'&&name!=='img')root=name;
+        }
+        if(root&&name===root){
+          if(closing)depth--;else if(name!=='svg'||!(/\/>$/.test(mark[0])))depth++;
+          if(!depth){root='';firstAt=marks.lastIndex;first=true;}
+        }
+        var close=!closing&&Object.prototype.hasOwnProperty.call(rawClose,name)?rawClose[name]:null;
+        if(depth&&close){
+          close.lastIndex=marks.lastIndex;
+          var end=close.exec(s);
+          marks.lastIndex=end?close.lastIndex:s.length;
+          if(end&&name===root){depth=0;root='';firstAt=marks.lastIndex;first=true;}
+        }
+      }
+      if(!depth&&f&&f.index<marks.lastIndex){fence.lastIndex=marks.lastIndex;f=fence.exec(s);}
+      mark=marks.exec(s);
     }
-    var pos=0,s=source.replace(/\r\n/g,'\n');
-    // Capture the full opener and its character so a longer closing fence also matches.
-    var fence=/^[ ]{0,3}(([`~])\2{2,}(?!\2))([^\n`]*)\n([\s\S]*?)\n?^[ ]{0,3}\1\2*[ \t]*$/gm,f;
-    while((f=fence.exec(s))!==null){
-      prose(s.slice(pos,f.index));
-      var lang=/^[\w-]*/.exec(f[3].trim())[0].toLowerCase();
-      out.push('<pre><code'+(lang?' class="language-'+lang+'"':'')+'>'+escape(f[4])+'</code></pre>');
-      pos=f.index+f[0].length;
-    }
-    prose(s.slice(pos));
+    if(depth)s.slice(at).split(/\n[ \t]*\n/).forEach(paragraph);else paragraph(s.slice(at));
     var html=out.join('\n');if(!raw)return html;
     var box=document.createElement('div');
     if(typeof box.setHTML!=='function')throw displayError('Raw HTML formatting requires the native HTML sanitizer in this WebView.');
