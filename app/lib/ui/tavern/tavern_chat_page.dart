@@ -634,6 +634,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
     final shown = _messages;
     if (!_hasOlder || _loadingOlder || shown == null || shown.isEmpty) return;
     final window = _window;
+    var expanded = false;
     setState(() => _loadingOlder = true);
     try {
       List<TavernMessage>? earlier;
@@ -644,6 +645,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
       }
       if (!mounted || _window != window) return;
       _window = window + _page;
+      expanded = true;
       if (earlier == null || _shownPath != _pathRevision || !identical(shown, _messages)) {
         await _reload(whole: true);
         return;
@@ -655,7 +657,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
         _hasOlder = extra;
       });
     } catch (_) {
-      if (_window == window + _page) _window = window;
+      if (expanded && _window == window + _page) _window = window;
       if (mounted) ScaffoldMessenger.maybeOf(context)?.showBriefNotice(context.l10n.stateChatEarlierHistoryFailed);
     } finally {
       if (mounted) setState(() => _loadingOlder = false);
@@ -2016,6 +2018,7 @@ class _TavernChatPageState extends ConsumerState<TavernChatPage> {
                   )
                 : canvas
                 ? ref.watch(tavernCanvasBuilderProvider)(
+                    topInset: topInset,
                     entries: canvasEntries,
                     streaming: _canvasStream,
                     onOlder: _hasOlder ? _loadOlder : null,

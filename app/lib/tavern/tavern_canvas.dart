@@ -379,6 +379,7 @@ $tavernScopeJs
 ${lowPower ? tavernCalmJs : ''}
   function nearBottom(){return window.innerHeight+window.scrollY>=document.body.scrollHeight-80;}
   function toBottom(){window.scrollTo(0,document.body.scrollHeight);}
+  var headerInset=0;
   var older=document.getElementById('dsh-older');
   if(older)older.addEventListener('click',function(){
     if(older.hidden||older.disabled)return;
@@ -489,10 +490,12 @@ ${lowPower ? tavernCalmJs : ''}
       e.code=x.code;e.committed=!!x.committed;e.fieldPath=x.fieldPath==null?null:x.fieldPath;
       c.no(e);
     },
-    setOlder:function(available){
+    setOlder:function(available,inset){
       if(!older)return;
-      if(older.hidden===available){
-        var anchor=nearBottom()?null:readingAnchor();
+      var resized=typeof inset==='number'&&inset!==headerInset;
+      if(older.hidden===available||resized){
+        var anchor=older.disabled||!nearBottom()?readingAnchor():null;
+        if(resized){headerInset=inset;document.body.style.paddingTop=inset+'px';}
         older.hidden=!available;
         restoreReading(anchor,lastList);
       }

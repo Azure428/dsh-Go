@@ -43,6 +43,7 @@ typedef TavernCanvasBuilder = Widget Function({
   required List<TavernCanvasEntry> entries,
   required ValueListenable<(String, String)?> streaming,
   required void Function(String nodeId) onMenu,
+  double topInset,
   Future<void> Function()? onOlder,
   TavernCanvasCalls? calls,
 });
@@ -71,8 +72,8 @@ final tavernSPresetRuntimeProvider = FutureProvider<String>(
 /// Builds the canvas. Tests swap it.
 final tavernCanvasBuilderProvider = Provider<TavernCanvasBuilder>(
   (ref) =>
-      ({required entries, required streaming, required onMenu, onOlder, calls}) =>
-          TavernCanvasView(entries: entries, streaming: streaming, onMenu: onMenu, onOlder: onOlder, calls: calls),
+      ({required entries, required streaming, required onMenu, double topInset = 0, onOlder, calls}) =>
+          TavernCanvasView(entries: entries, streaming: streaming, onMenu: onMenu, topInset: topInset, onOlder: onOlder, calls: calls),
 );
 
 class TavernCanvasView extends ConsumerStatefulWidget {
@@ -81,6 +82,7 @@ class TavernCanvasView extends ConsumerStatefulWidget {
     required this.entries,
     required this.streaming,
     required this.onMenu,
+    this.topInset = 0,
     this.onOlder,
     this.calls,
   });
@@ -88,6 +90,7 @@ class TavernCanvasView extends ConsumerStatefulWidget {
   final List<TavernCanvasEntry> entries;
   final ValueListenable<(String, String)?> streaming;
   final void Function(String nodeId) onMenu;
+  final double topInset;
   final Future<void> Function()? onOlder;
   final TavernCanvasCalls? calls;
 
@@ -179,8 +182,8 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     // The chat's character came (its summary loaded) or went (a group): the
     // page is built again with its card and scripts, or without.
     if (widget.calls?.characterId() != _character) _open();
-    if ((old.onOlder == null) != (widget.onOlder == null)) _pushOlder();
     _render();
+    if ((old.onOlder == null) != (widget.onOlder == null) || old.topInset != widget.topInset) _pushOlder();
   }
 
   /// The character the page was last built for.
@@ -391,8 +394,8 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         _pushPersonas();
         _pushAudio();
         _pushScripts();
-        _render();
         _pushOlder();
+        _render();
         _onStream();
       case 'older':
         if (widget.onOlder case final load? when _ready) unawaited(_older(load));
@@ -515,7 +518,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   void _pushOlder() {
     final controller = _controller;
     if (!mounted || !_ready || controller == null) return;
-    unawaited(controller.runJavaScript('window.dsh&&dsh.setOlder(${widget.onOlder != null})').catchError((_) {}));
+    unawaited(controller.runJavaScript('window.dsh&&dsh.setOlder(${widget.onOlder != null},${widget.topInset})').catchError((_) {}));
   }
 
   Future<void> _older(Future<void> Function() load) async {
@@ -523,7 +526,14 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
     try {
       await load();
     } finally {
-      if (mounted && document == _document) _pushOlder();
+      // The parent publishes the prepended rows during its next build. Let
+      // their render take the reading anchor before releasing the button.
+      if (mounted && document == _document) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && document == _document) _pushOlder();
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
+      }
     }
   }
 

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:dsh_app/tavern/tavern_canvas.dart';
 import 'package:dsh_app/tavern/tavern_canvas_calls.dart';
 import 'package:dsh_app/tavern/tavern_card_scripts.dart';
+import 'package:dsh_app/tavern/tavern_jump.dart';
 import 'package:dsh_app/tavern/tavern_preview.dart';
 import 'package:dsh_app/tavern/tavern_script_wire.dart' show tavernScriptKey;
 import 'package:dsh_app/tavern/tavern_provider.dart';
@@ -51,6 +52,7 @@ class _Canvas {
   void Function(String nodeId)? onMenu;
   Future<void> Function()? onOlder;
   TavernCanvasCalls? calls;
+  double topInset = 0;
   var builds = 0;
 }
 
@@ -114,8 +116,9 @@ Future<(PreviewTavern, String, _Canvas)> _chat(
       overrides: [
         tavernProvider.overrideWith((ref) => tavern),
         ...overrides,
-        tavernCanvasBuilderProvider.overrideWithValue(({required entries, required streaming, required onMenu, onOlder, calls}) {
+        tavernCanvasBuilderProvider.overrideWithValue(({required entries, required streaming, required onMenu, double topInset = 0, onOlder, calls}) {
           canvas
+            ..topInset = topInset
             ..entries = entries
             ..streaming = streaming
             ..onMenu = onMenu
@@ -497,6 +500,9 @@ void main() {
     final backend = _PagingTavern();
     final (_, _, canvas) = await _chat(tester, lines: 118, backend: backend);
     expect(canvas.entries, hasLength(60));
+    final header = tester.getRect(find.byKey(const ValueKey('tavern-chrome-top')));
+    final view = tester.getRect(find.byKey(const ValueKey('fake-canvas')));
+    expect(view.top + canvas.topInset, greaterThanOrEqualTo(header.bottom));
     final cursor = canvas.entries.first.nodeId;
     final newest = canvas.entries.last.nodeId;
     final load = canvas.onOlder!;
@@ -506,6 +512,31 @@ void main() {
     expect(backend.pages, [(cursor, 61)]);
     expect(canvas.entries.last.nodeId, newest);
     expect(canvas.onOlder, isNull);
+  });
+
+  testWidgets('a failed older cursor preserves the larger search window on the next reload', (tester) async {
+    final backend = _PagingTavern();
+    final (_, chat, canvas) = await _chat(tester, lines: 119, backend: backend);
+    final full = await backend.path(chat, limit: 160);
+    final hit = full[5].nodeId;
+    final cursor = backend.pauseCursor = Completer<void>();
+    final pending = canvas.onOlder!();
+    await tester.pump();
+    expect(backend.pages, hasLength(1));
+    final context = tester.element(find.byType(TavernChatPage));
+    ProviderScope.containerOf(context).read(tavernJumpProvider(chat).notifier).go(hit);
+    await tester.pumpAndSettle();
+    expect(canvas.entries, hasLength(120));
+    expect(canvas.entries.map((e) => e.nodeId), contains(hit));
+
+    cursor.completeError(Exception('cursor read failed'));
+    await pending;
+    await tester.pump();
+    await backend.sendOnly(chat, 'next message');
+    await tester.pumpAndSettle();
+    expect(canvas.entries, hasLength(120));
+    expect(canvas.entries.map((e) => e.nodeId), contains(hit));
+    await tester.pump(const Duration(milliseconds: 1600)); // The search marker fades.
   });
 
   testWidgets('changing branch while an older page is in flight keeps the selected path', (tester) async {

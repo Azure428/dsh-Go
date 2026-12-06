@@ -50,7 +50,7 @@ function canvas({ estimatedRowHeight } = {}) {
   };
   const buttonHeight = () => older.hidden ? 0 : 32;
   const top = row => buttonHeight() + chat.children.slice(0, chat.children.indexOf(row)).reduce((h, e) => h + height(e), 0);
-  const body = { get scrollHeight() { return buttonHeight() + chat.children.reduce((h, e) => h + height(e), 0); } };
+  const body = { style: {}, get scrollHeight() { return buttonHeight() + chat.children.reduce((h, e) => h + height(e), 0); } };
   const document = {
     body, getElementById: id => id === 'chat' ? chat : id === 'dsh-older' ? older : null,
     createElement() {
@@ -159,4 +159,20 @@ test('a branch change aligns overlapping windows before selecting the replacemen
   // The first ten shared rows moved from [0,10) to [20,30). The former
   // row at index 13 corresponds to the new row at index 33.
   assert.equal(top(chat.children[33]) - w.scrollY, -10);
+});
+
+test('earlier history clears the measured header inset and keeps a near-bottom reading anchor', () => {
+  const { w, chat, older, top } = canvas();
+  const path = floors(120);
+  w.dsh.setOlder(true, 72);
+  assert.equal(w.document.body.style.paddingTop, '72px');
+  w.dsh.render(path.slice(60));
+  w.scrollY -= 45;
+  const anchor = chat.children.find(row => row.getBoundingClientRect().bottom > 0);
+  const offset = top(anchor) - w.scrollY;
+  older.dispatchEvent(new Event('click'));
+  w.dsh.render(path);
+  w.dsh.setOlder(false, 72);
+  assert.equal(top(anchor) - w.scrollY, offset);
+  assert.equal(older.disabled, false);
 });
