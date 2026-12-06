@@ -11,6 +11,7 @@ import 'package:dsh_app/ui/tavern/tavern_chat_page.dart';
 import 'package:dsh_app/ui/tavern/tavern_island.dart';
 import 'package:dsh_app/ui/tavern/tavern_settings_page.dart';
 import 'package:dsh_app/ui/theme/theme.dart';
+import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -295,7 +296,70 @@ void main() {
     expect(tavernIslandFormatsMessages('<script>formatAsDisplayedMessage(text)</script>'), isTrue);
     expect(tavernIslandFormatsMessages('<script>const H=TavernHelper; H[method](text)</script>'), isTrue);
     expect(tavernIslandFormatsMessages('<script>TavernHelper?.[method](text)</script>'), isTrue);
+    expect(
+      tavernIslandFormatsMessages('<button onclick=render(formatAsDisplayedMessage(this.textContent))>排版</button>'),
+      isTrue,
+    );
+    expect(tavernIslandFormatsMessages('<button onClick=read() title="formatAsDisplayedMessage">阅读</button>'), isFalse);
+    for (final html in [
+      '<button onclick=read()>formatAsDisplayedMessage</button>',
+      '<button title="example onclick=formatAsDisplayedMessage(x)">阅读</button>',
+      '<p>example onclick=formatAsDisplayedMessage(x)</p>',
+      '<!-- <button onclick=formatAsDisplayedMessage(x)> -->',
+    ]) {
+      expect(tavernIslandFormatsMessages(html), isFalse, reason: html);
+    }
     expect(tavernIslandFormatsMessages('<p>formatAsDisplayedMessage</p>'), isFalse);
+  });
+
+  test('island snapshots keep the same truthy display flags as the regex engine', () {
+    final flags = <Object?>[true, 1, -1, 'false', [], {}, false, 0, '', null];
+    final snapshot = TavernScriptSnapshot(
+      context: const TavernScriptContext(id: 'page', engineEpoch: 'epoch', instanceId: 'page'),
+      engineEpoch: 'epoch',
+      lastSeq: 0,
+      pathRevision: '',
+      messages: const [],
+      capabilities: TavernScriptCapabilities(adapterVersion: '', methods: {}, scopes: {}, hostAttached: false),
+      resourceRefs: {
+        'regex': {
+          'rules': [
+            for (final (i, flag) in flags.indexed)
+              {
+                'effective': true,
+                'raw': {
+                  'markdownOnly': flag,
+                  'placement': [2],
+                  'findRegex': 'f$i',
+                },
+              },
+            {
+              'effective': true,
+              'raw': {
+                'placement': [0],
+                'findRegex': 'legacy',
+              },
+            },
+            {
+              'effective': false,
+              'raw': {
+                'markdownOnly': 1,
+                'placement': [2],
+                'findRegex': 'disabled',
+              },
+            },
+          ],
+        },
+      },
+    );
+    final rules = TavernIslandStory.of(snapshot).displayRules!();
+    expect(
+      [
+        for (final r in rules)
+          if (r case {'raw': {'findRegex': final String id}}) id,
+      ],
+      ['f0', 'f1', 'f2', 'f3', 'f4', 'f5', 'legacy'],
+    );
   });
 
   test("an island's scripts find 酒馆助手's interfaces: zod, YAML, variables, floors, context, events, toastr", () async {
