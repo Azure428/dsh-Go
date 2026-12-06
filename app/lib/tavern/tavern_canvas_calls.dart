@@ -313,34 +313,41 @@ class TavernCanvasPersonaAvatars {
   /// A picture file as the page shows it.
   final Future<String?> Function(String? path) read;
 
-  final _sent = <String, String?>{};
+  final _sent = <String, ({String? path, int request})>{};
+  int _nextRequest = 0;
 
   void reset() => _sent.clear();
 
-  /// What the page is to be told for [personas]: each persona whose picture
-  /// changed, with it as a data: URL (null: none now). One that changed again
-  /// while this was reading is left to the later call.
-  Future<List<(String, String?)>> changes(List<TavernPersona> personas) async {
-    final changed = <TavernPersona>[];
+  /// A snapshot of the changes ready to be applied together.
+  Future<List<(String, String?)>> changes(List<TavernPersona> personas) async => (await updates(personas)).toList();
+
+  /// Check that each picture still belongs to this page and selection when the
+  /// caller advances the iterator, including after an earlier bridge write.
+  Future<Iterable<(String, String?)>> updates(List<TavernPersona> personas) async {
+    final changed = <(String, String?, int)>[];
     for (final persona in personas) {
-      final had = _sent.containsKey(persona.id);
-      if (had ? _sent[persona.id] == persona.avatarPath : persona.avatarPath == null) {
-        _sent[persona.id] = persona.avatarPath;
-        continue;
-      }
-      _sent[persona.id] = persona.avatarPath;
-      changed.add(persona);
+      if (_sent[persona.id]?.path == persona.avatarPath) continue;
+      final request = ++_nextRequest;
+      _sent[persona.id] = (path: persona.avatarPath, request: request);
+      changed.add((persona.id, persona.avatarPath, request));
     }
-    final out = <(String, String?)>[];
-    for (final persona in changed) {
+    final ready = <(String, int, String?)>[];
+    for (final (id, path, request) in changed) {
+      if (_sent[id]?.request != request) continue;
       String? url;
       try {
-        url = await read(persona.avatarPath);
+        url = await read(path);
       } on Object {
         url = null;
       }
-      if (_sent[persona.id] == persona.avatarPath) out.add((persona.id, url));
+      ready.add((id, request, url));
     }
-    return out;
+    return _current(ready);
+  }
+
+  Iterable<(String, String?)> _current(List<(String, int, String?)> ready) sync* {
+    for (final (id, request, url) in ready) {
+      if (_sent[id]?.request == request) yield (id, url);
+    }
   }
 }

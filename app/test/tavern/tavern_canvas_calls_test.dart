@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:ui' show Color;
 
+import 'package:dsh_app/tavern/tavern_canvas.dart';
 import 'package:dsh_app/tavern/tavern_canvas_calls.dart';
 import 'package:dsh_app/tavern/tavern_preview.dart';
 import 'package:dsh_app/tavern/tavern_script_host.dart';
@@ -163,6 +166,82 @@ void main() {
     expect(await avatars.changes([TavernPersona(id: 'p1', name: 'a', avatarPath: '/new.png')]), [('p1', '/new.png')]);
     slow.complete('/old.png');
     expect(await first, isEmpty);
+  });
+
+  test('a slow second persona cannot send the first persona’s replaced image back to the canvas', () async {
+    final dir = await Directory.systemTemp.createTemp('dsh-avatar-batch-');
+    addTearDown(() => dir.delete(recursive: true));
+    final red = File('${dir.path}/red.png');
+    final green = File('${dir.path}/green.png');
+    await red.writeAsBytes(base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+    ));
+    await green.writeAsBytes(base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC',
+    ));
+    final gate = Completer<void>(), started = Completer<void>();
+    final avatars = TavernCanvasPersonaAvatars(read: (path) async {
+      if (path == 'slow') {
+        started.complete();
+        await gate.future;
+        return null;
+      }
+      return tavernImageDataUrl(path);
+    });
+    TavernPersona persona(String id, String path) => TavernPersona(id: id, name: id, avatarPath: path);
+    final previous = avatars.changes([persona('p', red.path), persona('q', 'slow')]);
+    await started.future;
+    final latest = await avatars.changes([persona('p', green.path), persona('q', 'slow')]);
+    expect(latest.toList(), [('p', await tavernImageDataUrl(green.path))]);
+    gate.complete();
+    expect((await previous).toList(), [('q', null)]);
+  });
+
+  test('a page reset invalidates an unread batch even when its paths are the same', () async {
+    final avatars = TavernCanvasPersonaAvatars(read: (path) async => path);
+    final personas = [for (final id in ['a', 'b']) TavernPersona(id: id, name: id, avatarPath: '/$id.png')];
+    final old = (await avatars.updates(personas)).iterator;
+    expect(old.moveNext(), isTrue);
+    avatars.reset();
+    expect((await avatars.changes(personas)).toList(), [('a', '/a.png'), ('b', '/b.png')]);
+    expect(old.moveNext(), isFalse);
+  });
+
+  test('queued selection and picture commands only reach the canvas they belong to', () async {
+    final dir = await Directory.systemTemp.createTemp('dsh-canvas-personas-');
+    addTearDown(() => dir.delete(recursive: true));
+    final page = tavernCanvasDocument(
+      text: const Color(0xff112233),
+      accent: const Color(0xff445566),
+      muted: const Color(0xff778899),
+      quote: const Color(0xffaa5500),
+      emphasis: const Color(0xff556677),
+      userTint: const Color(0x22445566),
+      fontSize: 15,
+      lineHeight: 1.6,
+      nonce: 'n0nce',
+      page: 7,
+    );
+    Map<String, Object?> selection(String id) => {
+      'list': [for (final id in ['p', 'q']) {'id': id, 'name': id}],
+      'current': id,
+    };
+    final fixture = File('${dir.path}/personas.json');
+    await fixture.writeAsString(jsonEncode({
+      'page': page,
+      'current': [
+        tavernCanvasPersonasJs(7, selection('q')),
+        tavernCanvasPersonaAvatarJs(7, 'q', 'green'),
+        tavernCanvasPersonaAvatarJs(7, 'p', 'red'),
+      ],
+      'previous': [
+        tavernCanvasPersonaAvatarJs(6, 'q', 'old'),
+        tavernCanvasPersonasJs(6, selection('p')),
+      ],
+      'clear': tavernCanvasPersonaAvatarJs(7, 'q', null),
+    }));
+    final result = await Process.run('node', ['test/tavern/support/canvas_avatars_test.mjs', fixture.path]);
+    expect(result.exitCode, 0, reason: '${result.stdout}\n${result.stderr}');
   });
 
   test('a page closed while its context is still opening leaves nothing with the host', () async {

@@ -201,6 +201,14 @@ Map<String, Object?> tavernCanvasPersonas(List<TavernPersona> personas, PersonaS
   'default': selection?.defaultPersonaId,
 };
 
+/// The selection and the pictures can arrive asynchronously at a reused
+/// controller. Apply both only to the document they were prepared for.
+String tavernCanvasPersonasJs(int page, Map<String, Object?> personas) =>
+    'window.dsh&&dsh.page===$page&&dsh.setPersonas(${jsonEncode(personas)})';
+
+String tavernCanvasPersonaAvatarJs(int page, String id, String? url) =>
+    'window.dsh&&dsh.page===$page&&dsh.setPersonaAvatar(${jsonEncode(id)},${jsonEncode(url)})';
+
 /// The most of a card's toastr notice shown, in characters: its title, its
 /// text.
 const tavernToastTitleMax = 60;
@@ -426,6 +434,7 @@ ${lowPower ? tavernCalmJs : ''}
     return p;
   }
   window.dsh={
+    page:$page,
     call:function(method,params){return track(call(method,params));},
     answer:function(r){
       var c=r&&calls[r.id];if(!c)return;delete calls[r.id];
