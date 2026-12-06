@@ -96,6 +96,19 @@ String _inScript(Object? value) => jsonEncode(value).replaceAll('<', r'\u003c');
 
 String tavernCanvasJson(List<TavernCanvasEntry> entries) => jsonEncode([for (final e in entries) e.toJson()]);
 
+/// Delivers only into the document that accepted this request. The platform
+/// may evaluate the command after navigation, or return its result after the
+/// renderer is gone. Check the live document on both sides of that await.
+Future<bool> tavernCanvasDeliver(
+  int page,
+  Map<String, Object?> delivery, {
+  required Future<Object> Function(String) evaluate,
+  required bool Function() current,
+}) async {
+  final result = await evaluate('!!window.dsh&&dsh.page===$page&&(dsh.scripts.deliver(${jsonEncode(delivery)}),true)');
+  return current() && (result == true || result == 'true');
+}
+
 String _escape(String text) =>
     text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
@@ -426,6 +439,7 @@ ${lowPower ? tavernCalmJs : ''}
     return p;
   }
   window.dsh={
+    page:$page,
     call:function(method,params){return track(call(method,params));},
     answer:function(r){
       var c=r&&calls[r.id];if(!c)return;delete calls[r.id];
