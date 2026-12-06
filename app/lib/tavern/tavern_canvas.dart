@@ -557,7 +557,7 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
         }
       }
       fresh.forEach(dshScope);
-      lastList=list;uniqueNodes=wanted.size===list.length;
+      lastList=list;
       if(loaded)renumber();
       // A reply that was being written is in: said once, by who (a screen
       // reader goes to it from there), not read out as it was written.
@@ -877,7 +877,7 @@ $tavernPrepareFontStylesJs
     }
   }
   // Displayed messages (酒馆助手's 渲染楼层 page).
-  var lastList=[],uniqueNodes=true;
+  var lastList=[];
   function displayed(id){
     if(typeof id!=='number'||id%1!==0)throw new TypeError('message_id is a floor number');
     for(var c=chat.firstElementChild;c;c=c.nextElementSibling){
@@ -895,13 +895,12 @@ $tavernPrepareFontStylesJs
   // instead, nothing kept. A floor not shown: nothing.
   function renderOneMessage(id,\$mes){
     return attempt(function(){
-      var m=displayed(id);
+      var m=displayed(id),e=null;
       if(!m)return Promise.resolve();
-      // Native entries keep their window index even after the DOM receives absolute floor numbers.
-      var e=uniqueNodes&&m._dsh&&lastList[m._dsh.mesid];
-      if(!e||e.node!==m.dataset.node){
-        e=null;
-        for(var i=0;i<lastList.length;i++)if(lastList[i].node===m.dataset.node)e=lastList[i];
+      // The last source with this node wins, including edits made after render.
+      for(var i=lastList.length-1;i>=0;i--){
+        var entry=lastList[i];
+        if(entry.node===m.dataset.node){e=entry;break;}
       }
       if(!e)return Promise.resolve();
       var fresh=mes(e);fresh._dsh=e;fresh.className=m.className;fresh.setAttribute('mesid',m.getAttribute('mesid'));

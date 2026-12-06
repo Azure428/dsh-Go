@@ -93,7 +93,7 @@ test('removing or replacing an earlier row never detaches its surviving neighbou
 });
 
 
-test('redrawing a renumbered row reads only its current source entry', async () => {
+test('redrawing a renumbered tail row stops at its current source entry', async () => {
   const { chat, render, redraw } = canvas();
   let reads = 0;
   const rows = Array.from({ length: 500 }, (_, i) => ({
@@ -106,12 +106,12 @@ test('redrawing a renumbered row reads only its current source entry', async () 
     },
   });
   render(path);
-  chat.children[0].setAttribute('mesid', '900');
+  chat.lastElementChild.setAttribute('mesid', '900');
   reads = 0;
   for (let i = 0; i < 12; i++) {
-    chat.children[0].querySelector('.mes_text').innerHTML = 'temporary';
+    chat.lastElementChild.querySelector('.mes_text').innerHTML = 'temporary';
     await redraw(900);
-    assert.equal(chat.children[0].querySelector('.mes_text').innerHTML, rows[0].html);
+    assert.equal(chat.lastElementChild.querySelector('.mes_text').innerHTML, rows.at(-1).html);
   }
   assert.ok(reads <= 24, 'redraw read ' + reads + ' source entries');
 });
@@ -127,4 +127,21 @@ test('redrawing uses the displayed node after a replacement or an ambiguous inpu
   render([row('a', 0, '<p>first</p>'), row('a', 1, '<p>last</p>')]);
   await redraw(0);
   assert.equal(chat.children[0].querySelector('.mes_text').innerHTML, '<p>last</p>');
+});
+
+
+test('redrawing picks the last matching source even when it changes after render', async () => {
+  const { chat, render, redraw } = canvas();
+  const rows = [
+    { node: 'a', mesid: 0, html: '<p>A</p>' },
+    { node: 'b', mesid: 1, html: '<p>B</p>' },
+    { node: 'c', mesid: 2, html: '<p>C</p>' },
+  ];
+  render(rows);
+  rows[1] = { ...rows[1], node: 'a' };
+  await redraw(0);
+  assert.equal(chat.firstChild.querySelector('.mes_text').innerHTML, rows[1].html);
+  rows[2].node = 'a';
+  await redraw(0);
+  assert.equal(chat.firstChild.querySelector('.mes_text').innerHTML, rows[2].html);
 });
