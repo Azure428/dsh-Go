@@ -182,3 +182,74 @@ test('a new swipe on an old floor receives its absolute number with or without a
     assert.equal(calls.filter((c) => c.method === 'snapshot').length, 1);
   }
 });
+
+const scriptWithButtons = (key, button, content = '') => ({
+  key, id: key, name: key, content, owner: { kind: 'global', scriptId: key },
+  buttonList: [{ name: button, visible: true }],
+});
+
+test('button writes settle against accepted lists for each script owner', async () => {
+  for (const reverse of [false, true]) {
+    for (const first of [false, true]) {
+      for (const second of [false, true]) {
+        const { w, calls, answer } = page();
+        w.dsh.setScripts([scriptWithButtons('A', '原按钮'), scriptWithButtons('B', '其他')]);
+        const a = w.replaceScriptButtons('A', ['甲']);
+        const b = w.replaceScriptButtons('A', ['乙']);
+        const outcomes = Promise.allSettled([a, b]);
+        const pending = [first, second];
+        const names = ['甲（已存）', '乙（已存）'];
+        assert.equal(w.getScriptButtons('A')[0].name, '乙');
+        for (const i of reverse ? [1, 0] : [0, 1]) {
+          const { id } = calls[i];
+          if (pending[i]) answer(id, { buttons: [{ name: names[i], visible: true }] });
+          else w.dsh.answer({ id, ok: false, error: { code: 'storage', committed: false } });
+        }
+        const settled = await outcomes;
+        assert.deepEqual(settled.map(r => r.status), pending.map(ok => ok ? 'fulfilled' : 'rejected'));
+        assert.equal(w.getScriptButtons('A')[0].name, second ? names[1] : first ? names[0] : '原按钮');
+        assert.equal(w.getScriptButtons('B')[0].name, '其他');
+      }
+    }
+  }
+});
+
+test('catalog edits and a replacement script keep ownership of their buttons', async () => {
+  const { w, chat, calls, snapshot } = page();
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  chat.children = [];
+  w.scrollTo = () => {};
+  w.MutationObserver = class { observe() {} };
+  w.document.body = { appendChild() {} };
+  w.document.createElement = () => ({ dataset: {}, style: { setProperty() {} }, setAttribute() {}, remove() {} });
+  const script = scriptWithButtons('A', '原按钮');
+  w.dsh.setScripts([script]);
+  w.dsh.render([]);
+  snapshot(0, 'r0');
+  await tick();
+  const before = w.replaceScriptButtons('A', ['待确认']);
+  const failure = assert.rejects(before, { code: 'storage' });
+  const id = calls.at(-1).id;
+  w.dsh.setScripts([scriptWithButtons('A', '外部修改')]);
+  await tick();
+  assert.equal(w.getScriptButtons('A')[0].name, '待确认');
+  w.dsh.answer({ id, ok: false, error: { code: 'storage', committed: false } });
+  await failure;
+  assert.equal(w.getScriptButtons('A')[0].name, '外部修改');
+
+  const early = w.appendInexistentScriptButtons('A', ['旧实例按钮']);
+  const earlyId = calls.at(-1).id;
+  let finish;
+  const updater = w.updateScriptButtonsWith(() => new Promise(resolve => { finish = resolve; }), 'A');
+  const stale = assert.rejects(updater, { code: 'noContext' });
+  w.dsh.setScripts([scriptWithButtons('A', '新实例按钮', 'changed')]);
+  await tick();
+  assert.equal(w.getScriptButtons('A')[0].name, '新实例按钮');
+  const count = calls.filter(c => c.method === 'replaceScriptButtons').length;
+  finish(['过期更新']);
+  await stale;
+  assert.equal(calls.filter(c => c.method === 'replaceScriptButtons').length, count);
+  w.dsh.answer({ id: earlyId, ok: true, result: { buttons: [{ name: '迟到确认', visible: true }] } });
+  await early;
+  assert.equal(w.getScriptButtons('A')[0].name, '新实例按钮');
+});
