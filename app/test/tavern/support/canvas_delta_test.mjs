@@ -41,14 +41,14 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0]; }
 }
 
-function canvas({ rowHeight = 50, unpainted } = {}) {
+function canvas({ rowHeight = 50, initialHeights = {}, unpainted } = {}) {
   const chat = new Element();
   const observed = new Set(), samples = new Map();
   const posted = [], events = new EventTarget(), timers = new Map();
   let layouts = 0, nextTimer = 0;
   const heights = new Map(), observers = new Set();
   const height = el => {
-    if (el.dataset.node !== unpainted?.node) return heights.get(el) ?? rowHeight;
+    if (el.dataset.node !== unpainted?.node) return heights.get(el) ?? initialHeights[el.dataset.node] ?? rowHeight;
     return el.classList.contains('dsh-off') && el.style.contentVisibility !== 'visible' ? 160 : unpainted.height;
   };
   const start = i => chat.children.slice(0, i).reduce((y, row) => y + height(row), 0);
@@ -67,9 +67,12 @@ function canvas({ rowHeight = 50, unpainted } = {}) {
   };
   const w = {
     document, innerHeight: 200, scrollY: 0,
+    MutationObserver: class { observe() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
     ResizeObserver: class {
       constructor(callback) { this.callback = callback; }
-      observe(row) { this.row = row; observers.add(this); }
+      targets = new Set();
+      observe(row) { this.targets.add(row); observers.add(this); }
       disconnect() { observers.delete(this); }
     },
     addEventListener: events.addEventListener.bind(events),
@@ -92,6 +95,9 @@ function canvas({ rowHeight = 50, unpainted } = {}) {
       set(value) { y = value; },
     });
   }
+  function notifySize(row) {
+    for (const o of [...observers]) if (o.targets.has(row) || o.targets.has(chat)) o.callback();
+  }
   w.window = w;
   const script = fixture.page.match(/<script nonce="test">([\s\S]*)<\/script><\/body>/)[1];
   vm.runInNewContext(script, w);
@@ -101,7 +107,31 @@ function canvas({ rowHeight = 50, unpainted } = {}) {
     intersect(row, seen) { samples.get(row)([{ target: row, isIntersecting: seen }]); },
     get waiting() { return observers.size; },
     queuedHeight() { return [...observers][0].callback; },
-    resize(row, height) { heights.set(row, height); for (const o of [...observers]) if (o.row === row) o.callback(); },
+    resize(row, height) { heights.set(row, height); notifySize(row); },
+    openFront(row) {
+      const frame = { ownerDocument: document, parentNode: row, isConnected: true, hasAttribute: () => true };
+      const style = {};
+      Object.defineProperty(style, 'height', {
+        get: () => height(row) + 'px',
+        set: value => heights.set(row, parseInt(value, 10)),
+      });
+      frame.style = style;
+      const doc = Object.assign(new EventTarget(), {
+        body: { scrollHeight: height(row), getBoundingClientRect: () => ({ bottom: doc.body.scrollHeight }) },
+        head: { insertBefore() {} }, createElement: () => ({}), querySelectorAll: () => [],
+      });
+      const inner = Object.assign(new EventTarget(), {
+        document: doc, frameElement: frame, scrollY: 0, requestAnimationFrame: fn => fn(),
+      });
+      w.dsh.openFront(inner);
+      return size => {
+        const y = w.scrollY;
+        doc.body.scrollHeight = size;
+        inner.dispatchEvent(new Event('load')); // Runs the embedded document's real fit().
+        if (w.scrollY !== y) events.dispatchEvent(new Event('scroll'));
+        notifySize(row);
+      };
+    },
     flush() { const work = [...timers.values()]; timers.clear(); work.forEach(f => f()); },
   };
 }
@@ -212,4 +242,44 @@ test('the restored row retains real layout until normal offscreen recycling resu
   c.intersect(target, false);
   assert.equal(target.classList.contains('dsh-off'), true);
   assert.equal(target.getBoundingClientRect().height, 160);
+});
+
+
+test('a clamped restore follows growth below an unchanged floor', () => {
+  const c = canvas({ initialHeights: { r0: 1000, r1: 250, r2: 160 } });
+  c.w.innerHeight = 653;
+  const rows = ['r0', 'r1', 'r2'].map((node, mesid) => ({ ...fixture.expected[0][0], node, mesid }));
+  c.render(rows, { node: 'r1', top: -20 });
+  const [, target, next] = c.chat.children;
+  assert.equal(target.getBoundingClientRect().top, 243);
+  assert.equal(c.waiting, 1);
+  c.resize(next, 450);
+  assert.equal(target.getBoundingClientRect().top, -20);
+  assert.equal(c.waiting, 1, 'still inside the bottom-follow threshold for the next delayed resize');
+  c.resize(next, 900);
+  assert.equal(target.getBoundingClientRect().top, -20);
+  assert.equal(c.w.scrollY, 1020);
+  assert.equal(c.waiting, 0);
+});
+
+test('a front growing in stages does not take the reading position back to the bottom', () => {
+  for (const userInput of [false, true]) {
+    const c = canvas({ initialHeights: { r0: 1000, r1: 180, r2: 160 } });
+    c.w.innerHeight = 600;
+    const rows = ['r0', 'r1', 'r2'].map((node, mesid) => ({ ...fixture.expected[0][0], node, mesid }));
+    c.render(rows, { node: 'r1', top: -800 });
+    const target = c.chat.children[1], resizeFront = c.openFront(target);
+    const pendingY = c.w.scrollY;
+    resizeFront(450);
+    assert.equal(c.w.scrollY, pendingY, 'an intermediate frame fit is not a reader scroll');
+    assert.equal(c.waiting, 1);
+    if (userInput) {
+      c.events.dispatchEvent(new Event('wheel'));
+      c.w.scrollTo({ top: 43 });
+      c.events.dispatchEvent(new Event('scroll'));
+    }
+    resizeFront(1600);
+    assert.equal(c.w.scrollY, userInput ? 43 : 1800);
+    assert.equal(c.waiting, 0);
+  }
 });

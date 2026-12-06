@@ -445,7 +445,10 @@ $tavernScopeJs
   var lowPower=$lowPower;
 ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
   function nearBottom(){return window.innerHeight+window.scrollY>=document.body.scrollHeight-80;}
-  function toBottom(){window.scrollTo({top:document.body.scrollHeight,behavior:'instant'});streamY=window.scrollY;}
+  function toBottom(){
+    if(waitingForHeight)return;
+    window.scrollTo({top:document.body.scrollHeight,behavior:'instant'});streamY=window.scrollY;
+  }
   // The renderer cannot be queried after it dies. Keep one floor and its
   // offset in Flutter while reading back; a scroll burst sends its latest
   // position, without measuring every floor or sending its HTML.
@@ -468,8 +471,9 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
   }
   if(window.addEventListener){
     window.addEventListener('scroll',function(){
-      if(waitingForHeight&&window.scrollY!==waitingForHeight.y&&
-        Math.abs(waitingForHeight.row.getBoundingClientRect().top-waitingForHeight.top)>1)stopReadingWait();
+      var wait=waitingForHeight;
+      if(wait&&window.scrollY!==wait.y&&document.body.scrollHeight===wait.extent&&window.innerHeight===wait.viewport&&
+        Math.abs(wait.row.getBoundingClientRect().top-wait.top)>1)stopReadingWait();
       if(readingTimer===null)readingTimer=setTimeout(reportReading,100);
     },{passive:true});
     window.addEventListener('pagehide',function(){
@@ -489,18 +493,27 @@ ${lowPower ? '$tavernCalmJs  dshCalm();' : ''}
     if(row.classList.contains('dsh-off'))sight.reveal(row);
     function place(first){
       var rect=row.getBoundingClientRect(),fits=-top<rect.height;
-      if(first||fits)window.scrollTo({top:window.scrollY+rect.top-(fits?top:0),behavior:'instant'});
-      return fits;
+      var wanted=fits?top:0;
+      if((first||fits)&&Math.abs(rect.top-wanted)>1){
+        window.scrollTo({top:window.scrollY+rect.top-wanted,behavior:'instant'});
+        rect=row.getBoundingClientRect();
+      }
+      // A short following row can clamp the scroll or leave it close enough
+      // to the end for its next frame resize to start following the bottom.
+      return fits&&Math.abs(rect.top-top)<=1&&!nearBottom();
     }
     if(place(true)||!window.ResizeObserver){reportReading();return;}
     readingNode=row.dataset.node;readingTop=top;
     post({type:'reading',node:readingNode,top:top});
+    function remember(){
+      waitingForHeight={row:row,observer:observer,y:window.scrollY,top:row.getBoundingClientRect().top,
+        extent:document.body.scrollHeight,viewport:window.innerHeight};
+    }
     var observer=new ResizeObserver(function(){
-      if(waitingForHeight&&waitingForHeight.observer===observer&&place(false)){
-        stopReadingWait();reportReading();
-      }
+      if(!waitingForHeight||waitingForHeight.observer!==observer)return;
+      if(place(false)){stopReadingWait();reportReading();}else remember();
     });
-    waitingForHeight={row:row,observer:observer,y:window.scrollY,top:row.getBoundingClientRect().top};observer.observe(row);
+    remember();observer.observe(row);observer.observe(chat);
     ['wheel','touchstart','pointerdown','keydown'].forEach(function(name){
       window.addEventListener(name,readingInput,{capture:true,passive:true});
     });
