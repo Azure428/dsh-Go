@@ -555,7 +555,8 @@ void main() {
 
     const a = 'sample-innkeeper', b = 'sample-navigator';
     await begin();
-    final draft = ('草木清风。' * (102400 ~/ 5)) + '**末**';
+    final body = '草木清风。' * (102400 ~/ 5);
+    final draft = '$body**末**';
     await show(a, draft);
     final initial = canvas.streaming!.value!;
     expect(initial.$1, '林晚');
