@@ -89,12 +89,22 @@ final class TavernIslandStory {
     );
   }
 
+  static bool _displayPhase(Map<String, Object?> raw) {
+    if (raw['placement'] case final List placement when placement.contains(0)) return true;
+    // Imported flags use JavaScript truthiness, as in the regex engine.
+    return switch (raw['markdownOnly']) {
+      null || false || '' => false,
+      num value => value != 0 && !value.isNaN,
+      _ => true,
+    };
+  }
+
   static List<Object?> _displayRules(Object? view) {
     if (view case {'rules': final List<Object?> rules}) {
       return [
         for (final rule in rules)
           if (rule case {'effective': true, 'raw': final Map<String, Object?> raw})
-            if (raw['markdownOnly'] == true || (raw['placement'] is List && (raw['placement'] as List).contains(0)))
+            if (_displayPhase(raw))
               {
                 'effective': true,
                 'raw': {
