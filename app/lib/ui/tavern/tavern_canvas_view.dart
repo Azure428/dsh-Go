@@ -102,6 +102,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   WebViewController? _controller;
   late WebViewGuard _guard = WebViewGuard(onGone: _onGone);
   bool _ready = false;
+  int? _olderDocument;
   Object? _loaded;
 
   /// Which document the page is: one asked by a page since reloaded is not
@@ -394,11 +395,17 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
         _pushPersonas();
         _pushAudio();
         _pushScripts();
-        _pushOlder();
+        _pushOlder(complete: _olderDocument != _document);
         _render();
         _onStream();
       case 'older':
-        if (widget.onOlder case final load? when _ready) unawaited(_older(load));
+        if (!_ready || _olderDocument == _document) return;
+        if (widget.onOlder case final load?) {
+          unawaited(_older(load));
+        } else {
+          // Availability changed before the page received its hide update.
+          _pushOlder(complete: true);
+        }
       case 'menu':
         if (data['node'] case final String node when node.isNotEmpty) widget.onMenu(node);
       case 'call':
@@ -523,7 +530,7 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
   }
 
   Future<void> _older(Future<void> Function() load) async {
-    final document = _document;
+    final document = _olderDocument = _document;
     try {
       await load();
     } finally {
@@ -531,7 +538,10 @@ class _TavernCanvasViewState extends ConsumerState<TavernCanvasView> {
       // their render take the reading anchor before releasing the button.
       if (mounted && document == _document) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && document == _document) _pushOlder(complete: true);
+          if (mounted && document == _document) {
+            _olderDocument = null;
+            _pushOlder(complete: true);
+          }
         });
         WidgetsBinding.instance.ensureVisualUpdate();
       }

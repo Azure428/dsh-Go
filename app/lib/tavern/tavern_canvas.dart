@@ -386,13 +386,13 @@ ${lowPower ? tavernCalmJs : ''}
     older.disabled=true;post({type:'older'});
   });
   // The canvas is a vertical column. Find the first message crossing the
-  // viewport's top without forcing layout on each older floor.
+  // visible area below the header without forcing layout on each older floor.
   function readingAnchor(){
     var rows=chat.children,lo=0,hi=rows.length;
     if(!hi||!rows[0].getBoundingClientRect)return null;
     while(lo<hi){
       var i=(lo+hi)>>>1;
-      if(rows[i].getBoundingClientRect().bottom<=0)lo=i+1;else hi=i;
+      if(rows[i].getBoundingClientRect().bottom<=headerInset)lo=i+1;else hi=i;
     }
     var row=rows[lo];
     return row&&row.dataset.node?{row:row,index:lo,list:lastList,top:row.getBoundingClientRect().top}:null;
@@ -425,7 +425,7 @@ ${lowPower ? tavernCalmJs : ''}
     var rect=row.getBoundingClientRect();
     // A short alternate has no point corresponding to a deep offset in a
     // tall card. Bring its beginning into view.
-    var top=-a.top>=rect.height?0:a.top;
+    var top=a.top+rect.height<=headerInset?headerInset:a.top;
     var shift=rect.top-top;
     if(Math.abs(shift)>=0.5)window.scrollTo({top:window.scrollY+shift,behavior:'instant'});
   }

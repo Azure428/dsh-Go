@@ -50,8 +50,9 @@ function canvas({ estimatedRowHeight, clampPage = false } = {}) {
       ? 160 : actual;
   };
   const buttonHeight = () => older.hidden ? 0 : 32;
-  const top = row => buttonHeight() + chat.children.slice(0, chat.children.indexOf(row)).reduce((h, e) => h + height(e), 0);
-  const body = { style: {}, get scrollHeight() { return buttonHeight() + chat.children.reduce((h, e) => h + height(e), 0); } };
+  const inset = () => parseFloat(body.style.paddingTop) || 0;
+  const top = row => inset() + buttonHeight() + chat.children.slice(0, chat.children.indexOf(row)).reduce((h, e) => h + height(e), 0);
+  const body = { style: {}, get scrollHeight() { return inset() + buttonHeight() + chat.children.reduce((h, e) => h + height(e), 0); } };
   const document = {
     body, getElementById: id => id === 'chat' ? chat : id === 'dsh-older' ? older : null,
     createElement() {
@@ -148,6 +149,41 @@ test('a swipe from deep inside a tall card to a short alternate keeps that alter
   w.dsh.render(next);
   const newTop = top(chat.children[240]) - w.scrollY;
   assert.ok(newTop >= 0 && newTop < w.innerHeight, String(newTop));
+});
+
+test('a changed floor keeps readable content below the overlaid header', () => {
+  for (const [inset, offset, newHeight, expected] of [
+    [72, -8200, 60, 72], [72, -45, 100, 72], [72, -45, 117, 72],
+    [72, -45, 118, -45], [72, -8200, 10000, -8200], [0, -8200, 60, 0],
+  ]) {
+    const { w, chat, top } = canvas({ clampPage: true });
+    const rows = floors(90);
+    rows[40] = { ...rows[40], html: '12000' };
+    w.dsh.setOlder(true, inset);
+    w.dsh.render(rows);
+    w.scrollY = top(chat.children[40]) - offset;
+    const alternate = [...rows];
+    alternate[40] = { ...rows[40], node: 'changed', html: String(newHeight) };
+    w.dsh.render(alternate);
+    const rect = chat.children[40].getBoundingClientRect();
+    assert.equal(rect.top, expected);
+    assert.ok(rect.bottom > inset);
+  }
+});
+
+test('a floor covered by the header cannot claim the visible reader anchor', () => {
+  const { w, chat, top } = canvas();
+  const rows = floors(90);
+  rows[39] = { ...rows[39], html: '100' };
+  rows[40] = { ...rows[40], html: '600' };
+  w.dsh.setOlder(true, 72);
+  w.dsh.render(rows);
+  w.scrollY = top(chat.children[40]) - 40;
+  assert.equal(chat.children[39].getBoundingClientRect().bottom, 40);
+  const changed = [...rows];
+  changed[39] = { ...rows[39], html: '400' };
+  w.dsh.render(changed);
+  assert.equal(chat.children[40].getBoundingClientRect().top, 40);
 });
 
 test('a tall replacement uses its laid-out height before restoring a deep reading offset', () => {

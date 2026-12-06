@@ -40,6 +40,8 @@ void main() {
     const tail = TavernCanvasEntry(mesid: 1, nodeId: 'tail', name: '', html: 'end');
     const first = TavernCanvasEntry(mesid: 0, nodeId: 'first', name: '', html: 'older');
     var entries = const [tail];
+    late StateSetter rebuild;
+    var available = true;
     var requested = false;
     final gate = Completer<void>();
     await tester.pumpWidget(
@@ -47,16 +49,19 @@ void main() {
         Scaffold(
           body: StatefulBuilder(
             builder: (context, set) {
+              rebuild = set;
               return TavernCanvasView(
                 entries: entries,
                 streaming: stream,
                 onMenu: (_) {},
-                onOlder: () async {
-                  if (requested) return;
-                  requested = true;
-                  await gate.future;
-                  set(() => entries = const [first, tail]);
-                },
+                onOlder: !available
+                    ? null
+                    : () async {
+                        if (requested) return;
+                        requested = true;
+                        await gate.future;
+                        set(() => entries = const [first, tail]);
+                      },
               );
             },
           ),
@@ -75,6 +80,13 @@ void main() {
     await tester.pumpAndSettle();
     controller.scripts.clear();
     controller.post('DshTavern', '{"page":1,"type":"older"}');
+    rebuild(() => available = false);
+    await tester.pump();
+    controller.post('DshTavern', '{"page":1,"type":"older"}');
+    await tester.pump();
+    expect(controller.scripts.where((s) => s.contains('dsh.setOlder(') && s.endsWith(',true)')), isEmpty);
+    rebuild(() => available = true);
+    await tester.pump();
     gate.complete();
     await tester.pump();
     await tester.pumpAndSettle();
@@ -86,6 +98,20 @@ void main() {
     controller.scripts.clear();
     controller.post('DshTavern', '{"page":1,"type":"older"}');
     await tester.pump();
+    await tester.pumpAndSettle();
+    expect(controller.scripts.where((s) => s.contains('dsh.setOlder(true') && s.endsWith(',true)')), hasLength(1));
+    // A page click can arrive after Flutter disabled paging but before
+    // the outgoing hide command ran in the page.
+    rebuild(() => available = false);
+    await tester.pump();
+    controller.scripts.clear();
+    controller.post('DshTavern', '{"page":1,"type":"older"}');
+    await tester.pump();
+    expect(controller.scripts.where((s) => s.contains('dsh.setOlder(false') && s.endsWith(',true)')), hasLength(1));
+    rebuild(() => available = true);
+    await tester.pump();
+    controller.scripts.clear();
+    controller.post('DshTavern', '{"page":1,"type":"older"}');
     await tester.pumpAndSettle();
     expect(controller.scripts.where((s) => s.contains('dsh.setOlder(true') && s.endsWith(',true)')), hasLength(1));
     await tester.pumpWidget(const SizedBox());
