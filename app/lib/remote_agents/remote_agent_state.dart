@@ -600,7 +600,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       final rawInput = toolCall?['rawInput'];
       final detail = (params['reason'] as String?) ??
           (rawInput is Map ? rawInput['message'] as String? : null) ??
-          (rawInput != null ? rawInput.toString() : null);
+          rawInput?.toString();
       _addApproval(
         RemoteApprovalRequest(
           requestHandle: handle,
@@ -655,7 +655,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       if (termOut != null && termOut.isNotEmpty) {
         _appendToolOutput(callId, termOut, fallbackName: name);
       } else {
-        final outStr = rawOut is String ? rawOut : (rawOut != null ? rawOut.toString() : null);
+        final outStr = rawOut is String ? rawOut : rawOut?.toString();
         _upsertToolStep(callId, name: name, output: outStr, status: status);
       }
       return;

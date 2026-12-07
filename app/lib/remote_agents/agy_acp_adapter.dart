@@ -21,16 +21,16 @@ String _acpRandomId(String prefix) {
 
 /// Active subscription to an Antigravity ACP session stream.
 class AgyStreamHandle {
-  AgyStreamHandle({required this.streamId, required Future<void> Function() close}) : _close = close;
+  AgyStreamHandle({required this.streamId, required this.onClose});
 
   final String streamId;
-  final Future<void> Function() _close;
+  final Future<void> Function() onClose;
   bool _closed = false;
 
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
-    await _close();
+    await onClose();
   }
 }
 
@@ -273,7 +273,7 @@ class AgyAcpAdapter {
       if (event.event == 'agent.acp.stream.closed' && data['streamId'] == streamId) {
         if (closed) return;
         markClosed();
-        onClosed?.(_str(data['reason']) ?? 'closed');
+        onClosed?.call(_str(data['reason']) ?? 'closed');
         return;
       }
       if (event.event == 'agent.acp.frame') {
@@ -297,7 +297,7 @@ class AgyAcpAdapter {
 
     return AgyStreamHandle(
       streamId: streamId,
-      close: () async {
+      onClose: () async {
         if (closed) return;
         markClosed();
         if (!rpc.isClosed) {

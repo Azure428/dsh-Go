@@ -21,16 +21,16 @@ String _randomId(String prefix) {
 
 /// Active subscription to a Codex thread's live frame stream.
 class CodexStreamHandle {
-  CodexStreamHandle({required this.streamId, required Future<void> Function() close}) : _close = close;
+  CodexStreamHandle({required this.streamId, required this.onClose});
 
   final String streamId;
-  final Future<void> Function() _close;
+  final Future<void> Function() onClose;
   bool _closed = false;
 
   Future<void> close() async {
     if (_closed) return;
     _closed = true;
-    await _close();
+    await onClose();
   }
 }
 
@@ -267,7 +267,7 @@ class CodexRemoteAdapter {
       if (event.event == 'codex.app.stream.closed') {
         if (closed) return;
         markClosed();
-        onClosed?.(_str(data['reason']) ?? 'closed');
+        onClosed?.call(_str(data['reason']) ?? 'closed');
         return;
       }
       if (event.event == 'codex.app.frame') {
@@ -291,7 +291,7 @@ class CodexRemoteAdapter {
 
     return CodexStreamHandle(
       streamId: streamId,
-      close: () async {
+      onClose: () async {
         if (closed) return;
         markClosed();
         if (!rpc.isClosed) {
