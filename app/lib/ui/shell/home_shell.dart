@@ -55,6 +55,9 @@ import 'quick_panel.dart';
 import 'session_search_page.dart' show showSessionSearch;
 import 'sessions_drawer.dart';
 import 'system_entry_host.dart';
+// [custom:remote-agents]
+import '../../remote_agents/remote_agent_state.dart';
+import '../../remote_agents/ui/remote_agent_chat_screen.dart';
 
 /// Home: the chat screen, with the sessions drawer pulled over it from the left.
 ///
@@ -316,7 +319,13 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
         if (mounted) _quickPanel.value = 0;
       });
     }
-    final chat = widget.chatBuilder?.call(_onMenu) ?? ChatScreen(onOpenDrawer: _onMenu, backdrop: false);
+    // [custom:remote-agents]
+    final customRemoteAgent = ref.watch(isCustomRemoteAgentActiveProvider);
+    final chat =
+        widget.chatBuilder?.call(_onMenu) ??
+        (customRemoteAgent
+            ? RemoteAgentChatScreen(onOpenDrawer: _onMenu)
+            : ChatScreen(onOpenDrawer: _onMenu, backdrop: false));
     // The floating pet outside the app hears every pet state.
     ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
     return SafeModeNoticeListener(

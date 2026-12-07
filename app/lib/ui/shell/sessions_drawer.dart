@@ -60,6 +60,10 @@ import 'drawer/drawer_list.dart';
 import 'drawer/selection_bars.dart';
 import 'drawer/session_deletion.dart';
 import 'session_search_page.dart';
+// [custom:remote-agents]
+import '../../remote_agents/remote_agent_state.dart';
+import '../../remote_agents/ui/remote_agent_backend_bar.dart';
+import '../../remote_agents/ui/remote_agent_session_list.dart';
 
 export '../../state/drawer_view_state.dart' show SessionDay, sessionDayOf;
 export 'drawer/drawer_destination.dart';
@@ -116,7 +120,15 @@ class SessionsDrawer extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // [custom:remote-agents]
+    final customRemoteAgent = ref.watch(isCustomRemoteAgentActiveProvider);
+
     void newChat() {
+      if (customRemoteAgent) {
+        ref.read(remoteAgentChatProvider.notifier).clearSelection();
+        onClose();
+        return;
+      }
       ref.read(currentSessionProvider.notifier).select(null);
       onClose();
     }
@@ -206,11 +218,13 @@ class SessionsDrawer extends ConsumerWidget {
           Future<void>.delayed(AppMotion.slow, onClose);
         },
       ),
+      // [custom:remote-agents]
+      const RemoteAgentBackendBar(),
       // The workspace switcher (once the host's workspace list has
       // arrived) and the list's options, then the status filters. With no
       // switcher the options sit beside the search bar instead of alone on an
       // empty row.
-      if (switcher)
+      if (!customRemoteAgent && switcher)
         SmoothSize(
           duration: AppMotion.of(context, AppMotion.standard),
           curve: AppMotion.std,
@@ -222,15 +236,18 @@ class SessionsDrawer extends ConsumerWidget {
             ],
           ),
         ),
-      SmoothSize(
-        duration: AppMotion.of(context, AppMotion.standard),
-        curve: AppMotion.std,
-        alignment: Alignment.topCenter,
-        child: const DrawerFilterBar(),
-      ),
+      if (!customRemoteAgent)
+        SmoothSize(
+          duration: AppMotion.of(context, AppMotion.standard),
+          curve: AppMotion.std,
+          alignment: Alignment.topCenter,
+          child: const DrawerFilterBar(),
+        ),
     ];
     final list = ScrollEdgeFade(
-      child: _SessionList(onClose: onClose, now: now),
+      child: customRemoteAgent
+          ? RemoteAgentSessionList(onClose: onClose)
+          : _SessionList(onClose: onClose, now: now),
     );
 
     const radius = BorderRadius.only(topRight: Radius.circular(AppShape.xl), bottomRight: Radius.circular(AppShape.xl));
