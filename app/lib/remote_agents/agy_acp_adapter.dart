@@ -291,7 +291,7 @@ class AgyAcpAdapter {
         'sessionId': sessionId,
         'backend': backend,
         'maxMessages': maxMessages,
-        if (beforeSeq != null) 'beforeSeq': beforeSeq,
+        'beforeSeq': ?beforeSeq,
       },
       useTransfer: false,
       timeout: const Duration(seconds: 90),

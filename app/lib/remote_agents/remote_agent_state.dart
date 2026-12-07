@@ -361,7 +361,7 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     if (conv.kind == RemoteAgentKind.codex) {
       await CodexRemoteAdapter(rpc).renameThread(conv.id, trimmed);
     } else if (conv.kind == RemoteAgentKind.antigravity) {
-      final agyBackend = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
+      final String agyBackend = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
       await AgyAcpAdapter(rpc, backend: agyBackend).renameSession(conv.id, trimmed);
     }
     if (!ref.mounted) return;
@@ -377,7 +377,7 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     if (conv.kind != RemoteAgentKind.antigravity) return;
     final rpc = ref.read(remoteAgentRpcProvider);
     if (rpc == null) throw const RemoteRpcException('DISCONNECTED', '远程主机未连接', isLocal: true);
-    final agyBackend = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
+    final String agyBackend = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
     final nextPinned = !conv.pinned;
     await AgyAcpAdapter(rpc, backend: agyBackend).setSessionPinned(conv.id, pinned: nextPinned);
     if (!ref.mounted) return;
@@ -403,7 +403,7 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
       state = state.copyWith(conversations: next);
       _updateCacheFromState();
     } else if (conv.kind == RemoteAgentKind.antigravity) {
-      final agyBackend = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
+      final String agyBackend = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
       _hiddenAgyIds = {..._hiddenAgyIds, RemoteAgentCatalogState._hiddenKey(agyBackend, conv.id)};
       state = state.copyWith(hiddenSessionIds: _hiddenAgyIds);
       unawaited(_saveHiddenSessions());

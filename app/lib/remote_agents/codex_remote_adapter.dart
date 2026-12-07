@@ -214,7 +214,7 @@ class CodexRemoteAdapter {
     final params = <String, Object?>{
       'threadId': threadId,
       'maxMessages': maxMessages,
-      if (beforeSeq != null) 'beforeSeq': beforeSeq,
+      'beforeSeq': ?beforeSeq,
     };
 
     Object? result;

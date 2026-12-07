@@ -562,7 +562,7 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
         final p = env['params']! as Map<String, Object?>;
         if (inner == 'dsh/selectModel') {
           selectCalls.add(p);
-          return {'selected': {'model': p['model'], if (p['reasoningEffort'] != null) 'reasoningEffort': p['reasoningEffort']}};
+          return {'selected': {'model': p['model'], 'reasoningEffort': ?p['reasoningEffort']}};
         }
         if (inner == 'dsh/toolCall') {
           final args = p['args']! as Map<String, Object?>;
