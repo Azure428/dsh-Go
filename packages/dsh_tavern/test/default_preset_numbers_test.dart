@@ -1,9 +1,80 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dsh_tavern/dsh_tavern.dart';
 import 'package:test/test.dart';
 
+import 'p2_script_test_support.dart';
+
 void main() {
+  test('numeric saves keep the whole selected working preset and preserve an explicitly bound original', () async {
+    final h = await ScriptFixture.open();
+    final original = (await h.engine.importPreset(
+      jsonEncode({
+        'format': 'dsh-preset-enhance',
+        'version': 1,
+        'metadata': {'name': 'Story'},
+        'outerUnknown': 'keep package',
+        'preset': {
+          'format': 'sillytavern',
+          'wrapperUnknown': 7,
+          'data': {
+            'main_prompt': 'library',
+            'custom': {'remove': true, 'keep': 'old'},
+          },
+        },
+      }),
+    )).preset;
+    await h.engine.setDefaultPreset(original.id);
+    final chat = await h.engine.createChat(await h.card('Reader'));
+    await h.engine.bindPreset(chat, original.id);
+    h.bridge.attachHost(ScriptHost());
+    final context = await h.bridge.openContext(const TavernScriptContextSpec(instanceId: 'working-numeric'));
+    const current = TavernScriptPresetRef.current();
+    final before = await h.bridge.readPreset(context.id, current);
+    final working = {
+      ...before.raw,
+      'main_prompt': 'working',
+      'custom': {'keep': 'new'},
+    };
+    await h.bridge.replacePreset(context.id, current, working, expectedVersion: before.version);
+    expect((await h.bridge.readPreset(context.id, current)).raw['main_prompt'], 'working');
+    await h.engine.updateDefaultPresetNumbers({'openai_max_context': 32768});
+    final live = (await h.bridge.readPreset(context.id, current)).raw;
+    expect((live['main_prompt'], live['openai_max_context']), ('working', 32768));
+    expect(live['custom'], {'keep': 'new'});
+    await h.close();
+    await h.openEngine();
+    final id = (await h.engine.presetSelection()).defaultPresetId!;
+    expect(id, isNot(original.id));
+    final copy = (await h.engine.preset(id))!;
+    expect(copy.name, original.name);
+    expect(copy.envelope!['outerUnknown'], 'keep package');
+    final wrapper = copy.envelope!['preset'] as Map;
+    expect(wrapper['wrapperUnknown'], 7);
+    expect((wrapper['data'] as Map)['main_prompt'], 'working');
+    expect((copy.raw['main_prompt'], copy.raw['openai_max_context']), ('working', 32768));
+    expect(copy.raw['custom'], {'keep': 'new'});
+    expect((await h.engine.presetSelection(chatId: chat)).effectivePresetId, original.id);
+    expect((await h.engine.preset(original.id))!.raw, original.raw);
+  });
+
+  test('separately confirmed numeric edits keep each published library record unchanged', () async {
+    final dir = await Directory.systemTemp.createTemp('numeric-separate-');
+    addTearDown(() => dir.delete(recursive: true));
+    final engine = await openTavern(dir.path);
+    addTearDown(engine.close);
+    await engine.updateDefaultPresetNumbers({'openai_max_context': 16384});
+    final first = (await engine.presetSelection()).defaultPresetId!;
+    final snapshot = (await engine.preset(first))!.raw;
+    await engine.updateDefaultPresetNumbers({'temperature': 1.5});
+    final second = (await engine.presetSelection()).defaultPresetId!;
+    expect(second, isNot(first));
+    expect(await engine.listPresets(), hasLength(2));
+    expect((await engine.preset(first))!.raw, snapshot);
+    expect((await engine.preset(second))!.raw, {...snapshot, 'temperature': 1.5});
+  });
+
   test('a default selection separates coalesced numeric patches and leaves both original presets alone', () async {
     final dir = await Directory.systemTemp.createTemp('default-number-queue-');
     addTearDown(() => dir.delete(recursive: true));

@@ -1154,8 +1154,9 @@ abstract interface class Tavern {
   Future<void> setDefaultPreset(String? presetId);
 
   /// Changes numeric fields of the default preset, seeding the ST default if
-  /// absent. Consecutive edits share a copy-on-write record until another
-  /// preset mutation intervenes. The original library record stays intact.
+  /// absent. Consecutive edits can share one copy-on-write save while the
+  /// batch is still queued. Once a batch has started, later edits save a
+  /// separate record so previously published library records stay intact.
   Future<void> updateDefaultPresetNumbers(Map<String, num> fields);
 
   /// Clears the legacy inline chat preset. Null restores default inheritance;

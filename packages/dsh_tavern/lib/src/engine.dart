@@ -2159,9 +2159,10 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
   @override
   Future<void> updateDefaultPresetNumbers(Map<String, num> fields) => _operation(() =>
       _presetQueue.updateNumbers(fields, (changes) {
-        final current = _effectiveSettings()['preset'];
-        final patch = current is Map && current.isNotEmpty ? changes : {...ChatPreset.stDefault().raw, ...changes};
-        return _setSettingsCaptured({'preset': patch});
+        // A user or script may have a working preset that differs from the selected library record.
+        final current = _effectiveReadSettings()['preset'];
+        final base = current is Map<String, Object?> && current.isNotEmpty ? current : ChatPreset.stDefault().raw;
+        return _setSettingsCaptured({'preset': changes}, globalPresetBase: base);
       }));
 
   @override
@@ -2276,6 +2277,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     Map<String, Object?> previous,
     Map<String, Object?> patch, {
     String? scopePresetId,
+    Map<String, Object?>? presetBase,
     bool replacePreset = false,
   }) {
     final result = _merge(previous, patch);
@@ -2284,7 +2286,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     if (value is Map<String, Object?> && !replacePreset) {
       // An inherited global/default record is never the chat scope's base.
       final selected = scopePresetId == null ? null : _store.preset(scopePresetId);
-      final raw = _merge(selected?.raw ?? _map(previous['preset']), value);
+      final raw = _merge(presetBase ?? selected?.raw ?? _map(previous['preset']), value);
       if (selected?.envelope != null) _guardPresetCarrier(selected!.raw, raw);
       result['preset'] = raw;
     } else {
@@ -2312,7 +2314,12 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     }
   }
 
-  Future<void> _setSettingsCaptured(Map<String, Object?> patch, {String? chatId, bool replacePreset = false}) async {
+  Future<void> _setSettingsCaptured(
+    Map<String, Object?> patch, {
+    String? chatId,
+    bool replacePreset = false,
+    Map<String, Object?>? globalPresetBase,
+  }) async {
     if (chatId != null && patch.containsKey('spresetLogUploadEnabled')) {
       throw ArgumentError('spresetLogUploadEnabled is an App global setting; chat-level writes are not allowed.');
     }
@@ -2329,6 +2336,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
             _map(_document['settings']),
             patch,
             scopePresetId: selectedId,
+            presetBase: globalPresetBase,
             replacePreset: replacePreset,
           );
           // This legacy mixed API has no transaction spanning a file and SQL.

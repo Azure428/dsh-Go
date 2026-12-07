@@ -81,6 +81,25 @@ class _HeldReceipt extends PreviewTavern {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('preview preserves the original and each separately confirmed numeric record', () async {
+    final store = PreviewTavern();
+    final original = (await store.importPreset(
+      '{"temperature":0.77,"openai_max_tokens":300}',
+      fileName: 'Story.json',
+    )).preset;
+    await store.setDefaultPreset(original.id);
+    await store.updateDefaultPresetNumbers({_context: 16384});
+    final a = (await store.presetSelection()).defaultPresetId!;
+    final first = (await store.preset(a))!.raw;
+    await store.updateDefaultPresetNumbers({_temperature: 1.5});
+    final b = (await store.presetSelection()).defaultPresetId!;
+    expect({original.id, a, b}, hasLength(3));
+    expect(await store.listPresets(), hasLength(3));
+    expect((await store.preset(original.id))!.raw, original.raw);
+    expect((await store.preset(a))!.raw, first);
+    expect((await store.preset(b))!.raw, {...first, _temperature: 1.5});
+  });
+
   test('synchronous admission refusal rolls back the optimistic number and later edits still work', () async {
     final store = _Refused();
     final container = ProviderContainer(overrides: [tavernProvider.overrideWith((_) => store)]);
