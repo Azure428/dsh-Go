@@ -1,0 +1,173 @@
+# Standalone cloud APK build workflow for the custom fork (zero edits to upstream workflows).
+# Runs on GitHub-hosted ubuntu-24.04 and builds a side-by-side arm64 APK ("DSH Go 测试")
+# that coexists with the official DSH Go installation.
+name: Build Custom APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: Build variant (side = coexist next to official DSH Go, release = replace)
+        required: false
+        type: choice
+        default: side
+        options:
+          - side
+          - release
+  push:
+    branches:
+      - 'feat/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.47.7
+  NODE_VERSION: 24.22.1
+  GRADLE_VERSION: 9.3.1
+  NDK_VERSION: 28.2.13676358
+  DSH_MAVEN_MIRRORS: 0
+  TZ: Asia/Shanghai
+  GRADLE_OPTS: -Xmx3072m -XX:MaxMetaspaceSize=768m -Dorg.gradle.daemon=false
+
+jobs:
+  build-apk:
+    name: Build arm64 APK (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Ensure pinned Android NDK is installed
+        run: |
+          set -euo pipefail
+          ndk_dir="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [ ! -d "$ndk_dir" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$ANDROID_HOME" "ndk;$NDK_VERSION"
+          fi
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
+
+      - name: Restore built arm64 runtime output cache
+        id: runtime-out-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/out
+          key: custom-runtime-out-arm64-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**', 'runtime/patches/**', 'runtime/lib/**', 'runtime/bridge/**') }}
+
+      - name: Restore runtime download cache
+        id: runtime-dl-cache
+        if: steps.runtime-out-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: runtime-downloads-v1-
+
+      - name: Build arm64 runtime (skipped when cached)
+        if: steps.runtime-out-cache.outputs.cache-hit != 'true'
+        run: |
+          bash runtime/build-runtime.sh arm64-v8a
+          python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Save runtime caches
+        if: steps.runtime-out-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: runtime/out
+          key: ${{ steps.runtime-out-cache.outputs.cache-primary-key }}
+
+      - name: Prepare Flutter dependencies and local.properties
+        working-directory: app
+        run: |
+          flutter pub get --enforce-lockfile
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+
+      - name: Run Flutter analyze
+        working-directory: app
+        run: flutter analyze --no-pub
+
+      - name: Materialize optional signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.CUSTOM_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.CUSTOM_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CUSTOM_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.CUSTOM_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "No CUSTOM_ANDROID_KEYSTORE_BASE64 configured; falling back to debug signing."
+            exit 0
+          fi
+          store="$RUNNER_TEMP/custom-release.jks"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$store"
+          cat > app/android/key.properties <<EOF
+          storeFile=$store
+          storePassword=$STORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          umask 022
+
+      - name: Build arm64 APK
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'side' }}
+        run: |
+          set -euo pipefail
+          flags=(--no-companion --no-star)
+          if [ "$BUILD_TYPE" = "side" ]; then
+            flags+=(--side)
+          fi
+          bash tooling/build-apk.sh "${flags[@]}"
+
+      - name: Package APK artifact
+        id: pkg
+        run: |
+          set -euo pipefail
+          out=app/build/app/outputs/flutter-apk
+          short_sha="${GITHUB_SHA::7}"
+          apk_name="dsh-go-custom-${short_sha}-arm64.apk"
+          cp "$out/app-arm64-release.apk" "$out/$apk_name"
+          (cd "$out" && sha256sum "$apk_name" > SHA256SUMS.txt)
+          cat "$out/SHA256SUMS.txt"
+          echo "apk=$out/$apk_name" >> "$GITHUB_OUTPUT"
+          echo "sums=$out/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/custom-release.jks" app/android/key.properties
+
+      - name: Upload custom APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-go-custom-apk-${{ github.run_number }}
+          path: |
+            ${{ steps.pkg.outputs.apk }}
+            ${{ steps.pkg.outputs.sums }}
+          retention-days: 14
