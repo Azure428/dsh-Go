@@ -34,7 +34,7 @@ void main() {
         )).preset;
         final native = (await h.engine.importPreset(await h.engine.exportPreset(imported.id))).preset;
         final carrier = scriptMap(scriptMap(native.raw['extensions'])['dshgo'])['presetEnvelope'];
-        expect(carrier, isA<Map>());
+        expect(carrier, isA<Map<String, Object?>>());
         await h.engine.setDefaultPreset(native.id);
         h.bridge.attachHost(ScriptHost());
         final ctx = await h.bridge.openContext(const TavernScriptContextSpec(instanceId: 'native-working'));
