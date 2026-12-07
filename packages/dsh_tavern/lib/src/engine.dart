@@ -527,7 +527,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
   /// DeepSeek imports, one after another (engine_deepseek_import.dart).
   Future<void> _deepSeekImports = Future.value();
   Future<void> _personaQueue = Future.value();
-  Future<void> _presetQueue = Future.value();
+  final _presetQueue = TavernPresetWriteQueue();
   Map<String?, _PresetWorkingSlot> _presetWorkingSlots = {};
   var _presetWorkingRevision = 0;
   var _presetWorkingNotifiedRevision = 0;
@@ -779,11 +779,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
   }
 
   // Preset operations take this queue before any chat mutation barrier.
-  Future<T> _presetOperation<T>(FutureOr<T> Function() action) {
-    final result = _presetQueue.then((_) => action());
-    _presetQueue = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
-  }
+  Future<T> _presetOperation<T>(FutureOr<T> Function() action) => _presetQueue.run(action);
 
   Future<List<StoredCharacterSummary>> _characters() {
     final cached = _characterCache;
@@ -2159,6 +2155,14 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
   @override
   Future<TavernPresetSelection> presetSelection({String? chatId}) =>
       _operation(() => _resolvePreset(chatId == null ? null : _store.chat(chatId)).selection);
+
+  @override
+  Future<void> updateDefaultPresetNumbers(Map<String, num> fields) => _operation(() =>
+      _presetQueue.updateNumbers(fields, (changes) {
+        final current = _effectiveSettings()['preset'];
+        final patch = current is Map && current.isNotEmpty ? changes : {...ChatPreset.stDefault().raw, ...changes};
+        return _setSettingsCaptured({'preset': patch});
+      }));
 
   @override
   Future<void> setDefaultPreset(String? presetId) => _operation(
@@ -5807,7 +5811,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     await _fileQueue;
     await _libraryQueue;
     await _personaQueue;
-    await _presetQueue;
+    await _presetQueue.drained;
     await _bookQueue;
     await _personaSubscription.cancel();
     await _storeSubscription.cancel();

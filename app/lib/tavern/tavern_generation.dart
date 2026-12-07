@@ -1,6 +1,6 @@
 // 酒馆设置 › 生成: how much of the story goes to the model, how long a reply
 // may be, and how freely it writes. The engine's global preset numbers are
-// read and written through readSettings / setSettings; a chat can select its
+// read through readSettings and edited in the preset write queue; a chat can select its
 // own library preset (tavern_presets_page.dart).
 
 import 'package:dsh_tavern/dsh_tavern.dart';
@@ -58,9 +58,8 @@ class TavernGenerationController extends AsyncNotifier<TavernGeneration> {
   static const temperatureKey = 'temperature';
 
   TavernGeneration _saved = TavernGeneration.standard;
-  Future<void> _tail = Future.value();
-  Future<void>? _scheduled;
-  Map<String, Object?> _changes = {};
+  Future<void> _displayTail = Future.value();
+  final _pending = <String, ({Object edit, num value})>{};
 
   @override
   Future<TavernGeneration> build() async {
@@ -80,46 +79,39 @@ class TavernGenerationController extends AsyncNotifier<TavernGeneration> {
   Future<void> setMaxReply(int tokens) => _set(replyKey, tokens);
   Future<void> setTemperature(double value) => _set(temperatureKey, value);
 
-  Future<void> _set(String key, Object value) {
+  Future<void> _set(String key, num value) {
     final ready = future;
-    _changes[key] = value;
-    if (state.value case final shown?) state = AsyncData(shown._with(_changes));
-    if (_scheduled case final scheduled?) return scheduled;
     final owner = ref;
     final engine = ref.read(tavernProvider);
-    final saving = _tail.then((_) async {
-      // Let the initial read publish first. A failed read can be retried by this edit.
+    final edit = Object();
+    _pending[key] = (edit: edit, value: value);
+    if (state.value case final shown?) state = AsyncData(shown._with({key: value}));
+
+    // Reserve this write immediately, including when an older receipt is held.
+    final write = Future<void>.sync(() => engine.updateDefaultPresetNumbers({key: value}));
+    write.ignore();
+    final display = _displayTail.then((_) async {
       await ready.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-      final changes = _changes;
-      _changes = {};
-      _scheduled = null;
-      var confirmed = _saved;
       try {
-        final selected = await _preset(engine);
-        final base = selected ?? ChatPreset.stDefault().raw;
-        confirmed = TavernGeneration.of(base);
-        final patch = selected == null ? {...base, ...changes} : changes;
-        await engine.setSettings({'preset': patch});
-        confirmed = confirmed._with(changes);
-        if (owner.mounted) {
-          // A separate preset edit can commit while our field patch is saving.
-          try {
-            final current = await _preset(engine);
-            confirmed = TavernGeneration.of(current ?? ChatPreset.stDefault().raw);
-          } catch (_) {
-            // The write succeeded. Keep its known values if the refresh fails.
-          }
-        }
+        await write;
+        if (owner.mounted) _saved = _saved._with({key: value});
       } finally {
         if (owner.mounted) {
-          _saved = confirmed;
-          state = AsyncData(confirmed._with(_changes));
+          if (identical(_pending[key]?.edit, edit)) _pending.remove(key);
+          try {
+            final current = await _preset(engine);
+            if (owner.mounted) _saved = TavernGeneration.of(current ?? ChatPreset.stDefault().raw);
+          } catch (_) {
+            // A refresh does not change the original write's receipt.
+          }
+          if (owner.mounted) {
+            state = AsyncData(_saved._with({for (final e in _pending.entries) e.key: e.value.value}));
+          }
         }
       }
     });
-    // The caller receives its own error. A subsequent batch can still run.
-    _tail = saving.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return _scheduled = saving;
+    _displayTail = display.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return display;
   }
 }
 

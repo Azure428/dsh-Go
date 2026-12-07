@@ -32,20 +32,108 @@ class _HeldSave extends PreviewTavern {
 
   Future<void> seed(Map<String, Object?> preset) => super.setSettings({'preset': preset});
 
+  final queue = TavernPresetWriteQueue();
+
   @override
-  Future<void> setSettings(Map<String, Object?> patch, {String? chatId}) async {
-    writes.add(_preset(patch));
+  Future<void> updateDefaultPresetNumbers(Map<String, num> fields) => queue.updateNumbers(fields, (changes) async {
+    writes.add(changes);
     if (writes.length == 1) {
       first.complete();
       await release.future;
     }
-    await super.setSettings(patch, chatId: chatId);
+    await super.setSettings({'preset': changes});
     _failNextRead = failRefresh;
+  });
+}
+
+class _Refused extends PreviewTavern {
+  var refuse = true;
+
+  @override
+  Future<void> updateDefaultPresetNumbers(Map<String, num> fields) {
+    if (refuse) throw StateError('engine is closing');
+    return super.updateDefaultPresetNumbers(fields);
+  }
+}
+
+class _HeldReceipt extends PreviewTavern {
+  _HeldReceipt(this.engine);
+  final Tavern engine;
+  final committed = Completer<void>();
+  final release = Completer<void>();
+  var first = true;
+
+  @override
+  Future<Map<String, Object?>> readSettings({String? chatId}) => engine.readSettings(chatId: chatId);
+
+  @override
+  Future<void> updateDefaultPresetNumbers(Map<String, num> fields) async {
+    final hold = first;
+    first = false;
+    await engine.updateDefaultPresetNumbers(fields);
+    if (hold) {
+      committed.complete();
+      await release.future;
+    }
   }
 }
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('synchronous admission refusal rolls back the optimistic number and later edits still work', () async {
+    final store = _Refused();
+    final container = ProviderContainer(overrides: [tavernProvider.overrideWith((_) => store)]);
+    addTearDown(container.dispose);
+    await container.read(tavernGenerationProvider.future);
+    final edit = container.read(tavernGenerationProvider.notifier);
+    await expectLater(edit.setMaxContext(16384), throwsStateError);
+    expect(container.read(tavernGenerationProvider).requireValue.maxContext, 4095);
+
+    store.refuse = false;
+    await edit.setTemperature(1.5);
+    final view = container.read(tavernGenerationProvider).requireValue;
+    expect((view.maxContext, view.temperature), (4095, 1.5));
+  });
+
+  for (final editAfterSelection in [false, true]) {
+    test(
+      'a later default selection separates numeric edits while an earlier receipt is held ($editAfterSelection)',
+      () async {
+        final dir = await Directory.systemTemp.createTemp('preset-selection-');
+        addTearDown(() => dir.delete(recursive: true));
+        final engine = await openTavern(dir.path);
+        addTearDown(engine.close);
+        final story = (await engine.importPreset(
+          '{"temperature":0.77,"openai_max_tokens":300,"source":"story"}',
+          fileName: 'Story.json',
+        )).preset;
+        final store = _HeldReceipt(engine);
+        final container = ProviderContainer(overrides: [tavernProvider.overrideWith((_) => store)]);
+        addTearDown(container.dispose);
+        await container.read(tavernGenerationProvider.future);
+        final edit = container.read(tavernGenerationProvider.notifier);
+        final a = edit.setMaxContext(16384);
+        await store.committed.future;
+        final b = edit.setMaxReply(2000);
+        final select = engine.setDefaultPreset(story.id);
+        final c = editAfterSelection ? edit.setTemperature(1.5) : Future<void>.value();
+        await select;
+        store.release.complete();
+        await Future.wait([a, b, c]);
+        await engine.close();
+        final reopened = await openTavern(dir.path);
+        addTearDown(reopened.close);
+        final selected = (await reopened.presetSelection()).defaultPresetId;
+        final saved = _preset(await reopened.readSettings());
+        expect(selected == story.id, !editAfterSelection);
+        expect((saved['source'], saved[_reply], saved[_temperature]), ('story', 300, editAfterSelection ? 1.5 : 0.77));
+        expect((await reopened.preset(story.id))!.raw[_temperature], 0.77);
+        final view = container.read(tavernGenerationProvider).requireValue;
+        expect((view.maxReply, view.temperature), (300, editAfterSelection ? 1.5 : 0.77));
+      },
+    );
+  }
 
   test('overlapping generation edits keep the latest value per field when SQLite reopens', () async {
     final dir = await Directory.systemTemp.createTemp('generation-edits-');
