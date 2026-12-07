@@ -589,7 +589,7 @@ bool isRemoteMarkdownPath(String path) {
 final RegExp _fileUriPattern = RegExp(r'file:///([A-Za-z]:/[^\s\)\]\>"\x27#]+|/[^\s\)\]\>"\x27#]+)');
 final RegExp _winPathPattern = RegExp(r'(?<![A-Za-z0-9_])([A-Za-z]:\\[^\s\)\]\>"\x27`,;:]+\.[A-Za-z0-9]{1,8})');
 final RegExp _inlineCodePathPattern = RegExp(
-  r'`([A-Za-z0-9_.\-/\\]+/[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}|[A-Za-z]:[/\\][^\s`]+\.[A-Za-z0-9]{1,8})`',
+  r'`((?:[A-Za-z0-9_.\-/\\]+/[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}|[A-Za-z]:[/\\][^\s`]+\.[A-Za-z0-9]{1,8})(?::\d+(?::\d+)?)?)`',
 );
 
 /// Extracts likely clickable file paths from markdown/message text (ignoring http/https URLs).
