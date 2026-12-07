@@ -147,10 +147,11 @@ class AgyAcpAdapter {
         if (items is List) {
           for (final raw in items) {
             if (raw is! Map) continue;
-            final id = _str(raw['sessionId']) ?? _str(raw['id']);
+            final id = _str(raw['conversationId']) ?? _str(raw['sessionId']) ?? _str(raw['id']);
             if (id == null || id.isEmpty || !seenIds.add(id)) continue;
             final title = _str(raw['title'])?.trim();
             final preview = _str(raw['preview'])?.trim();
+            final itemCwd = _str(raw['cwd']) ?? _str(raw['path']) ?? (path.isNotEmpty ? path : null);
             conversations.add(
               RemoteAgentConversation(
                 id: id,
@@ -158,7 +159,7 @@ class AgyAcpAdapter {
                 title: (title != null && title.isNotEmpty)
                     ? title
                     : (preview != null && preview.isNotEmpty ? preview : 'Antigravity 对话'),
-                cwd: _str(raw['cwd']) ?? _str(raw['path']) ?? path,
+                cwd: itemCwd,
                 preview: preview,
                 model: _str(raw['model']),
                 status: raw['running'] == true ? 'running' : (_str(raw['status']) ?? 'idle'),
@@ -172,13 +173,13 @@ class AgyAcpAdapter {
       }
     }
 
-    // Fetch sessions for up to the first 12 workspaces in parallel.
+    // Fetch sessions for up to the first 12 workspaces, plus an unfiltered pass
+    // (`path: ""`) so conversations without a matched workspace URI still appear.
     final targets = workspaces.take(12).toList();
-    if (targets.isEmpty) {
-      await fetchForPath('');
-    } else {
-      await Future.wait([for (final w in targets) fetchForPath(w.path)]);
-    }
+    await Future.wait([
+      for (final w in targets) fetchForPath(w.path),
+      fetchForPath(''),
+    ]);
 
     conversations.sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
     workspaces.sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
