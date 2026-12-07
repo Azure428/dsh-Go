@@ -4,7 +4,7 @@
 
 import 'package:flutter/foundation.dart';
 
-/// Which backend is currently selected on a remote ds-harness-remote host.
+/// Which backend family is currently selected on a remote ds-harness-remote host.
 enum RemoteAgentKind {
   dsh,
   codex,
@@ -23,6 +23,47 @@ enum RemoteAgentKind {
   };
 }
 
+/// An Antigravity / AGY ACP backend advertised by the connected host
+/// (e.g. `antigravity` for Desktop, `agy-cli` for CLI, `agy-acc2` for a second account).
+@immutable
+class AcpBackendOption {
+  const AcpBackendOption({
+    required this.id,
+    required this.label,
+    this.subtitle,
+  });
+
+  final String id;
+  final String label;
+  final String? subtitle;
+
+  @override
+  bool operator ==(Object other) =>
+      other is AcpBackendOption && other.id == id && other.label == label && other.subtitle == subtitle;
+
+  @override
+  int get hashCode => Object.hash(id, label, subtitle);
+
+  static AcpBackendOption fromBackendId(String id) {
+    final lower = id.toLowerCase();
+    if (lower == 'antigravity') {
+      return const AcpBackendOption(id: 'antigravity', label: '桌面端', subtitle: 'Antigravity Desktop');
+    }
+    if (lower == 'agy-cli' || lower == 'agy') {
+      return AcpBackendOption(id: id, label: 'AGY CLI', subtitle: '本地 agy 命令行');
+    }
+    if (lower.startsWith('antigravity-')) {
+      final suffix = id.substring('antigravity-'.length);
+      return AcpBackendOption(id: id, label: '桌面·$suffix', subtitle: id);
+    }
+    if (lower.startsWith('agy-')) {
+      final suffix = id.substring('agy-'.length);
+      return AcpBackendOption(id: id, label: 'AGY·$suffix', subtitle: id);
+    }
+    return AcpBackendOption(id: id, label: id, subtitle: id);
+  }
+}
+
 /// Capabilities advertised by the connected ds-harness-remote host.
 @immutable
 class RemoteAgentCapabilities {
@@ -30,13 +71,26 @@ class RemoteAgentCapabilities {
     this.codex = false,
     this.antigravity = false,
     this.acpHistoryPage = false,
+    this.agyBackends = const [],
   });
 
   final bool codex;
   final bool antigravity;
   final bool acpHistoryPage;
+  final List<AcpBackendOption> agyBackends;
 
   bool get hasAnyExtraAgent => codex || antigravity;
+
+  String get defaultAgyBackendId => agyBackends.isNotEmpty ? agyBackends.first.id : 'antigravity';
+
+  bool supportsAgyBackend(String backendId) => agyBackends.any((b) => b.id == backendId);
+
+  AcpBackendOption? agyBackendById(String backendId) {
+    for (final b in agyBackends) {
+      if (b.id == backendId) return b;
+    }
+    return null;
+  }
 
   bool supports(RemoteAgentKind kind) => switch (kind) {
     RemoteAgentKind.dsh => true,
@@ -55,10 +109,21 @@ class RemoteAgentCapabilities {
       other is RemoteAgentCapabilities &&
       other.codex == codex &&
       other.antigravity == antigravity &&
-      other.acpHistoryPage == acpHistoryPage;
+      other.acpHistoryPage == acpHistoryPage &&
+      listEquals(other.agyBackends, agyBackends);
 
   @override
-  int get hashCode => Object.hash(codex, antigravity, acpHistoryPage);
+  int get hashCode => Object.hash(codex, antigravity, acpHistoryPage, Object.hashAll(agyBackends));
+
+  static bool _isAgyBackendId(String id) {
+    final lower = id.toLowerCase();
+    return lower == 'antigravity' ||
+        lower == 'agy' ||
+        lower.startsWith('antigravity-') ||
+        lower.startsWith('antigravity_') ||
+        lower.startsWith('agy-') ||
+        lower.startsWith('agy_');
+  }
 
   /// Parses `capabilities` and `workspaceTypes` from `RemoteHostSession`.
   static RemoteAgentCapabilities fromHostSession({
@@ -67,6 +132,7 @@ class RemoteAgentCapabilities {
   }) {
     final capSet = capabilities.toSet();
     final typeMap = <String, bool>{};
+    final labelMap = <String, String>{};
     if (workspaceTypes is List) {
       for (final raw in workspaceTypes) {
         if (raw is Map) {
@@ -74,6 +140,10 @@ class RemoteAgentCapabilities {
           final avail = raw['available'];
           if (id is String && avail is bool) {
             typeMap[id] = avail;
+          }
+          final label = raw['label'] ?? raw['name'];
+          if (id is String && label is String && label.trim().isNotEmpty) {
+            labelMap[id] = label.trim();
           }
         }
       }
@@ -85,10 +155,49 @@ class RemoteAgentCapabilities {
       return explicit ?? true;
     }
 
+    // Discover all Antigravity / AGY ACP backends advertised as `agent.acp.<id>.v1`.
+    final agyIds = <String>{};
+    final acpCapPattern = RegExp(r'^agent\.acp\.([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})\.v1$');
+    for (final cap in capabilities) {
+      final m = acpCapPattern.firstMatch(cap);
+      if (m == null) continue;
+      final id = m.group(1)!;
+      if (!_isAgyBackendId(id)) continue;
+      if (typeMap[id] == false) continue;
+      agyIds.add(id);
+    }
+
+    // Order: `antigravity` (Desktop) first, then `agy-cli`, then custom profiles alphabetically.
+    final sortedIds = agyIds.toList()
+      ..sort((a, b) {
+        int rank(String id) {
+          final l = id.toLowerCase();
+          if (l == 'antigravity') return 0;
+          if (l == 'agy-cli' || l == 'agy') return 1;
+          return 2;
+        }
+
+        final r = rank(a).compareTo(rank(b));
+        return r != 0 ? r : a.compareTo(b);
+      });
+
+    final agyBackends = <AcpBackendOption>[
+      for (final id in sortedIds)
+        () {
+          final base = AcpBackendOption.fromBackendId(id);
+          final hostLabel = labelMap[id];
+          if (id != 'antigravity' && id != 'agy-cli' && hostLabel != null && hostLabel != id) {
+            return AcpBackendOption(id: id, label: hostLabel, subtitle: base.subtitle);
+          }
+          return base;
+        }(),
+    ];
+
     return RemoteAgentCapabilities(
       codex: isAvailable('codex', 'codex.appserver.v1'),
-      antigravity: isAvailable('antigravity', 'agent.acp.antigravity.v1'),
+      antigravity: agyBackends.isNotEmpty,
       acpHistoryPage: capSet.contains('agent.acp.history.page.v1'),
+      agyBackends: agyBackends,
     );
   }
 }
@@ -114,42 +223,197 @@ class RemoteAgentConversation {
     required this.id,
     required this.kind,
     required this.title,
+    this.backendId,
     this.cwd,
     this.preview,
     this.model,
     this.status = 'idle',
     this.updatedAtMs = 0,
+    this.pinned = false,
+    this.isBlank = false,
   });
 
   final String id;
   final RemoteAgentKind kind;
   final String title;
+
+  /// ACP backend ID for Antigravity conversations (e.g. `antigravity`, `agy-cli`).
+  final String? backendId;
   final String? cwd;
   final String? preview;
   final String? model;
   final String status;
   final int updatedAtMs;
+  final bool pinned;
+
+  /// True for a freshly created blank conversation not yet sent a prompt.
+  final bool isBlank;
 
   bool get isRunning => status == 'running' || status == 'waiting';
 
   RemoteAgentConversation copyWith({
     String? title,
+    String? backendId,
+    String? cwd,
     String? preview,
     String? model,
     String? status,
     int? updatedAtMs,
+    bool? pinned,
+    bool? isBlank,
   }) {
     return RemoteAgentConversation(
       id: id,
       kind: kind,
       title: title ?? this.title,
-      cwd: cwd,
+      backendId: backendId ?? this.backendId,
+      cwd: cwd ?? this.cwd,
       preview: preview ?? this.preview,
       model: model ?? this.model,
       status: status ?? this.status,
       updatedAtMs: updatedAtMs ?? this.updatedAtMs,
+      pinned: pinned ?? this.pinned,
+      isBlank: isBlank ?? this.isBlank,
     );
   }
+}
+
+/// A selectable reasoning-effort option for a remote model.
+@immutable
+class RemoteEffortOption {
+  const RemoteEffortOption({
+    required this.id,
+    required this.label,
+    this.description,
+  });
+
+  final String id;
+  final String label;
+  final String? description;
+}
+
+/// A selectable remote model advertised by Codex (`model/list`) or ACP (`dsh/sessionModels`).
+@immutable
+class RemoteModelOption {
+  const RemoteModelOption({
+    required this.id,
+    required this.name,
+    this.description,
+    this.isDefault = false,
+    this.efforts = const [],
+    this.defaultEffort,
+  });
+
+  final String id;
+  final String name;
+  final String? description;
+  final bool isDefault;
+  final List<RemoteEffortOption> efforts;
+  final String? defaultEffort;
+}
+
+/// Current active model and optional reasoning effort for the open conversation.
+@immutable
+class RemoteModelSelection {
+  const RemoteModelSelection({
+    required this.modelId,
+    this.modelName,
+    this.reasoningEffort,
+  });
+
+  final String modelId;
+  final String? modelName;
+  final String? reasoningEffort;
+
+  String get displayName => (modelName != null && modelName!.isNotEmpty) ? modelName! : modelId;
+
+  RemoteModelSelection copyWith({
+    String? modelId,
+    String? modelName,
+    Object? reasoningEffort = _modelSentinel,
+  }) {
+    return RemoteModelSelection(
+      modelId: modelId ?? this.modelId,
+      modelName: modelName ?? this.modelName,
+      reasoningEffort: identical(reasoningEffort, _modelSentinel)
+          ? this.reasoningEffort
+          : reasoningEffort as String?,
+    );
+  }
+}
+
+const Object _modelSentinel = Object();
+
+/// An ACP operating mode (e.g. Plan / Agent / Fast) returned by `dsh/sessionModes`.
+@immutable
+class RemoteModeOption {
+  const RemoteModeOption({
+    required this.id,
+    required this.name,
+    this.description,
+  });
+
+  final String id;
+  final String name;
+  final String? description;
+}
+
+/// An image attached to a message or tool output.
+@immutable
+class RemoteChatImage {
+  const RemoteChatImage({
+    this.attachmentId,
+    this.mimeType,
+    this.base64Data,
+    this.path,
+    this.url,
+  });
+
+  final String? attachmentId;
+  final String? mimeType;
+  final String? base64Data;
+  final String? path;
+  final String? url;
+}
+
+/// One entry in a remote workspace directory listing (`workspaceFiles/list`).
+@immutable
+class RemoteFileEntry {
+  const RemoteFileEntry({
+    required this.name,
+    required this.relativePath,
+    required this.isDirectory,
+    this.size,
+  });
+
+  final String name;
+  final String relativePath;
+  final bool isDirectory;
+  final int? size;
+}
+
+/// Result of reading a remote workspace file (`workspaceFiles/read` or `readBytes`).
+@immutable
+class RemoteFileContent {
+  const RemoteFileContent({
+    required this.absolutePath,
+    this.text,
+    this.bytes,
+    this.version = '',
+    this.offset = 0,
+    this.eof = true,
+    this.totalBytes,
+  });
+
+  final String absolutePath;
+  final String? text;
+  final Uint8List? bytes;
+  final String version;
+  final int offset;
+  final bool eof;
+  final int? totalBytes;
+
+  bool get isBinary => bytes != null;
 }
 
 enum RemoteMessageRole { user, assistant, system, error }
@@ -163,6 +427,8 @@ class RemoteToolStep {
     this.inputSummary,
     this.output,
     this.status = 'running',
+    this.remoteDetailId,
+    this.filePaths = const [],
   });
 
   final String id;
@@ -170,6 +436,11 @@ class RemoteToolStep {
   final String? inputSummary;
   final String? output;
   final String status;
+
+  /// When Codex `previewHistory: true` truncates a large tool output, this ID
+  /// can be expanded on demand via `dsh/historyDetail`.
+  final String? remoteDetailId;
+  final List<String> filePaths;
 
   bool get isRunning => status == 'running' || status == 'inProgress' || status == 'pending';
   bool get isFailed => status == 'failed' || status == 'declined';
@@ -179,6 +450,8 @@ class RemoteToolStep {
     String? inputSummary,
     String? output,
     String? status,
+    Object? remoteDetailId = _modelSentinel,
+    List<String>? filePaths,
   }) {
     return RemoteToolStep(
       id: id,
@@ -186,42 +459,58 @@ class RemoteToolStep {
       inputSummary: inputSummary ?? this.inputSummary,
       output: output ?? this.output,
       status: status ?? this.status,
+      remoteDetailId: identical(remoteDetailId, _modelSentinel)
+          ? this.remoteDetailId
+          : remoteDetailId as String?,
+      filePaths: filePaths ?? this.filePaths,
     );
   }
 }
 
 /// A single rendered chat entry (user message, assistant reply with optional
-/// reasoning/tool steps, or error banner).
+/// reasoning/tool steps, inline images, or error banner).
 @immutable
 class RemoteChatEntry {
   const RemoteChatEntry({
     required this.id,
     required this.role,
+    this.seq,
     this.text = '',
     this.reasoning = '',
     this.tools = const [],
+    this.images = const [],
+    this.filePaths = const [],
     this.streaming = false,
   });
 
   final String id;
   final RemoteMessageRole role;
+  final int? seq;
   final String text;
   final String reasoning;
   final List<RemoteToolStep> tools;
+  final List<RemoteChatImage> images;
+  final List<String> filePaths;
   final bool streaming;
 
   RemoteChatEntry copyWith({
+    int? seq,
     String? text,
     String? reasoning,
     List<RemoteToolStep>? tools,
+    List<RemoteChatImage>? images,
+    List<String>? filePaths,
     bool? streaming,
   }) {
     return RemoteChatEntry(
       id: id,
       role: role,
+      seq: seq ?? this.seq,
       text: text ?? this.text,
       reasoning: reasoning ?? this.reasoning,
       tools: tools ?? this.tools,
+      images: images ?? this.images,
+      filePaths: filePaths ?? this.filePaths,
       streaming: streaming ?? this.streaming,
     );
   }
@@ -251,4 +540,87 @@ String remoteWorkspaceBasename(String path) {
   if (trimmed.isEmpty) return path;
   final parts = trimmed.split(RegExp(r'[/\\]'));
   return parts.isEmpty ? trimmed : parts.last;
+}
+
+/// Human-friendly Chinese label for a reasoning effort level.
+String formatRemoteEffortLabel(String effortId, [String? fallback]) => switch (effortId.toLowerCase()) {
+  'off' || 'none' => '关闭',
+  'minimal' => '极简',
+  'low' => '低',
+  'medium' => '中',
+  'high' => '高',
+  'xhigh' => '超高',
+  'max' => '最大',
+  'ultra' => '极致',
+  _ => (fallback != null && fallback.isNotEmpty) ? fallback : effortId,
+};
+
+/// Human-friendly Chinese label for a permission preset.
+String formatRemotePermissionLabel(String? preset) => switch (preset) {
+  'danger-full-access' => '完全权限',
+  'workspace-write' => '工作区读写',
+  _ => '默认权限',
+};
+
+/// Formats byte sizes compactly (e.g. `1.4 KB`, `3.2 MB`).
+String formatRemoteFileSize(int? bytes) {
+  if (bytes == null || bytes < 0) return '';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+}
+
+const Set<String> _imageExtensions = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'};
+const Set<String> _markdownExtensions = {'md', 'markdown', 'mdx'};
+
+bool isRemoteImagePath(String path) {
+  final dot = path.lastIndexOf('.');
+  if (dot < 0 || dot == path.length - 1) return false;
+  return _imageExtensions.contains(path.substring(dot + 1).toLowerCase());
+}
+
+bool isRemoteMarkdownPath(String path) {
+  final dot = path.lastIndexOf('.');
+  if (dot < 0 || dot == path.length - 1) return false;
+  return _markdownExtensions.contains(path.substring(dot + 1).toLowerCase());
+}
+
+final RegExp _fileUriPattern = RegExp(r'file:///([A-Za-z]:/[^\s\)\]\>"\x27#]+|/[^\s\)\]\>"\x27#]+)');
+final RegExp _winPathPattern = RegExp(r'(?<![A-Za-z0-9_])([A-Za-z]:\\[^\s\)\]\>"\x27`,;:]+\.[A-Za-z0-9]{1,8})');
+final RegExp _inlineCodePathPattern = RegExp(
+  r'`([A-Za-z0-9_.\-/\\]+/[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}|[A-Za-z]:[/\\][^\s`]+\.[A-Za-z0-9]{1,8})`',
+);
+
+/// Extracts likely clickable file paths from markdown/message text (ignoring http/https URLs).
+List<String> extractRemoteFilePaths(String text, {int maxPaths = 8}) {
+  if (text.isEmpty) return const [];
+  final found = <String>[];
+  final seen = <String>{};
+
+  void addCandidate(String raw) {
+    if (found.length >= maxPaths) return;
+    var cleaned = raw.trim();
+    // Strip trailing punctuation or :line(:col) suffix.
+    cleaned = cleaned.replaceFirst(RegExp(r':\d+(?::\d+)?$'), '');
+    cleaned = cleaned.replaceAll(RegExp(r'[.,;:]+$'), '');
+    if (cleaned.isEmpty || cleaned.length > 260) return;
+    final lower = cleaned.toLowerCase();
+    if (lower.startsWith('http://') || lower.startsWith('https://') || lower.startsWith('mailto:')) return;
+    if (seen.add(lower)) {
+      found.add(cleaned);
+    }
+  }
+
+  for (final m in _fileUriPattern.allMatches(text)) {
+    final p = Uri.decodeFull(m.group(1) ?? '');
+    addCandidate(p);
+  }
+  for (final m in _winPathPattern.allMatches(text)) {
+    addCandidate(m.group(1) ?? '');
+  }
+  for (final m in _inlineCodePathPattern.allMatches(text)) {
+    addCandidate(m.group(1) ?? '');
+  }
+  return found;
 }

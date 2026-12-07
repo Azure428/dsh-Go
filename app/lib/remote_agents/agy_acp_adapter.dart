@@ -1,5 +1,5 @@
 // [custom:remote-agents]
-// Client adapter for ds-harness-remote's Antigravity ACP domain (`agent.acp.*`).
+// Client adapter for ds-harness-remote's Antigravity / AGY ACP domain (`agent.acp.*`).
 
 import 'dart:async';
 import 'dart:convert';
@@ -8,11 +8,14 @@ import 'dart:typed_data';
 
 import 'package:dsh_remote/dsh_remote.dart';
 
+import 'codex_remote_adapter.dart' show CodexRemoteAdapter;
+import 'remote_agent_history_parser.dart';
 import 'remote_agent_models.dart';
 import 'remote_agent_uuid.dart';
 
 const int _acpTransferChunkBytes = 512 * 1024;
 const int _acpMaxTransferBytes = 288 * 1024 * 1024;
+const int _acpFileBytesWindow = 512 * 1024;
 
 /// Active subscription to an Antigravity ACP session stream.
 class AgyStreamHandle {
@@ -29,7 +32,42 @@ class AgyStreamHandle {
   }
 }
 
-/// Speaks `agent.acp.*` RPCs and stream events for `backend: "antigravity"`.
+/// Paginated history load result for Antigravity ACP.
+class AgyHistoryResult {
+  const AgyHistoryResult({
+    this.entries = const [],
+    this.running = false,
+    this.hasMore = false,
+    this.oldestSeq,
+    this.permissionPreset,
+    this.currentModeId,
+    this.availableModes = const [],
+  });
+
+  final List<RemoteChatEntry> entries;
+  final bool running;
+  final bool hasMore;
+  final int? oldestSeq;
+  final String? permissionPreset;
+  final String? currentModeId;
+  final List<RemoteModeOption> availableModes;
+}
+
+/// Model catalog & current selection returned by `dsh/sessionModels`.
+class AgyModelCatalog {
+  const AgyModelCatalog({
+    this.current,
+    this.models = const [],
+    this.routable = false,
+  });
+
+  final RemoteModelSelection? current;
+  final List<RemoteModelOption> models;
+  final bool routable;
+}
+
+/// Speaks `agent.acp.*` RPCs and stream events for any Antigravity / AGY ACP [backend]
+/// (e.g. `antigravity`, `agy-cli`, `agy-acc2`).
 class AgyAcpAdapter {
   AgyAcpAdapter(this.rpc, {this.backend = 'antigravity', String Function()? uuidGenerator})
     : _uuid = uuidGenerator ?? generateRemoteUuidV4;
@@ -37,6 +75,10 @@ class AgyAcpAdapter {
   final RemoteRpcClient rpc;
   final String backend;
   final String Function() _uuid;
+
+  /// Scoped session ID required by `AcpWorkspaceTools` (`acp:<id>` for `antigravity`,
+  /// `<backend>:<id>` for other ACP backends such as `agy-cli`).
+  String scopedWorkspaceId(String sessionId) => '${backend == 'antigravity' ? 'acp' : backend}:$sessionId';
 
   Future<Object?> call(
     String method,
@@ -116,112 +158,163 @@ class AgyAcpAdapter {
     }
   }
 
-  /// Loads Antigravity workspaces (`dsh/workspaceList`) and conversations across them (`dsh/sessionList`).
+  /// Loads Antigravity workspaces and conversations in 2 parallel RPCs (`dsh/workspaceList` +
+  /// unfiltered `dsh/sessionList`), only falling back to per-workspace listing on legacy hosts.
   Future<({List<RemoteAgentWorkspace> workspaces, List<RemoteAgentConversation> conversations})> loadCatalog() async {
-    final rawWorkspaces = await call('dsh/workspaceList', {'backend': backend});
-    final workspaces = <RemoteAgentWorkspace>[];
+    final workspacesByKey = <String, RemoteAgentWorkspace>{};
+    final conversationsById = <String, RemoteAgentConversation>{};
+    final pinnedIds = <String>{};
+
+    Object? sessionListError;
+    var anySessionListSucceeded = false;
+
+    void absorbSessionResponse(Object? res, {String fallbackCwd = ''}) {
+      anySessionListSucceeded = true;
+      if (res is Map && res['pinnedSessionIds'] is List) {
+        for (final pid in res['pinnedSessionIds'] as List) {
+          if (pid is String && pid.isNotEmpty) pinnedIds.add(pid);
+        }
+      }
+      final items = res is Map ? res['items'] : (res is List ? res : null);
+      if (items is! List) return;
+      for (final raw in items) {
+        if (raw is! Map) continue;
+        final id = _str(raw['conversationId']) ?? _str(raw['sessionId']) ?? _str(raw['id']);
+        if (id == null || id.isEmpty) continue;
+        final title = _str(raw['title'])?.trim();
+        final preview = _str(raw['preview'])?.trim();
+        final itemCwd = _str(raw['cwd']) ?? _str(raw['path']) ?? (fallbackCwd.isNotEmpty ? fallbackCwd : null);
+        final updatedAt = _ts(raw['updatedAt']) > 0 ? _ts(raw['updatedAt']) : _ts(raw['createdAt']);
+
+        if (itemCwd != null && itemCwd.isNotEmpty) {
+          final wKey = _normPath(itemCwd);
+          final prevWs = workspacesByKey[wKey];
+          if (prevWs == null || updatedAt > prevWs.updatedAtMs) {
+            workspacesByKey[wKey] = RemoteAgentWorkspace(
+              path: prevWs?.path ?? itemCwd,
+              name: prevWs?.name ?? remoteWorkspaceBasename(itemCwd),
+              updatedAtMs: max(prevWs?.updatedAtMs ?? 0, updatedAt),
+            );
+          }
+        }
+
+        final existing = conversationsById[id];
+        if (existing != null) {
+          if ((existing.cwd == null || existing.cwd!.isEmpty) && itemCwd != null && itemCwd.isNotEmpty) {
+            conversationsById[id] = existing.copyWith(cwd: itemCwd);
+          }
+          continue;
+        }
+        conversationsById[id] = RemoteAgentConversation(
+          id: id,
+          kind: RemoteAgentKind.antigravity,
+          backendId: backend,
+          title: (title != null && title.isNotEmpty)
+              ? title
+              : (preview != null && preview.isNotEmpty ? preview : 'Antigravity 对话'),
+          cwd: itemCwd,
+          preview: preview,
+          model: _str(raw['model']),
+          status: raw['running'] == true ? 'running' : (_str(raw['status']) ?? 'idle'),
+          updatedAtMs: updatedAt,
+        );
+      }
+    }
+
+    // Fast path: 2 parallel RPCs instead of 1 + 13 sequential/fanout RPCs.
+    final results = await Future.wait<Object?>([
+      call('dsh/workspaceList', {'backend': backend}).catchError((Object _) => null),
+      call('dsh/sessionList', {'path': '', 'backend': backend, 'limit': 100}).catchError((Object e) {
+        sessionListError = e;
+        return null;
+      }),
+    ]);
+
+    final rawWorkspaces = results[0];
     if (rawWorkspaces is List) {
       for (final raw in rawWorkspaces) {
         if (raw is! Map) continue;
         final path = _str(raw['path']) ?? _str(raw['cwd']);
         if (path == null || path.isEmpty) continue;
-        workspaces.add(
-          RemoteAgentWorkspace(
-            path: path,
-            name: _str(raw['title']) ?? _str(raw['name']) ?? remoteWorkspaceBasename(path),
-            updatedAtMs: _ts(raw['updatedAt']),
-          ),
+        final wKey = _normPath(path);
+        workspacesByKey[wKey] = RemoteAgentWorkspace(
+          path: path,
+          name: _str(raw['title']) ?? _str(raw['name']) ?? remoteWorkspaceBasename(path),
+          updatedAtMs: _ts(raw['updatedAt']),
         );
       }
     }
 
-    final conversationsById = <String, RemoteAgentConversation>{};
-    Object? lastError;
-    var anySucceeded = false;
-
-    Future<void> fetchForPath(String path) async {
-      try {
-        final res = await call('dsh/sessionList', {'path': path, 'backend': backend, 'limit': 100});
-        anySucceeded = true;
-        final items = res is Map ? res['items'] : (res is List ? res : null);
-        if (items is List) {
-          for (final raw in items) {
-            if (raw is! Map) continue;
-            final id = _str(raw['conversationId']) ?? _str(raw['sessionId']) ?? _str(raw['id']);
-            if (id == null || id.isEmpty) continue;
-            final title = _str(raw['title'])?.trim();
-            final preview = _str(raw['preview'])?.trim();
-            final itemCwd = _str(raw['cwd']) ?? _str(raw['path']) ?? (path.isNotEmpty ? path : null);
-            final existing = conversationsById[id];
-            if (existing != null) {
-              if ((existing.cwd == null || existing.cwd!.isEmpty) && itemCwd != null && itemCwd.isNotEmpty) {
-                conversationsById[id] = RemoteAgentConversation(
-                  id: existing.id,
-                  kind: existing.kind,
-                  title: existing.title,
-                  cwd: itemCwd,
-                  preview: existing.preview,
-                  model: existing.model,
-                  status: existing.status,
-                  updatedAtMs: existing.updatedAtMs,
-                );
-              }
-              continue;
-            }
-            conversationsById[id] = RemoteAgentConversation(
-              id: id,
-              kind: RemoteAgentKind.antigravity,
-              title: (title != null && title.isNotEmpty)
-                  ? title
-                  : (preview != null && preview.isNotEmpty ? preview : 'Antigravity 对话'),
-              cwd: itemCwd,
-              preview: preview,
-              model: _str(raw['model']),
-              status: raw['running'] == true ? 'running' : (_str(raw['status']) ?? 'idle'),
-              updatedAtMs: _ts(raw['updatedAt']) > 0 ? _ts(raw['updatedAt']) : _ts(raw['createdAt']),
-            );
-          }
-        }
-      } catch (e) {
-        lastError = e;
-      }
+    if (results[1] != null) {
+      absorbSessionResponse(results[1]);
     }
 
-    // Fetch unfiltered catalog (`path: ""`) plus up to the first 12 workspaces so
-    // both native ACP sessions and legacy workspace-scoped sessions are discovered.
-    final targets = workspaces.take(12).toList();
-    await Future.wait([
-      fetchForPath(''),
-      for (final w in targets) fetchForPath(w.path),
-    ]);
-
-    if (!anySucceeded && lastError != null) {
-      throw lastError!;
+    // Legacy fallback: if unfiltered `path: ""` yielded zero conversations while
+    // workspaces exist, query the first 12 workspaces in parallel.
+    if (conversationsById.isEmpty && workspacesByKey.isNotEmpty) {
+      final targets = workspacesByKey.values.take(12).toList();
+      await Future.wait([
+        for (final w in targets)
+          call('dsh/sessionList', {'path': w.path, 'backend': backend, 'limit': 100})
+              .then((res) => absorbSessionResponse(res, fallbackCwd: w.path))
+              .catchError((Object e) {
+                sessionListError = e;
+              }),
+      ]);
     }
 
-    final conversations = conversationsById.values.toList()
-      ..sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
-    workspaces.sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
+    if (!anySessionListSucceeded && sessionListError != null) {
+      throw sessionListError!;
+    }
+
+    final conversations = [
+      for (final conv in conversationsById.values)
+        pinnedIds.contains(conv.id) ? conv.copyWith(pinned: true) : conv,
+    ]..sort((a, b) {
+        if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+        return b.updatedAtMs.compareTo(a.updatedAtMs);
+      });
+    final workspaces = workspacesByKey.values.toList()..sort((a, b) => b.updatedAtMs.compareTo(a.updatedAtMs));
     return (workspaces: workspaces, conversations: conversations);
   }
 
-  /// Loads persisted history for an Antigravity ACP session (`dsh/sessionHistory`).
-  Future<({List<RemoteChatEntry> entries, bool running})> loadHistory(String sessionId) async {
+  /// Loads paginated history for an Antigravity ACP session via 1-RTT direct `agent.acp.call`
+  /// (automatically falling back to UUID chunked transfer only on `RESPONSE_TOO_LARGE`).
+  Future<AgyHistoryResult> loadHistory(
+    String sessionId, {
+    int? beforeSeq,
+    int maxMessages = 30,
+  }) async {
     final result = await call(
       'dsh/sessionHistory',
-      {'sessionId': sessionId, 'backend': backend},
-      useTransfer: true,
-      timeout: const Duration(seconds: 120),
+      {
+        'sessionId': sessionId,
+        'backend': backend,
+        'maxMessages': maxMessages,
+        if (beforeSeq != null) 'beforeSeq': beforeSeq,
+      },
+      useTransfer: false,
+      timeout: const Duration(seconds: 90),
     );
     if (result is! Map) {
-      return (entries: const <RemoteChatEntry>[], running: false);
+      return const AgyHistoryResult();
     }
     final running = result['running'] == true;
     final rawEvents = result['events'];
-    if (rawEvents is! List) {
-      return (entries: const <RemoteChatEntry>[], running: running);
-    }
-    return (entries: projectHistoryEvents(sessionId, rawEvents), running: running);
+    final parsed = rawEvents is List
+        ? projectWrappedHistoryEvents('agy:$sessionId', rawEvents)
+        : const ParsedHistoryPage(entries: []);
+    final oldestSeq = (result['oldestSeq'] as num?)?.toInt() ?? parsed.oldestSeq;
+    final modes = _parseModesPayload(result['modes']);
+    return AgyHistoryResult(
+      entries: parsed.entries,
+      running: running,
+      hasMore: result['hasMore'] == true,
+      oldestSeq: oldestSeq,
+      permissionPreset: _str(result['permissionPreset']),
+      currentModeId: modes.currentModeId,
+      availableModes: modes.availableModes,
+    );
   }
 
   /// Creates a new blank Antigravity session in [cwd] (`session/new`).
@@ -238,9 +331,11 @@ class AgyAcpAdapter {
     return RemoteAgentConversation(
       id: sessionId,
       kind: RemoteAgentKind.antigravity,
+      backendId: backend,
       title: '新 Antigravity 对话',
       cwd: cwd,
       updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+      isBlank: true,
     );
   }
 
@@ -253,10 +348,247 @@ class AgyAcpAdapter {
     });
   }
 
+  /// Fetches available models and current selection (`dsh/sessionModels`).
+  Future<AgyModelCatalog> loadSessionModels(String sessionId) async {
+    final res = await call('dsh/sessionModels', {'sessionId': sessionId, 'backend': backend});
+    if (res is! Map) return const AgyModelCatalog();
+    return parseSessionModels(res);
+  }
+
+  static AgyModelCatalog parseSessionModels(Map res) {
+    final models = <RemoteModelOption>[];
+    final groups = res['groups'];
+    if (groups is List) {
+      for (final g in groups) {
+        if (g is! Map || g['models'] is! List) continue;
+        for (final raw in g['models'] as List) {
+          if (raw is! Map) continue;
+          final id = _str(raw['id']);
+          if (id == null || id.isEmpty) continue;
+          final name = _str(raw['name']) ?? id;
+          final reasoning = raw['reasoning'] is Map ? (raw['reasoning'] as Map) : null;
+          final efforts = <RemoteEffortOption>[];
+          if (reasoning?['efforts'] is List) {
+            for (final e in reasoning!['efforts'] as List) {
+              if (e is Map) {
+                final eid = _str(e['id']);
+                if (eid == null || eid.isEmpty) continue;
+                efforts.add(
+                  RemoteEffortOption(
+                    id: eid,
+                    label: formatRemoteEffortLabel(eid, _str(e['name'])),
+                  ),
+                );
+              }
+            }
+          }
+          models.add(
+            RemoteModelOption(
+              id: id,
+              name: name,
+              description: _str(raw['description']),
+              efforts: efforts,
+              defaultEffort: _str(reasoning?['defaultEffort']),
+            ),
+          );
+        }
+      }
+    }
+
+    RemoteModelSelection? current;
+    final cur = res['current'];
+    if (cur is Map) {
+      final curModel = _str(cur['model']);
+      if (curModel != null && curModel.isNotEmpty) {
+        String? curName;
+        for (final m in models) {
+          if (m.id == curModel) {
+            curName = m.name;
+            break;
+          }
+        }
+        current = RemoteModelSelection(
+          modelId: curModel,
+          modelName: curName ?? curModel,
+          reasoningEffort: _str(cur['reasoningEffort']),
+        );
+      }
+    }
+
+    return AgyModelCatalog(
+      current: current,
+      models: models,
+      routable: res['routable'] == true || models.isNotEmpty,
+    );
+  }
+
+  /// Selects a model and/or reasoning effort (`dsh/selectModel`).
+  /// Enforces `ds-harness-remote`'s ACP 2-step rule: when changing to a DIFFERENT
+  /// model ID, select the model first (without `reasoningEffort`), then optionally
+  /// apply `reasoningEffort` in a second call.
+  Future<RemoteModelSelection?> selectModel(
+    String sessionId, {
+    required String modelId,
+    String? currentModelId,
+    String? reasoningEffort,
+  }) async {
+    final modelChanged = currentModelId == null || modelId != currentModelId;
+    Object? lastRes;
+    if (modelChanged) {
+      lastRes = await call('dsh/selectModel', {
+        'sessionId': sessionId,
+        'backend': backend,
+        'model': modelId,
+      });
+      if (reasoningEffort != null && reasoningEffort.isNotEmpty) {
+        try {
+          lastRes = await call('dsh/selectModel', {
+            'sessionId': sessionId,
+            'backend': backend,
+            'model': modelId,
+            'reasoningEffort': reasoningEffort,
+          });
+        } on RemoteRpcException {
+          // Some models don't support the previously chosen effort; keep the model change.
+        }
+      }
+    } else {
+      lastRes = await call('dsh/selectModel', {
+        'sessionId': sessionId,
+        'backend': backend,
+        'model': modelId,
+        if (reasoningEffort != null && reasoningEffort.isNotEmpty) 'reasoningEffort': reasoningEffort,
+      });
+    }
+    if (lastRes is Map && lastRes['selected'] is Map) {
+      final sel = lastRes['selected'] as Map;
+      final id = _str(sel['model']) ?? modelId;
+      return RemoteModelSelection(
+        modelId: id,
+        reasoningEffort: _str(sel['reasoningEffort']),
+      );
+    }
+    return RemoteModelSelection(modelId: modelId, reasoningEffort: reasoningEffort);
+  }
+
+  /// Fetches available ACP operating modes (`dsh/sessionModes`).
+  Future<({String? currentModeId, List<RemoteModeOption> availableModes})> loadSessionModes(String sessionId) async {
+    final res = await call('dsh/sessionModes', {'sessionId': sessionId, 'backend': backend});
+    return _parseModesPayload(res);
+  }
+
+  /// Changes the ACP operating mode (`session/set_mode`).
+  Future<void> setMode(String sessionId, String modeId) async {
+    await call('session/set_mode', {'sessionId': sessionId, 'backend': backend, 'modeId': modeId});
+  }
+
+  /// Sets the permission preset (`workspace-write` | `danger-full-access`) (`dsh/selectPermission`).
+  Future<void> selectPermission(String sessionId, String preset) async {
+    await call('dsh/selectPermission', {'sessionId': sessionId, 'backend': backend, 'preset': preset});
+  }
+
+  /// Renames an Antigravity session (`dsh/sessionRename`).
+  Future<void> renameSession(String sessionId, String title) async {
+    await call('dsh/sessionRename', {'backend': backend, 'sessionId': sessionId, 'title': title.trim()});
+  }
+
+  /// Pins or unpins an Antigravity session (`dsh/sessionPin` / `dsh/sessionUnpin`).
+  Future<void> setSessionPinned(String sessionId, {required bool pinned}) async {
+    await call(pinned ? 'dsh/sessionPin' : 'dsh/sessionUnpin', {'backend': backend, 'sessionId': sessionId});
+  }
+
+  /// Lists workspace files via `dsh/toolCall` (`workspaceFiles/list`).
+  Future<({String path, List<RemoteFileEntry> entries, bool truncated})> listWorkspaceFiles(
+    String sessionId, {
+    String path = '.',
+  }) async {
+    final wire = path.isEmpty ? '.' : path;
+    final res = await call('dsh/toolCall', {
+      'sessionId': sessionId,
+      'backend': backend,
+      'endpoint': 'workspaceFiles/list',
+      'args': {'workspaceFileScopeId': scopedWorkspaceId(sessionId), 'path': wire},
+    });
+    final unwrapped = CodexRemoteAdapter.unwrapWorkspaceToolResponse(res);
+    return CodexRemoteAdapter.parseWorkspaceListing(unwrapped, fallbackPath: wire == '.' ? '' : wire);
+  }
+
+  /// Reads UTF-8 text from an Antigravity workspace file via `dsh/toolCall` (`workspaceFiles/read`).
+  Future<RemoteFileContent> readWorkspaceFileText(
+    String sessionId,
+    String path, {
+    int offset = 0,
+    int limit = 200000,
+  }) async {
+    final res = await call('dsh/toolCall', {
+      'sessionId': sessionId,
+      'backend': backend,
+      'endpoint': 'workspaceFiles/read',
+      'args': {
+        'workspaceFileScopeId': scopedWorkspaceId(sessionId),
+        'path': path,
+        'range': {'offset': offset, 'limit': limit},
+      },
+    });
+    final unwrapped = CodexRemoteAdapter.unwrapWorkspaceToolResponse(res);
+    return CodexRemoteAdapter.parseWorkspaceText(unwrapped, fallbackPath: path, offset: offset);
+  }
+
+  /// Reads raw bytes from an Antigravity workspace file via `dsh/toolCall` (`workspaceFiles/readBytes`).
+  Future<RemoteFileContent> readWorkspaceFileBytes(
+    String sessionId,
+    String path, {
+    int maxBytes = 6 * 1024 * 1024,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    var offset = 0;
+    var absolutePath = path;
+    var version = '';
+    int? totalBytes;
+    var eof = false;
+
+    while (!eof && offset < maxBytes) {
+      final length = min(_acpFileBytesWindow, maxBytes - offset);
+      final res = await call('dsh/toolCall', {
+        'sessionId': sessionId,
+        'backend': backend,
+        'endpoint': 'workspaceFiles/readBytes',
+        'args': {
+          'workspaceFileScopeId': scopedWorkspaceId(sessionId),
+          'path': path,
+          'options': {
+            'range': {'offset': offset, 'length': length},
+          },
+        },
+      });
+      final unwrapped = CodexRemoteAdapter.unwrapWorkspaceToolResponse(res);
+      final map = unwrapped is Map ? unwrapped : const <Object?, Object?>{};
+      absolutePath = _str(map['absolutePath']) ?? absolutePath;
+      version = _str(map['version']) ?? version;
+      totalBytes = (map['bytes'] as num?)?.toInt() ?? totalBytes;
+      final b64 = _str(map['data']);
+      if (b64 != null && b64.isNotEmpty) {
+        final chunk = base64Decode(b64);
+        builder.add(chunk);
+        offset += chunk.length;
+        if (chunk.isEmpty) break;
+      } else {
+        break;
+      }
+      eof = map['eof'] == true;
+    }
+
+    return RemoteFileContent(
+      absolutePath: absolutePath,
+      bytes: builder.takeBytes(),
+      version: version,
+      offset: 0,
+      eof: eof,
+      totalBytes: totalBytes,
+    );
+  }
+
   /// Sends a text prompt to an Antigravity session (`session/prompt`).
-  /// Note: `ds-harness-remote` automatically runs `session/load` before prompting
-  /// and returns immediately with `{ accepted: true, stopReason: "in_progress", turnId }`
-  /// while streaming live `agent.acp.frame` updates until `prompt_completed` / `prompt_failed`.
   Future<({bool inProgress, String? turnId, String? stopReason})> sendPrompt(
     String sessionId,
     String text,
@@ -369,121 +701,23 @@ class AgyAcpAdapter {
   }
 
   /// Projects `dsh/sessionHistory` events emitted by `ds-harness-remote`'s ACP history builder.
-  /// Handles both wrapped `{ type: "event", event: { type, seq, time, data } }` (standard
-  /// host format from `AcpHistoryAccumulator` and `hydrateTranscriptRecords`) and unwrapped events.
   static List<RemoteChatEntry> projectHistoryEvents(String sessionId, List rawEvents) {
-    final entries = <RemoteChatEntry>[];
-    final toolIndexByCallId = <String, ({int entryIdx, int toolIdx})>{};
-
-    int ensureAssistantEntry(String idHint) {
-      if (entries.isNotEmpty && entries.last.role == RemoteMessageRole.assistant) {
-        return entries.length - 1;
-      }
-      entries.add(RemoteChatEntry(id: 'agy:$sessionId:a:$idHint', role: RemoteMessageRole.assistant));
-      return entries.length - 1;
-    }
-
-    for (var i = 0; i < rawEvents.length; i++) {
-      final raw = rawEvents[i];
-      if (raw is! Map) continue;
-      // Unwrap `{ type: "event", event: { type, seq, time, data } }`.
-      final ev = raw['event'] is Map ? (raw['event'] as Map) : raw;
-      final type = _str(ev['type']) ?? '';
-      final payload = ev['data'] is Map ? (ev['data'] as Map) : ev;
-
-      if (type == 'message' || type == 'user/message' || type == 'assistant/message') {
-        final msg = payload['message'] is Map ? (payload['message'] as Map) : payload;
-        final role = _str(msg['role']) ?? (type.startsWith('user') ? 'user' : 'assistant');
-        final content = msg['content'];
-        final extracted = _extractContentParts(content);
-        if (role == 'user') {
-          if (extracted.text.isNotEmpty) {
-            entries.add(
-              RemoteChatEntry(
-                id: 'agy:$sessionId:u:${_str(msg['id']) ?? i}',
-                role: RemoteMessageRole.user,
-                text: extracted.text,
-              ),
-            );
-          }
-        } else {
-          if (extracted.text.isNotEmpty || extracted.reasoning.isNotEmpty) {
-            final idx = ensureAssistantEntry('${_str(msg['id']) ?? i}');
-            final cur = entries[idx];
-            entries[idx] = cur.copyWith(
-              text: _joinBlocks(cur.text, extracted.text),
-              reasoning: _joinBlocks(cur.reasoning, extracted.reasoning),
-            );
-          }
-        }
-      } else if (type == 'tool/call') {
-        final callId = _str(payload['callId']) ?? _str(payload['toolCallId']) ?? 'tool-$i';
-        final name = _str(payload['name']) ?? _str(payload['toolName']) ?? '工具调用';
-        final args = _str(payload['arguments']);
-        final rawStatus = _str(payload['status']);
-        final status = rawStatus == 'failed' ? 'failed' : 'completed';
-        final idx = ensureAssistantEntry('t$i');
-        final cur = entries[idx];
-        final tools = [...cur.tools, RemoteToolStep(id: callId, name: name, inputSummary: args, status: status)];
-        entries[idx] = cur.copyWith(tools: tools);
-        toolIndexByCallId[callId] = (entryIdx: idx, toolIdx: tools.length - 1);
-      } else if (type == 'tool/result') {
-        final msg = payload['message'] is Map ? (payload['message'] as Map) : payload;
-        final content = msg['content'];
-        if (content is List) {
-          for (final block in content) {
-            if (block is! Map) continue;
-            final callId = _str(block['toolCallId']) ?? _str(payload['callId']);
-            final loc = callId == null ? null : toolIndexByCallId[callId];
-            if (loc == null) continue;
-            final outText = _extractContentParts(block['content']).text;
-            final isErr = block['isError'] == true;
-            final cur = entries[loc.entryIdx];
-            final updatedTools = [...cur.tools];
-            updatedTools[loc.toolIdx] = updatedTools[loc.toolIdx].copyWith(
-              output: outText.isNotEmpty ? outText : updatedTools[loc.toolIdx].output,
-              status: isErr ? 'failed' : 'completed',
-            );
-            entries[loc.entryIdx] = cur.copyWith(tools: updatedTools);
-          }
-        }
-      } else if (type == 'error' || type == 'turn/error') {
-        final msg = _str(payload['message']) ?? _str(payload['error']) ?? '执行出错';
-        entries.add(RemoteChatEntry(id: 'agy:$sessionId:err:$i', role: RemoteMessageRole.error, text: msg));
-      }
-    }
-    return entries;
+    return projectWrappedHistoryEvents('agy:$sessionId', rawEvents).entries;
   }
 
-  static ({String text, String reasoning}) _extractContentParts(Object? content) {
-    if (content is String) return (text: content, reasoning: '');
-    if (content is! List) return (text: '', reasoning: '');
-    final textBuf = StringBuffer();
-    final reasonBuf = StringBuffer();
-    for (final item in content) {
-      if (item is String) {
-        if (textBuf.isNotEmpty) textBuf.writeln();
-        textBuf.write(item);
-      } else if (item is Map) {
-        final t = _str(item['type']);
-        final txt = _str(item['text']);
-        if (txt == null || txt.isEmpty) continue;
-        if (t == 'reasoning' || t == 'thinking') {
-          if (reasonBuf.isNotEmpty) reasonBuf.writeln();
-          reasonBuf.write(txt);
-        } else if (t == 'text' || t == null) {
-          if (textBuf.isNotEmpty) textBuf.writeln();
-          textBuf.write(txt);
-        }
+  static ({String? currentModeId, List<RemoteModeOption> availableModes}) _parseModesPayload(Object? raw) {
+    if (raw is! Map) return (currentModeId: null, availableModes: const []);
+    final modes = <RemoteModeOption>[];
+    final list = raw['availableModes'];
+    if (list is List) {
+      for (final m in list) {
+        if (m is! Map) continue;
+        final id = _str(m['id']);
+        if (id == null || id.isEmpty) continue;
+        modes.add(RemoteModeOption(id: id, name: _str(m['name']) ?? id, description: _str(m['description'])));
       }
     }
-    return (text: textBuf.toString().trim(), reasoning: reasonBuf.toString().trim());
-  }
-
-  static String _joinBlocks(String a, String b) {
-    if (a.isEmpty) return b;
-    if (b.isEmpty) return a;
-    return '$a\n\n$b';
+    return (currentModeId: _str(raw['currentModeId']), availableModes: modes);
   }
 
   static String? _str(Object? v) => v is String ? v : null;
@@ -499,4 +733,6 @@ class AgyAcpAdapter {
     }
     return 0;
   }
+
+  static String _normPath(String p) => p.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '').toLowerCase();
 }
