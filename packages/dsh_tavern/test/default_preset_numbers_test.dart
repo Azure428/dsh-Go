@@ -7,6 +7,70 @@ import 'package:test/test.dart';
 import 'p2_script_test_support.dart';
 
 void main() {
+  for (final withSiblings in [false, true]) {
+    test(
+      'a native export carrier survives a numeric edit to replaced working fields (siblings: $withSiblings)',
+      () async {
+        final h = await ScriptFixture.open();
+        final imported = (await h.engine.importPreset(
+          jsonEncode({
+            'format': 'dsh-preset-enhance',
+            'version': 1,
+            'metadata': {'name': 'Story'},
+            'outerNote': 'keep package',
+            'preset': {
+              'format': 'sillytavern',
+              'wrapperNote': 'keep wrapper',
+              'data': {
+                'main_prompt': 'library',
+                'removeField': true,
+                'extensions': {
+                  'removeExtension': true,
+                  'dshgo': {'removeSetting': true},
+                },
+              },
+            },
+          }),
+        )).preset;
+        final native = (await h.engine.importPreset(await h.engine.exportPreset(imported.id))).preset;
+        final carrier = scriptMap(scriptMap(native.raw['extensions'])['dshgo'])['presetEnvelope'];
+        expect(carrier, isA<Map>());
+        await h.engine.setDefaultPreset(native.id);
+        h.bridge.attachHost(ScriptHost());
+        final ctx = await h.bridge.openContext(const TavernScriptContextSpec(instanceId: 'native-working'));
+        const current = TavernScriptPresetRef.current();
+        final before = await h.bridge.readPreset(ctx.id, current);
+        await h.bridge.replacePreset(ctx.id, current, {
+          'main_prompt': 'working',
+          if (withSiblings)
+            'extensions': {
+              'extensionNote': 11,
+              'dshgo': {'workingNote': 'new'},
+            },
+        }, expectedVersion: before.version);
+        await h.engine.updateDefaultPresetNumbers({'temperature': 0.7});
+        await h.close();
+        await h.openEngine();
+        final selected = (await h.engine.presetSelection()).defaultPresetId!;
+        expect(selected, isNot(native.id));
+        final copy = (await h.engine.preset(selected))!;
+        expect(copy.raw, {
+          'main_prompt': 'working',
+          'temperature': 0.7,
+          'extensions': {
+            if (withSiblings) 'extensionNote': 11,
+            'dshgo': {'presetEnvelope': carrier, if (withSiblings) 'workingNote': 'new'},
+          },
+        });
+        expect((await h.engine.preset(native.id))!.raw, native.raw);
+        final roundTrip = (await h.engine.importPreset(await h.engine.exportPreset(selected))).preset;
+        expect(roundTrip.raw, copy.raw);
+        expect(roundTrip.envelope!['outerNote'], 'keep package');
+        expect(scriptMap(roundTrip.envelope!['preset'])['wrapperNote'], 'keep wrapper');
+      },
+    );
+  }
+
   test('numeric saves keep the whole selected working preset and preserve an explicitly bound original', () async {
     final h = await ScriptFixture.open();
     final original = (await h.engine.importPreset(

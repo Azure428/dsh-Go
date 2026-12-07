@@ -1986,10 +1986,24 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
     throw ArgumentError.value(identifier, 'identifier', 'Unknown prompt');
   }
 
-  void _guardPresetCarrier(Map<String, Object?> previous, Map<String, Object?> next) {
-    final before = _map(_map(previous['extensions'])['dshgo']);
-    final after = _map(_map(next['extensions'])['dshgo']);
+  void _guardPresetCarrier(Map<String, Object?> previous, Map<String, Object?> next, {bool inheritMissing = false}) {
     const key = 'presetEnvelope';
+    final before = _readMap(_readMap(previous['extensions'])['dshgo']);
+    final extensions = next['extensions'];
+    final namespace = _readMap(extensions)['dshgo'];
+    final after = _readMap(namespace);
+    if (inheritMissing &&
+        before.containsKey(key) &&
+        !after.containsKey(key) &&
+        (extensions == null || extensions is Map<String, Object?>) &&
+        (namespace == null || namespace is Map<String, Object?>)) {
+      // A full working replacement can omit the library-owned carrier and delete its editable siblings.
+      next['extensions'] = {
+        ..._readMap(extensions),
+        'dshgo': {...after, key: before[key]},
+      };
+      return;
+    }
     if (before.containsKey(key) != after.containsKey(key) || !_presetJsonEquals(before[key], after[key])) {
       throw ArgumentError(
         'extensions.dshgo.presetEnvelope is an export-owned carrier; edit the preset fields instead.',
@@ -2287,7 +2301,7 @@ class TavernEngine implements Tavern, TavernSPresetLogApi, TavernSPresetPageLife
       // An inherited global/default record is never the chat scope's base.
       final selected = scopePresetId == null ? null : _store.preset(scopePresetId);
       final raw = _merge(presetBase ?? selected?.raw ?? _map(previous['preset']), value);
-      if (selected?.envelope != null) _guardPresetCarrier(selected!.raw, raw);
+      if (selected?.envelope != null) _guardPresetCarrier(selected!.raw, raw, inheritMissing: presetBase != null);
       result['preset'] = raw;
     } else {
       result['preset'] = value;
