@@ -1,6 +1,9 @@
-# Standalone cloud APK build workflow for the custom fork (zero edits to upstream workflows).
-# Runs on GitHub-hosted ubuntu-24.04 and builds a side-by-side arm64 APK ("DSH Go 测试")
-# that coexists with the official DSH Go installation.
+# Standalone cloud verification & APK build workflow for the custom fork
+# (zero edits to upstream workflows).
+#
+# - Every push to `feat/**` runs ONLY the fast `verify` job (~2 min: analyze + unit tests).
+# - The slow arm64 APK build (~19 min) runs ONLY when explicitly triggered by pushing an
+#   `apk-*` tag (e.g. `git tag apk-v3 && git push origin apk-v3`) or via workflow_dispatch.
 name: Build Custom APK
 
 on:
@@ -17,6 +20,8 @@ on:
   push:
     branches:
       - 'feat/**'
+    tags:
+      - 'apk-*'
 
 permissions:
   contents: read
@@ -35,8 +40,37 @@ env:
   GRADLE_OPTS: -Xmx3072m -XX:MaxMetaspaceSize=768m -Dorg.gradle.daemon=false
 
 jobs:
+  verify:
+    name: Fast Verify (analyze + protocol tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get --enforce-lockfile
+
+      - name: Run Flutter analyze
+        working-directory: app
+        run: flutter analyze --no-pub
+
+      - name: Run remote_agents protocol unit tests
+        working-directory: app
+        run: flutter test test/remote_agents/remote_agents_protocol_test.dart
+
   build-apk:
     name: Build arm64 APK (ubuntu-24.04)
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/apk-')
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -107,10 +141,6 @@ jobs:
         run: |
           flutter pub get --enforce-lockfile
           printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
-
-      - name: Run Flutter analyze
-        working-directory: app
-        run: flutter analyze --no-pub
 
       - name: Materialize optional signing key
         env:

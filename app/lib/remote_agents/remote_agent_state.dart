@@ -35,6 +35,14 @@ final remoteAgentHostSessionProvider = StreamProvider<RemoteHostSession?>((ref) 
   });
 });
 
+/// Active [RemoteRpcClient] for the connected ds-harness-remote host, else null.
+final remoteAgentRpcProvider = Provider<RemoteRpcClient?>((ref) {
+  final carrier = ref.watch(remoteAgentCarrierProvider);
+  final session = ref.watch(remoteAgentHostSessionProvider).value ?? carrier?.session;
+  if (session == null || session.isClosed) return null;
+  return session.rpc;
+});
+
 /// Capabilities (Codex / Antigravity) advertised by the current remote host.
 final remoteAgentCapabilitiesProvider = Provider<RemoteAgentCapabilities>((ref) {
   final carrier = ref.watch(remoteAgentCarrierProvider);
@@ -287,12 +295,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     return const RemoteAgentChatState();
   }
 
-  RemoteRpcClient? _rpc() {
-    final carrier = ref.read(remoteAgentCarrierProvider);
-    final session = ref.read(remoteAgentHostSessionProvider).value ?? carrier?.session;
-    if (session == null || session.isClosed) return null;
-    return session.rpc;
-  }
+  RemoteRpcClient? _rpc() => ref.read(remoteAgentRpcProvider);
 
   Future<void> _closeStreams() async {
     final c = _codexStream;
@@ -330,7 +333,8 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           conversation: updatedConv,
           entries: history.entries,
           loading: false,
-          streaming: updatedConv.isRunning,
+          streaming: updatedConv.isRunning || history.activeTurnId != null,
+          activeTurnId: history.activeTurnId,
         );
         _codexStream = await adapter.subscribe(
           conv.id,
@@ -381,7 +385,6 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
 
     var conv = state.conversation;
-    final backend = ref.read(remoteAgentBackendProvider);
     if (conv == null) {
       // Auto-create a conversation in the selected or first available workspace.
       final catalog = ref.read(remoteAgentCatalogProvider);
@@ -414,17 +417,24 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     );
 
     try {
-      if (backend == RemoteAgentKind.codex || conv.kind == RemoteAgentKind.codex) {
-        final turnId = await CodexRemoteAdapter(rpc).sendPrompt(conv.id, text, model: conv.model);
+      if (conv.kind == RemoteAgentKind.codex) {
+        final turnId = await CodexRemoteAdapter(rpc).sendPrompt(conv.id, text);
         if (!ref.mounted) return;
         if (turnId != null) {
           state = state.copyWith(activeTurnId: turnId);
         }
-      } else if (backend == RemoteAgentKind.antigravity || conv.kind == RemoteAgentKind.antigravity) {
-        await AgyAcpAdapter(rpc).sendPrompt(conv.id, text, cwd: conv.cwd);
+      } else if (conv.kind == RemoteAgentKind.antigravity) {
+        final res = await AgyAcpAdapter(rpc).sendPrompt(conv.id, text);
         if (!ref.mounted) return;
-        // Antigravity prompt resolves when the turn finishes if stream didn't already mark it done.
-        _finishStreaming();
+        if (res.turnId != null) {
+          state = state.copyWith(activeTurnId: res.turnId);
+        }
+        // `session/prompt` returns `{ accepted: true, stopReason: "in_progress" }`
+        // immediately while streaming chunks over `agent.acp.frame`; only finish now
+        // if the host reported a terminal non-in-progress outcome.
+        if (!res.inProgress) {
+          _finishStreaming();
+        }
       }
       final updated = conv.copyWith(updatedAtMs: DateTime.now().millisecondsSinceEpoch);
       ref.read(remoteAgentCatalogProvider.notifier).upsertConversation(updated);
@@ -508,12 +518,30 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       if (item is! Map) return;
       final type = item['type'] as String? ?? '';
       final itemId = item['id'] as String? ?? 'tool-${DateTime.now().microsecondsSinceEpoch}';
-      if (type == 'agentMessage' && method == 'item/completed') {
-        final fullText = _extractAnyText(item);
-        if (fullText.isNotEmpty) {
-          _updateStreamingAssistant((cur) => cur.copyWith(text: fullText));
+      if (type == 'agentMessage') {
+        if (method == 'item/started') {
+          // Separate consecutive agentMessage blocks within a single multi-step turn.
+          _updateStreamingAssistant(
+            (cur) => cur.text.isNotEmpty && !cur.text.endsWith('\n\n')
+                ? cur.copyWith(text: '${cur.text}\n\n', streaming: true)
+                : cur,
+          );
+          return;
         }
-        return;
+        if (method == 'item/completed') {
+          final fullText = _extractAnyText(item);
+          if (fullText.isNotEmpty) {
+            _updateStreamingAssistant((cur) {
+              // Avoid overwriting earlier paragraphs in multi-item turns.
+              if (cur.text.isEmpty || fullText.startsWith(cur.text)) {
+                return cur.copyWith(text: fullText);
+              }
+              if (cur.text.endsWith(fullText)) return cur;
+              return cur.copyWith(text: '${cur.text}\n\n$fullText');
+            });
+          }
+          return;
+        }
       }
       if (type == 'commandExecution' || type == 'fileChange' || type.contains('Tool') || type.contains('tool')) {
         final name = type == 'commandExecution'
@@ -635,7 +663,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
-    if (kind == 'agent_thought_chunk') {
+    if (kind == 'agent_thought_chunk' || kind == 'agent_thought') {
       final text = _extractAcpUpdateText(update);
       if (text.isEmpty) return;
       _updateStreamingAssistant((cur) => cur.copyWith(reasoning: '${cur.reasoning}$text', streaming: true));
@@ -655,15 +683,38 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       if (termOut != null && termOut.isNotEmpty) {
         _appendToolOutput(callId, termOut, fallbackName: name);
       } else {
-        final outStr = rawOut is String ? rawOut : rawOut?.toString();
+        final contentText = _extractAcpToolContent(update['content']);
+        final outStr = contentText.isNotEmpty
+            ? contentText
+            : (rawOut is String ? rawOut : rawOut?.toString());
         _upsertToolStep(callId, name: name, output: outStr, status: status);
       }
       return;
     }
 
     if (kind == 'prompt_completed' || kind == 'prompt_failed') {
+      // If streaming was lossy, replay missed catchUp frames before closing the turn.
+      final catchUp = update['catchUp'];
+      if (catchUp is List && catchUp.isNotEmpty) {
+        final hasStreamedContent =
+            state.entries.isNotEmpty &&
+            state.entries.last.streaming &&
+            (state.entries.last.text.isNotEmpty ||
+                state.entries.last.reasoning.isNotEmpty ||
+                state.entries.last.tools.isNotEmpty);
+        if (!hasStreamedContent) {
+          for (final item in catchUp) {
+            if (item is Map) {
+              _handleAgyFrame(<String, Object?>{'frame': Map<String, Object?>.from(item)});
+            }
+          }
+        }
+      }
       if (kind == 'prompt_failed') {
-        final msg = (update['error'] as String?) ?? (update['message'] as String?) ?? 'Antigravity 执行失败';
+        final msg = (update['error'] as String?) ??
+            (update['message'] as String?) ??
+            (update['code'] as String?) ??
+            'Antigravity 执行失败';
         state = state.copyWith(error: msg);
       }
       _finishStreaming();
@@ -759,6 +810,24 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     if (content is String) return content;
     if (update['text'] is String) return update['text'] as String;
     if (update['delta'] is String) return update['delta'] as String;
+    return '';
+  }
+
+  static String _extractAcpToolContent(Object? content) {
+    if (content is String) return content;
+    if (content is Map) {
+      if (content['text'] is String) return content['text'] as String;
+      final inner = content['content'];
+      if (inner is Map && inner['text'] is String) return inner['text'] as String;
+    }
+    if (content is List) {
+      final parts = <String>[];
+      for (final item in content) {
+        final txt = _extractAcpToolContent(item);
+        if (txt.isNotEmpty) parts.add(txt);
+      }
+      return parts.join('\n');
+    }
     return '';
   }
 

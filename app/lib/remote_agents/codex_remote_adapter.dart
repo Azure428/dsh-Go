@@ -9,15 +9,10 @@ import 'dart:typed_data';
 import 'package:dsh_remote/dsh_remote.dart';
 
 import 'remote_agent_models.dart';
+import 'remote_agent_uuid.dart';
 
 const int _codexTransferChunkBytes = 512 * 1024;
-const int _codexMaxTransferBytes = 64 * 1024 * 1024;
-
-String _randomId(String prefix) {
-  final rng = Random.secure();
-  final hex = List<String>.generate(16, (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
-  return '$prefix-$hex';
-}
+const int _codexMaxTransferBytes = 288 * 1024 * 1024;
 
 /// Active subscription to a Codex thread's live frame stream.
 class CodexStreamHandle {
@@ -36,9 +31,11 @@ class CodexStreamHandle {
 
 /// Speaks `codex.app.*` RPCs and stream events over an authenticated [RemoteRpcClient].
 class CodexRemoteAdapter {
-  CodexRemoteAdapter(this.rpc);
+  CodexRemoteAdapter(this.rpc, {String Function()? uuidGenerator})
+    : _uuid = uuidGenerator ?? generateRemoteUuidV4;
 
   final RemoteRpcClient rpc;
+  final String Function() _uuid;
 
   Future<Object?> call(
     String method,
@@ -62,7 +59,8 @@ class CodexRemoteAdapter {
     if (encoded.isEmpty || encoded.length > _codexMaxTransferBytes) {
       throw const RemoteRpcException('INVALID_MESSAGE', 'Codex request exceeds transfer limit.', isLocal: true);
     }
-    final transferId = _randomId('codex-tx');
+    // ds-harness-remote validates `transferId` with `z.string().uuid()`.
+    final transferId = _uuid();
     final totalChunks = (encoded.length + _codexTransferChunkBytes - 1) ~/ _codexTransferChunkBytes;
     var opened = false;
     try {
@@ -121,16 +119,17 @@ class CodexRemoteAdapter {
   Future<({List<RemoteAgentWorkspace> workspaces, List<RemoteAgentConversation> conversations})> loadCatalog() async {
     final workspacesByKey = <String, RemoteAgentWorkspace>{};
 
-    // 1. Explicit projects if advertised by Codex App Server.
+    // 1. Explicit projects if advertised by Codex App Server (`sanitizeProject`
+    //    returns `{ id, name, roots: [{ path }], position, createdAt, updatedAt }`).
     try {
       final projRes = await call('project/list', const {});
       final rawList = projRes is Map
-          ? (projRes['projects'] ?? projRes['data'] ?? projRes['items'])
+          ? (projRes['data'] ?? projRes['projects'] ?? projRes['items'])
           : (projRes is List ? projRes : null);
       if (rawList is List) {
         for (final item in rawList) {
           if (item is! Map) continue;
-          final path = _str(item['path']) ?? _str(item['cwd']) ?? _str(item['root']);
+          final path = _extractProjectPath(item);
           if (path == null || path.isEmpty) continue;
           final key = _normPath(path);
           workspacesByKey[key] = RemoteAgentWorkspace(
@@ -151,7 +150,7 @@ class CodexRemoteAdapter {
     if (rawThreads is List) {
       for (final raw in rawThreads) {
         if (raw is! Map) continue;
-        final conv = _parseThread(raw);
+        final conv = parseThread(raw);
         if (conv == null) continue;
         conversations.add(conv);
         final cwd = conv.cwd;
@@ -181,7 +180,9 @@ class CodexRemoteAdapter {
   }
 
   /// Loads full message history for a Codex thread (`thread/read`).
-  Future<({RemoteAgentConversation? conversation, List<RemoteChatEntry> entries})> loadHistory(String threadId) async {
+  Future<({RemoteAgentConversation? conversation, List<RemoteChatEntry> entries, String? activeTurnId})> loadHistory(
+    String threadId,
+  ) async {
     final Object? result;
     try {
       result = await call(
@@ -192,54 +193,60 @@ class CodexRemoteAdapter {
     } on RemoteRpcException catch (e) {
       // Freshly created blank threads are not persisted on disk yet; treat as empty history.
       if (e.code == 'CODEX_UPSTREAM_ERROR' || e.code == 'CODEX_THREAD_UNMATERIALIZED') {
-        return (conversation: null, entries: const <RemoteChatEntry>[]);
+        return (conversation: null, entries: const <RemoteChatEntry>[], activeTurnId: null);
       }
       rethrow;
     }
     if (result is! Map || result['thread'] is! Map) {
-      return (conversation: null, entries: const <RemoteChatEntry>[]);
+      return (conversation: null, entries: const <RemoteChatEntry>[], activeTurnId: null);
     }
-    final thread = result['thread'] as Map;
-    final conv = _parseThread(thread);
+    return parseThreadHistory(threadId, result['thread'] as Map);
+  }
+
+  /// Parses a `thread` payload from `thread/read` into conversation metadata, entries, and active turn ID.
+  static ({RemoteAgentConversation? conversation, List<RemoteChatEntry> entries, String? activeTurnId})
+  parseThreadHistory(String threadId, Map thread) {
+    final conv = parseThread(thread);
     final entries = <RemoteChatEntry>[];
+    String? activeTurnId;
     final turns = thread['turns'];
     if (turns is List) {
       for (final rawTurn in turns) {
         if (rawTurn is! Map) continue;
         final turnId = _str(rawTurn['id']) ?? '${entries.length}';
+        if (_str(rawTurn['status']) == 'inProgress') {
+          activeTurnId = _str(rawTurn['id']);
+        }
         final items = rawTurn['items'];
         if (items is! List) continue;
         _appendTurnItems(entries, threadId, turnId, items);
       }
     }
-    return (conversation: conv, entries: entries);
+    return (conversation: conv, entries: entries, activeTurnId: activeTurnId);
   }
 
   /// Starts a new Codex thread in [cwd].
   Future<RemoteAgentConversation> createThread(String cwd) async {
     final result = await call('thread/start', {'cwd': cwd});
     if (result is Map && result['thread'] is Map) {
-      final parsed = _parseThread(result['thread'] as Map);
+      final parsed = parseThread(result['thread'] as Map);
       if (parsed != null) return parsed;
     }
     throw const RemoteRpcException('INVALID_RESPONSE', 'Codex thread/start returned no thread.', isLocal: true);
   }
 
   /// Resumes a persisted Codex thread into Codex App Server memory before sending a turn.
-  Future<void> resumeThread(String threadId, {String? model}) async {
-    await call('thread/resume', {
-      'threadId': threadId,
-      if (model != null && model.isNotEmpty) 'model': model,
-    });
+  Future<void> resumeThread(String threadId) async {
+    await call('thread/resume', {'threadId': threadId});
   }
 
   /// Sends a text prompt to a Codex thread (`thread/resume` + `turn/start`).
   /// Returns the new turnId if provided.
-  Future<String?> sendPrompt(String threadId, String text, {String? model}) async {
-    // Persisted threads must be resumed before turn/start; the Host plugin
-    // gracefully handles fresh/unmaterialized threads on thread/resume too.
+  Future<String?> sendPrompt(String threadId, String text) async {
+    // Persisted threads (or threads unloaded via thread_unload_delay_secs=0)
+    // must be resumed before turn/start.
     try {
-      await resumeThread(threadId, model: model);
+      await resumeThread(threadId);
     } on RemoteRpcException catch (e) {
       if (e.code != 'CODEX_UPSTREAM_ERROR' && e.code != 'CODEX_THREAD_UNMATERIALIZED') rethrow;
     }
@@ -248,7 +255,6 @@ class CodexRemoteAdapter {
       'input': [
         {'type': 'text', 'text': text},
       ],
-      if (model != null && model.isNotEmpty) 'model': model,
     });
     if (result is Map) {
       final turn = result['turn'];
@@ -259,8 +265,11 @@ class CodexRemoteAdapter {
   }
 
   /// Interrupts an active Codex turn (`turn/interrupt`).
-  Future<void> interrupt(String threadId, {String? turnId}) async {
-    await call('turn/interrupt', {'threadId': threadId, if (turnId != null && turnId.isNotEmpty) 'turnId': turnId});
+  /// Note: `ds-harness-remote` strictly requires a non-empty `turnId`.
+  Future<bool> interrupt(String threadId, {String? turnId}) async {
+    if (turnId == null || turnId.isEmpty) return false;
+    await call('turn/interrupt', {'threadId': threadId, 'turnId': turnId});
+    return true;
   }
 
   /// Responds to a Codex tool/file approval request (`accept` / `decline` / `cancel`).
@@ -277,7 +286,7 @@ class CodexRemoteAdapter {
     required void Function(Map<String, Object?> frame) onFrame,
     void Function(String reason)? onClosed,
   }) async {
-    final streamId = _randomId('codex-sub');
+    final streamId = _uuid();
     var closed = false;
     late final StreamSubscription<RemoteEvent> sub;
 
@@ -329,7 +338,21 @@ class CodexRemoteAdapter {
     );
   }
 
-  static RemoteAgentConversation? _parseThread(Map raw) {
+  static String? _extractProjectPath(Map item) {
+    final roots = item['roots'];
+    if (roots is List && roots.isNotEmpty) {
+      final first = roots.first;
+      if (first is Map) {
+        final p = _str(first['path']);
+        if (p != null && p.isNotEmpty) return p;
+      } else if (first is String && first.isNotEmpty) {
+        return first;
+      }
+    }
+    return _str(item['path']) ?? _str(item['cwd']) ?? _str(item['root']);
+  }
+
+  static RemoteAgentConversation? parseThread(Map raw) {
     final id = _str(raw['id']);
     if (id == null || id.isEmpty) return null;
     final name = _str(raw['name'])?.trim();
@@ -429,6 +452,29 @@ class CodexRemoteAdapter {
             id: itemId,
             name: '文件变更',
             output: summary.isNotEmpty ? summary : _extractItemText(raw),
+            status: _projectStatus(_str(raw['status'])),
+          ),
+        );
+      } else if (type == 'mcpToolCall') {
+        final server = _str(raw['server']);
+        final tool = _str(raw['tool']) ?? _str(raw['toolName']) ?? _str(raw['name']);
+        final label = server != null && tool != null ? 'MCP: $server/$tool' : (tool != null ? 'MCP: $tool' : 'MCP 工具');
+        final result = raw['result'];
+        final out = result is Map ? _extractItemText(result) : _extractItemText(raw);
+        assistantTools.add(
+          RemoteToolStep(
+            id: itemId,
+            name: label,
+            output: out.isNotEmpty ? out : null,
+            status: _projectStatus(_str(raw['status'])),
+          ),
+        );
+      } else if (type == 'imageView') {
+        final path = _str(raw['path']);
+        assistantTools.add(
+          RemoteToolStep(
+            id: itemId,
+            name: path != null && path.isNotEmpty ? '查看图片: ${remoteWorkspaceBasename(path)}' : '查看图片',
             status: _projectStatus(_str(raw['status'])),
           ),
         );
