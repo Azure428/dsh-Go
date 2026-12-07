@@ -415,13 +415,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
 
     try {
       if (backend == RemoteAgentKind.codex || conv.kind == RemoteAgentKind.codex) {
-        final turnId = await CodexRemoteAdapter(rpc).sendPrompt(conv.id, text);
+        final turnId = await CodexRemoteAdapter(rpc).sendPrompt(conv.id, text, model: conv.model);
         if (!ref.mounted) return;
         if (turnId != null) {
           state = state.copyWith(activeTurnId: turnId);
         }
       } else if (backend == RemoteAgentKind.antigravity || conv.kind == RemoteAgentKind.antigravity) {
-        await AgyAcpAdapter(rpc).sendPrompt(conv.id, text);
+        await AgyAcpAdapter(rpc).sendPrompt(conv.id, text, cwd: conv.cwd);
         if (!ref.mounted) return;
         // Antigravity prompt resolves when the turn finishes if stream didn't already mark it done.
         _finishStreaming();

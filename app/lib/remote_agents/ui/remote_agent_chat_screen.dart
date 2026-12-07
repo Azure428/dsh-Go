@@ -305,6 +305,9 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                     decoration: InputDecoration(
                       hintText: '给远程 ${backend.label} 发消息…',
                       border: InputBorder.none,
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
+                      filled: false,
                       isDense: true,
                       contentPadding: const EdgeInsets.symmetric(vertical: 8),
                     ),

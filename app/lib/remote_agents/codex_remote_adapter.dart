@@ -182,11 +182,20 @@ class CodexRemoteAdapter {
 
   /// Loads full message history for a Codex thread (`thread/read`).
   Future<({RemoteAgentConversation? conversation, List<RemoteChatEntry> entries})> loadHistory(String threadId) async {
-    final result = await call(
-      'thread/read',
-      {'threadId': threadId, 'includeTurns': true},
-      useTransfer: true,
-    );
+    final Object? result;
+    try {
+      result = await call(
+        'thread/read',
+        {'threadId': threadId, 'includeTurns': true},
+        useTransfer: true,
+      );
+    } on RemoteRpcException catch (e) {
+      // Freshly created blank threads are not persisted on disk yet; treat as empty history.
+      if (e.code == 'CODEX_UPSTREAM_ERROR' || e.code == 'CODEX_THREAD_UNMATERIALIZED') {
+        return (conversation: null, entries: const <RemoteChatEntry>[]);
+      }
+      rethrow;
+    }
     if (result is! Map || result['thread'] is! Map) {
       return (conversation: null, entries: const <RemoteChatEntry>[]);
     }
@@ -216,13 +225,30 @@ class CodexRemoteAdapter {
     throw const RemoteRpcException('INVALID_RESPONSE', 'Codex thread/start returned no thread.', isLocal: true);
   }
 
-  /// Sends a text prompt to a Codex thread (`turn/start`). Returns the new turnId if provided.
-  Future<String?> sendPrompt(String threadId, String text) async {
+  /// Resumes a persisted Codex thread into Codex App Server memory before sending a turn.
+  Future<void> resumeThread(String threadId, {String? model}) async {
+    await call('thread/resume', {
+      'threadId': threadId,
+      if (model != null && model.isNotEmpty) 'model': model,
+    });
+  }
+
+  /// Sends a text prompt to a Codex thread (`thread/resume` + `turn/start`).
+  /// Returns the new turnId if provided.
+  Future<String?> sendPrompt(String threadId, String text, {String? model}) async {
+    // Persisted threads must be resumed before turn/start; the Host plugin
+    // gracefully handles fresh/unmaterialized threads on thread/resume too.
+    try {
+      await resumeThread(threadId, model: model);
+    } on RemoteRpcException catch (e) {
+      if (e.code != 'CODEX_UPSTREAM_ERROR' && e.code != 'CODEX_THREAD_UNMATERIALIZED') rethrow;
+    }
     final result = await call('turn/start', {
       'threadId': threadId,
       'input': [
         {'type': 'text', 'text': text},
       ],
+      if (model != null && model.isNotEmpty) 'model': model,
     });
     if (result is Map) {
       final turn = result['turn'];

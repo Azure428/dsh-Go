@@ -223,8 +223,22 @@ class AgyAcpAdapter {
     );
   }
 
+  /// Loads an existing Antigravity ACP session into memory before prompting if needed.
+  Future<void> loadSession(String sessionId, {String? cwd}) async {
+    await call('session/load', {
+      'sessionId': sessionId,
+      'backend': backend,
+      if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
+    });
+  }
+
   /// Sends a text prompt to an Antigravity session (`session/prompt`).
-  Future<void> sendPrompt(String sessionId, String text) async {
+  Future<void> sendPrompt(String sessionId, String text, {String? cwd}) async {
+    try {
+      await loadSession(sessionId, cwd: cwd);
+    } on RemoteRpcException {
+      // Ignore if session is already loaded or host auto-loads on session/prompt.
+    }
     await call(
       'session/prompt',
       {
