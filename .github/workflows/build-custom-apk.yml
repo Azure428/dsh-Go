@@ -1,14 +1,27 @@
-# Standalone cloud verification & APK build workflow for the custom fork
-# (zero edits to upstream workflows).
+# Standalone cloud verification & fast APK build workflow for the custom fork
+# (zero edits to upstream workflows or main branch).
 #
-# - Every push to `feat/**` runs ONLY the fast `verify` job (~2 min: analyze + unit tests).
-# - The slow arm64 APK build (~19 min) runs ONLY when explicitly triggered by pushing an
-#   `apk-*` tag (e.g. `git tag apk-v3 && git push origin apk-v3`) or via workflow_dispatch.
+# - Normal push to `feat/**` runs ONLY the fast `verify` job (~2 min: analyze + unit tests).
+# - Fastest cloud release (~5-7 min, 100% same-branch Gradle/Flutter cache hit + persistent
+#   runtime-cache-arm64 Release + direct in-CI GitHub Release publish):
+#     git commit --allow-empty -m "release: [build-apk:apk-v10] [skip-verify]"
+#     git push origin feat/remote-codex-agy
+# - Tag push (`apk-*`) and workflow_dispatch also work and share `runtime-cache-arm64`.
 name: Build Custom APK
 
 on:
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Optional GitHub Release tag to publish directly from CI (e.g. apk-v10)
+        required: false
+        type: string
+        default: ''
+      release_title:
+        description: Optional GitHub Release title
+        required: false
+        type: string
+        default: ''
       build_type:
         description: Build variant (side = coexist next to official DSH Go, release = replace)
         required: false
@@ -17,6 +30,16 @@ on:
         options:
           - side
           - release
+      skip_verify:
+        description: Skip duplicate Fast Verify when already verified on branch push
+        required: false
+        type: boolean
+        default: false
+      rebuild_runtime:
+        description: Force rebuild of arm64 PRoot runtime and update runtime-cache-arm64 Release
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - 'feat/**'
@@ -24,7 +47,7 @@ on:
       - 'apk-*'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: custom-apk-${{ github.ref }}
@@ -38,10 +61,14 @@ env:
   DSH_MAVEN_MIRRORS: 0
   TZ: Asia/Shanghai
   GRADLE_OPTS: -Xmx3072m -XX:MaxMetaspaceSize=768m -Dorg.gradle.daemon=false
+  RUNTIME_CACHE_TAG: runtime-cache-arm64
 
 jobs:
   verify:
     name: Fast Verify (analyze + protocol tests)
+    if: |
+      !(github.event_name == 'workflow_dispatch' && inputs.skip_verify == true) &&
+      !contains(github.event.head_commit.message, '[skip-verify]')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -70,13 +97,39 @@ jobs:
   build-apk:
     name: Build arm64 APK (ubuntu-24.04)
     needs: verify
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/apk-')
+    if: |
+      always() &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      (
+        github.event_name == 'workflow_dispatch' ||
+        startsWith(github.ref, 'refs/tags/apk-') ||
+        contains(github.event.head_commit.message, '[build-apk')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: Parse release tag from trigger
+        id: release-meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_TITLE: ${{ inputs.release_title }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ] && [[ "${GITHUB_REF}" == refs/tags/apk-* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$tag" ]; then
+            tag=$(python3 -c 'import os, re; m = re.search(r"\[build-apk:([A-Za-z0-9._-]+)\]", os.environ.get("COMMIT_MSG", "")); print(m.group(1) if m else "")')
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "title=$INPUT_TITLE" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${tag:-<none>}"
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -107,34 +160,68 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
 
-      - name: Restore built arm64 runtime output cache
-        id: runtime-out-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: runtime/out
-          key: custom-runtime-out-arm64-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**', 'runtime/patches/**', 'runtime/lib/**', 'runtime/bridge/**') }}
+      - name: Compute runtime cache key
+        id: rt-key
+        run: |
+          set -euo pipefail
+          key=$(python3 scripts/runtime_cache_key.py)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "asset=runtime-out-arm64-${key}.tar" >> "$GITHUB_OUTPUT"
+          echo "Runtime cache asset: runtime-out-arm64-${key}.tar"
 
-      - name: Restore runtime download cache
+      - name: Restore arm64 runtime from persistent GitHub Release cache
+        id: runtime-release
+        if: inputs.rebuild_runtime != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          asset="${{ steps.rt-key.outputs.asset }}"
+          if gh release download "$RUNTIME_CACHE_TAG" --repo "${{ github.repository }}" --pattern "$asset" --dir "$RUNNER_TEMP" 2>/dev/null; then
+            echo "Downloaded $asset from persistent release $RUNTIME_CACHE_TAG"
+            tar -xf "$RUNNER_TEMP/$asset"
+            rm -f "$RUNNER_TEMP/$asset"
+            python3 -I tooling/check_runtime_bundle.py arm64
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Persistent runtime cache miss for $asset"
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Restore runtime download cache (fallback)
         id: runtime-dl-cache
-        if: steps.runtime-out-cache.outputs.cache-hit != 'true'
+        if: steps.runtime-release.outputs.hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: runtime/.cache
-          key: runtime-downloads-v1-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          key: runtime-downloads-v1-${{ steps.rt-key.outputs.key }}
           restore-keys: runtime-downloads-v1-
 
-      - name: Build arm64 runtime (skipped when cached)
-        if: steps.runtime-out-cache.outputs.cache-hit != 'true'
+      - name: Build arm64 runtime (only on cache miss)
+        if: steps.runtime-release.outputs.hit != 'true'
         run: |
+          set -euo pipefail
           bash runtime/build-runtime.sh arm64-v8a
           python3 -I tooling/check_runtime_bundle.py arm64
 
-      - name: Save runtime caches
-        if: steps.runtime-out-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: runtime/out
-          key: ${{ steps.runtime-out-cache.outputs.cache-primary-key }}
+      - name: Publish arm64 runtime to persistent GitHub Release cache
+        if: steps.runtime-release.outputs.hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          asset="${{ steps.rt-key.outputs.asset }}"
+          tar -cf "$RUNNER_TEMP/$asset" runtime/out/arm64-v8a
+          if gh release view "$RUNTIME_CACHE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$RUNTIME_CACHE_TAG" "$RUNNER_TEMP/$asset" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$RUNTIME_CACHE_TAG" "$RUNNER_TEMP/$asset" \
+              --repo "${{ github.repository }}" \
+              --prerelease \
+              --title "Cached arm64 PRoot Runtime Bundle" \
+              --notes "Persistent CI & local-build cache for runtime/out/arm64-v8a (auto-maintained)."
+          fi
+          rm -f "$RUNNER_TEMP/$asset"
 
       - name: Prepare Flutter dependencies and local.properties
         working-directory: app
@@ -187,17 +274,41 @@ jobs:
           (cd "$out" && sha256sum "$apk_name" > SHA256SUMS.txt)
           cat "$out/SHA256SUMS.txt"
           echo "apk=$out/$apk_name" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$apk_name" >> "$GITHUB_OUTPUT"
           echo "sums=$out/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
 
       - name: Clean up temporary signing key
         if: always()
         run: rm -f "$RUNNER_TEMP/custom-release.jks" app/android/key.properties
 
-      - name: Upload custom APK artifact
+      - name: Publish GitHub Release directly from CI
+        if: steps.release-meta.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.release-meta.outputs.tag }}
+          REL_TITLE: ${{ steps.release-meta.outputs.title }}
+        run: |
+          set -euo pipefail
+          title="${REL_TITLE:-DSH-Go Custom ${REL_TAG}}"
+          notes="Automated cloud build from commit \`${GITHUB_SHA::7}\` (Run #${GITHUB_RUN_NUMBER})."
+          if gh release view "$REL_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" "${{ steps.pkg.outputs.apk }}" "${{ steps.pkg.outputs.sums }}" \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$REL_TAG" "${{ steps.pkg.outputs.apk }}" "${{ steps.pkg.outputs.sums }}" \
+              --repo "${{ github.repository }}" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes "$notes"
+          fi
+          echo "Direct download: https://github.com/${{ github.repository }}/releases/download/${REL_TAG}/${{ steps.pkg.outputs.apk_name }}"
+
+      - name: Upload custom APK artifact (fallback when no release tag)
+        if: steps.release-meta.outputs.tag == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dsh-go-custom-apk-${{ github.run_number }}
           path: |
             ${{ steps.pkg.outputs.apk }}
             ${{ steps.pkg.outputs.sums }}
-          retention-days: 14
+          retention-days: 7
