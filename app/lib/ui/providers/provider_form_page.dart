@@ -25,6 +25,8 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'provider_model_page.dart';
 import 'provider_widgets.dart';
+// [custom:remote-agents]
+import '../../remote_agents/ui/provider_channel_guide.dart';
 
 /// What a model added here starts as: most current models take images and
 /// think. 模型设置 keeps both editable per model.
@@ -386,6 +388,25 @@ class _ProviderFormPageState extends ConsumerState<ProviderFormPage> with FieldP
         Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            // [custom:remote-agents] Beginner tutorial + 1-tap mainstream provider templates
+            ProviderChannelGuideSection(
+              isEdit: _isEdit,
+              busy: busy,
+              selectedName: _name.text,
+              onApplyPreset: (preset) {
+                setState(() {
+                  _name.text = preset.name;
+                  _api = preset.api;
+                  _baseUrl.text = preset.baseUrl;
+                  _baseUrlNote = preset.keyHint;
+                  _errors = {..._errors}..remove(_F.baseUrl);
+                  _formError = null;
+                });
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(content: Text('已套用「${preset.name}」模板，粘贴 API Key 后点「获取模型」即可')),
+                );
+              },
+            ),
             SettingsSection(
               title: l10n.engineProviderBasicInfo,
               children: [

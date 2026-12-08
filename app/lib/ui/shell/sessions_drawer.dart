@@ -220,6 +220,13 @@ class SessionsDrawer extends ConsumerWidget {
       ),
       // [custom:remote-agents]
       const RemoteAgentBackendBar(),
+      if (customRemoteAgent)
+        SmoothSize(
+          duration: AppMotion.of(context, AppMotion.standard),
+          curve: AppMotion.std,
+          alignment: Alignment.topCenter,
+          child: RemoteAgentDrawerControls(onClose: onClose),
+        ),
       // The workspace switcher (once the host's workspace list has
       // arrived) and the list's options, then the status filters. With no
       // switcher the options sit beside the search bar instead of alone on an

@@ -9,6 +9,7 @@ package io.github.ccch1mneyyy.dsh_app.runtime
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.system.Os
 import android.util.Base64
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
@@ -17,15 +18,20 @@ import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.GZIPInputStream
 import kotlin.concurrent.thread
 
 class LocalCodexPlugin :
@@ -39,10 +45,11 @@ class LocalCodexPlugin :
         private const val GUEST_BIN_DIR = "/root/.local/dsh-codex"
         private const val GUEST_BIN = "$GUEST_BIN_DIR/codex"
         private const val GUEST_WORKSPACE = "/root/workspace"
-        private val NPM_METADATA_URLS = listOf(
-            "https://registry.npmmirror.com/@openai/codex-linux-arm64/latest",
-            "https://registry.npmjs.org/@openai/codex-linux-arm64/latest",
+        private val NPM_REGISTRIES = listOf(
+            "https://registry.npmmirror.com",
+            "https://registry.npmjs.org",
         )
+        private const val GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/openai/codex/releases/latest"
         private val URL_REGEX = Regex("""https?://[^\s"'<>]+""")
         private val CODE_REGEX = Regex("""\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b""")
     }
@@ -378,6 +385,317 @@ class LocalCodexPlugin :
         }
     }
 
+    private data class CodexDownloadCandidate(
+        val sourceLabel: String,
+        val version: String,
+        val url: String,
+    )
+
+    private fun openFollowingRedirects(
+        rawUrl: String,
+        accept: String? = null,
+        connectTimeoutMs: Int = 20000,
+        readTimeoutMs: Int = 120000,
+    ): HttpURLConnection {
+        var current = URL(rawUrl)
+        repeat(8) {
+            val conn = (current.openConnection() as HttpURLConnection).apply {
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "dsh-go-local-codex/1.0")
+                if (accept != null) setRequestProperty("Accept", accept)
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")
+                conn.disconnect()
+                require(!loc.isNullOrBlank()) { "HTTP $code 缺少重定向地址" }
+                current = URL(current, loc)
+            } else {
+                return conn
+            }
+        }
+        throw RuntimeException("重定向次数过多: $rawUrl")
+    }
+
+    private fun fetchJson(url: String): JSONObject {
+        val conn = openFollowingRedirects(url, accept = "application/json", connectTimeoutMs = 15000, readTimeoutMs = 20000)
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw RuntimeException("HTTP $code from $url")
+            val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            return JSONObject(body)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun resolveNpmCandidate(registry: String): CodexDownloadCandidate {
+        val label = if (registry.contains("npmmirror")) "npmmirror 镜像" else "npmjs 官方"
+        val latest = fetchJson("$registry/@openai/codex/latest")
+        val baseVersion = latest.optString("version", "").trim()
+        val optDeps = latest.optJSONObject("optionalDependencies")
+        val armSpec = optDeps?.optString("@openai/codex-linux-arm64", "").orEmpty().trim()
+        val armVersion = when {
+            armSpec.contains("@openai/codex@") -> armSpec.substringAfter("@openai/codex@").trim()
+            baseVersion.isNotEmpty() -> "$baseVersion-linux-arm64"
+            else -> ""
+        }
+        require(armVersion.isNotEmpty()) { "未找到 linux-arm64 版本标记" }
+        val armMeta = fetchJson("$registry/@openai/codex/$armVersion")
+        val tarball = armMeta.optJSONObject("dist")?.optString("tarball", "").orEmpty().trim()
+        require(tarball.isNotEmpty()) { "未返回 dist.tarball" }
+        return CodexDownloadCandidate(
+            sourceLabel = label,
+            version = baseVersion.ifEmpty { armVersion },
+            url = tarball,
+        )
+    }
+
+    private fun resolveGithubCandidate(): CodexDownloadCandidate {
+        val rel = fetchJson(GITHUB_LATEST_RELEASE_URL)
+        val tag = rel.optString("tag_name", "latest").removePrefix("rust-v")
+        val assets = rel.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                if (asset.optString("name") == "codex-aarch64-unknown-linux-musl.tar.gz") {
+                    val url = asset.optString("browser_download_url", "").trim()
+                    if (url.isNotEmpty()) {
+                        return CodexDownloadCandidate("GitHub Releases", tag, url)
+                    }
+                }
+            }
+        }
+        throw RuntimeException("Release 中未找到 codex-aarch64-unknown-linux-musl.tar.gz")
+    }
+
+    private class ProgressInputStream(
+        input: InputStream,
+        private val onBytes: (Long) -> Unit,
+    ) : FilterInputStream(input) {
+        private var total = 0L
+        private var lastReportAt = 0L
+
+        override fun read(): Int {
+            val b = super.read()
+            if (b >= 0) {
+                total += 1
+                maybeReport()
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                total += n
+                maybeReport()
+            }
+            return n
+        }
+
+        private fun maybeReport() {
+            val now = System.currentTimeMillis()
+            if (now - lastReportAt > 250) {
+                lastReportAt = now
+                onBytes(total)
+            }
+        }
+    }
+
+    private fun readFullyOrEof(input: InputStream, buf: ByteArray, len: Int): Boolean {
+        var off = 0
+        while (off < len) {
+            val n = input.read(buf, off, len - off)
+            if (n < 0) {
+                if (off == 0) return false
+                throw EOFException("压缩包流意外中断 ($off/$len)")
+            }
+            off += n
+        }
+        return true
+    }
+
+    private fun skipFully(input: InputStream, bytes: Long) {
+        var rem = bytes
+        val scratch = ByteArray(16 * 1024)
+        while (rem > 0) {
+            val toRead = minOf(rem, scratch.size.toLong()).toInt()
+            val n = input.read(scratch, 0, toRead)
+            if (n < 0) throw EOFException("跳过 tar 条目时流提前结束")
+            rem -= n
+        }
+    }
+
+    private fun parseTarSize(header: ByteArray): Long {
+        val first = header[124].toInt() and 0xFF
+        if ((first and 0x80) != 0) {
+            // GNU base-256 big-endian binary size
+            var v = 0L
+            for (i in 125 until 136) {
+                v = (v shl 8) or (header[i].toLong() and 0xFF)
+            }
+            return v
+        }
+        val raw = String(header, 124, 12, StandardCharsets.US_ASCII).trim { it <= ' ' || it == '\u0000' }
+        return if (raw.isEmpty()) 0L else raw.toLong(8)
+    }
+
+    private fun parseTarCString(header: ByteArray, offset: Int, length: Int): String {
+        var end = offset
+        val limit = offset + length
+        while (end < limit && header[end].toInt() != 0) end++
+        return String(header, offset, end - offset, StandardCharsets.UTF_8)
+    }
+
+    private fun parsePaxPath(paxData: ByteArray): String? {
+        val text = String(paxData, StandardCharsets.UTF_8)
+        for (line in text.split('\n')) {
+            val sp = line.indexOf(' ')
+            if (sp <= 0) continue
+            val kv = line.substring(sp + 1)
+            if (kv.startsWith("path=")) return kv.removePrefix("path=")
+        }
+        return null
+    }
+
+    private fun isCodexBinaryEntry(entryPath: String, size: Long): Boolean {
+        if (size < 1_000_000L) return false
+        val norm = entryPath.trimStart('.', '/').replace('\\', '/')
+        return norm == "codex" ||
+            norm == "codex-aarch64-unknown-linux-musl" ||
+            norm.endsWith("/bin/codex") ||
+            norm.endsWith("/codex/codex") ||
+            norm.endsWith("/codex-aarch64-unknown-linux-musl")
+    }
+
+    /**
+     * Streams a `.tgz` / `.tar.gz` directly over HTTP, decompressing on the fly and extracting
+     * ONLY the native ARM64 `codex` ELF binary (avoids writing ~150 MB tarball + ~410 MB full unpack).
+     */
+    private fun streamInstallFromTarGz(candidate: CodexDownloadCandidate) {
+        val conn = openFollowingRedirects(candidate.url, connectTimeoutMs = 20000, readTimeoutMs = 120000)
+        val partFile = File(hostBinDir, "codex.part")
+        try {
+            val code = conn.responseCode
+            require(code in 200..299) { "下载失败 (HTTP $code)" }
+            val totalBytes = conn.contentLengthLong
+            val totalMbText = if (totalBytes > 0) String.format(Locale.US, "/%.0f MB", totalBytes / (1024.0 * 1024.0)) else ""
+            emit(
+                mapOf(
+                    "type" to "installProgress",
+                    "stage" to "download",
+                    "progress" to 0.1,
+                    "message" to "正在从 ${candidate.sourceLabel} 下载 Codex v${candidate.version}…",
+                ),
+            )
+
+            val counting = ProgressInputStream(BufferedInputStream(conn.inputStream, 64 * 1024)) { readBytes ->
+                val frac = if (totalBytes > 0) 0.1 + 0.78 * (readBytes.toDouble() / totalBytes.toDouble()) else 0.5
+                val mb = String.format(Locale.US, "%.1f", readBytes / (1024.0 * 1024.0))
+                emit(
+                    mapOf(
+                        "type" to "installProgress",
+                        "stage" to "download",
+                        "progress" to frac.coerceIn(0.1, 0.88),
+                        "message" to "正在下载并解压 Codex v${candidate.version} ($mb$totalMbText)…",
+                    ),
+                )
+            }
+
+            var extracted = false
+            GZIPInputStream(counting, 64 * 1024).use { tarIn ->
+                val header = ByteArray(512)
+                var pendingLongName: String? = null
+                var pendingPaxPath: String? = null
+                while (readFullyOrEof(tarIn, header, 512)) {
+                    if (header.all { it.toInt() == 0 }) break
+                    val size = parseTarSize(header)
+                    val typeFlag = header[156].toInt().toChar()
+                    val pad = ((512L - (size % 512L)) % 512L)
+
+                    if (typeFlag == 'L') {
+                        val nameBytes = ByteArray(size.toInt())
+                        if (!readFullyOrEof(tarIn, nameBytes, nameBytes.size)) break
+                        if (pad > 0) skipFully(tarIn, pad)
+                        pendingLongName = String(nameBytes, StandardCharsets.UTF_8).trimEnd('\u0000')
+                        continue
+                    }
+                    if (typeFlag == 'x') {
+                        val paxBytes = ByteArray(size.toInt())
+                        if (!readFullyOrEof(tarIn, paxBytes, paxBytes.size)) break
+                        if (pad > 0) skipFully(tarIn, pad)
+                        pendingPaxPath = parsePaxPath(paxBytes)
+                        continue
+                    }
+
+                    val rawName = parseTarCString(header, 0, 100)
+                    val prefix = parseTarCString(header, 345, 155)
+                    val entryPath = pendingPaxPath
+                        ?: pendingLongName
+                        ?: if (prefix.isNotEmpty()) "$prefix/$rawName" else rawName
+                    pendingLongName = null
+                    pendingPaxPath = null
+
+                    val isRegular = typeFlag == '0' || typeFlag == '\u0000'
+                    if (isRegular && isCodexBinaryEntry(entryPath, size)) {
+                        emit(
+                            mapOf(
+                                "type" to "installProgress",
+                                "stage" to "extract",
+                                "progress" to 0.88,
+                                "message" to "正在写入本机 Codex 可执行文件…",
+                            ),
+                        )
+                        partFile.delete()
+                        val elfMagic = ByteArray(4)
+                        var magicLen = 0
+                        FileOutputStream(partFile).use { out ->
+                            val buf = ByteArray(64 * 1024)
+                            var remaining = size
+                            while (remaining > 0) {
+                                val toRead = minOf(remaining, buf.size.toLong()).toInt()
+                                val n = tarIn.read(buf, 0, toRead)
+                                if (n < 0) throw EOFException("写入 codex 二进制时流意外中断")
+                                if (magicLen < 4) {
+                                    val copy = minOf(4 - magicLen, n)
+                                    System.arraycopy(buf, 0, elfMagic, magicLen, copy)
+                                    magicLen += copy
+                                }
+                                out.write(buf, 0, n)
+                                remaining -= n
+                            }
+                        }
+                        require(
+                            magicLen == 4 &&
+                                elfMagic[0] == 0x7F.toByte() &&
+                                elfMagic[1] == 'E'.code.toByte() &&
+                                elfMagic[2] == 'L'.code.toByte() &&
+                                elfMagic[3] == 'F'.code.toByte(),
+                        ) {
+                            "提取的 $entryPath 不是有效的 Linux ARM64 ELF 二进制"
+                        }
+                        hostBin.delete()
+                        require(partFile.renameTo(hostBin)) { "无法写入 ${hostBin.absolutePath}" }
+                        Os.chmod(hostBin.absolutePath, 493) // 0755
+                        extracted = true
+                        break
+                    } else if (size > 0) {
+                        skipFully(tarIn, size + pad)
+                    }
+                }
+            }
+            require(extracted && hostBin.isFile) { "压缩包内未找到 ARM64 codex 可执行文件" }
+        } catch (e: Throwable) {
+            runCatching { partFile.delete() }
+            throw e
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun installCodexInternal() {
         require(rootfs.isDirectory && File(rootfs, "usr/bin/env").exists()) {
             "请先启动一次「本机 DSH 引擎」以初始化内置 Ubuntu 运行时"
@@ -388,85 +706,38 @@ class LocalCodexPlugin :
 
         emit(mapOf("type" to "installProgress", "stage" to "resolve", "progress" to 0.05, "message" to "正在查询最新 Codex ARM64 版本…"))
 
-        var version = ""
-        var tarballUrl = ""
-        var lastMetaErr: Throwable? = null
-        for (metaUrl in NPM_METADATA_URLS) {
+        // Resolve & download lazily tier-by-tier so npmmirror starts immediately without waiting on GitHub.
+        val resolvers = listOf<Pair<String, () -> CodexDownloadCandidate>>(
+            "npmmirror 镜像" to { resolveNpmCandidate(NPM_REGISTRIES[0]) },
+            "npmjs 官方" to { resolveNpmCandidate(NPM_REGISTRIES[1]) },
+            "GitHub Releases" to { resolveGithubCandidate() },
+        )
+        var chosen: CodexDownloadCandidate? = null
+        val downloadErrors = ArrayList<String>()
+        for ((tierLabel, resolveFn) in resolvers) {
             try {
-                val conn = (URL(metaUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 15000
-                    readTimeout = 20000
-                    setRequestProperty("Accept", "application/json")
-                }
-                val code = conn.responseCode
-                if (code !in 200..299) throw RuntimeException("HTTP $code from $metaUrl")
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(body)
-                version = json.optString("version", "latest")
-                tarballUrl = json.optJSONObject("dist")?.optString("tarball", "") ?: ""
-                if (tarballUrl.isNotEmpty()) break
+                emit(mapOf("type" to "installProgress", "stage" to "resolve", "progress" to 0.07, "message" to "正在连接 $tierLabel…"))
+                val candidate = resolveFn()
+                streamInstallFromTarGz(candidate)
+                chosen = candidate
+                break
             } catch (e: Throwable) {
-                lastMetaErr = e
+                downloadErrors += "$tierLabel: ${e.message ?: e.javaClass.simpleName}"
             }
         }
-        require(tarballUrl.isNotEmpty()) {
-            "无法获取 @openai/codex-linux-arm64 下载地址: ${lastMetaErr?.message ?: "网络不可达"}"
+        require(chosen != null && hostBin.isFile) {
+            "本机 Codex 下载安装失败（${downloadErrors.joinToString("；")}）"
         }
 
-        val tgzFile = File(rootfs, "tmp/codex-linux-arm64.tgz")
-        tgzFile.parentFile?.mkdirs()
-        emit(mapOf("type" to "installProgress", "stage" to "download", "progress" to 0.1, "message" to "正在下载 Codex v$version…"))
-
-        val dlConn = (URL(tarballUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 20000
-            readTimeout = 60000
-            instanceFollowRedirects = true
-        }
-        val dlCode = dlConn.responseCode
-        require(dlCode in 200..299) { "下载失败 (HTTP $dlCode)" }
-        val totalBytes = dlConn.contentLengthLong
-        var readBytes = 0L
-        var lastReportAt = 0L
-        BufferedInputStream(dlConn.inputStream).use { input ->
-            FileOutputStream(tgzFile).use { output ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    output.write(buf, 0, n)
-                    readBytes += n
-                    val now = System.currentTimeMillis()
-                    if (now - lastReportAt > 250) {
-                        lastReportAt = now
-                        val frac = if (totalBytes > 0) 0.1 + 0.7 * (readBytes.toDouble() / totalBytes.toDouble()) else 0.45
-                        val mb = String.format("%.1f", readBytes / (1024.0 * 1024.0))
-                        emit(mapOf("type" to "installProgress", "stage" to "download", "progress" to frac.coerceIn(0.1, 0.8), "message" to "正在下载 Codex v$version ($mb MB)…"))
-                    }
-                }
-            }
-        }
-
-        emit(mapOf("type" to "installProgress", "stage" to "extract", "progress" to 0.85, "message" to "正在解压并部署到本机 Linux 运行时…"))
-        val extractScript = """
-            set -e
-            rm -rf /tmp/codex-unpack
-            mkdir -p /tmp/codex-unpack "$GUEST_BIN_DIR"
-            tar -xzf /tmp/codex-linux-arm64.tgz -C /tmp/codex-unpack
-            BIN=${'$'}(find /tmp/codex-unpack -type f -name codex | head -n 1)
-            if [ -z "${'$'}BIN" ]; then echo "codex binary not found in package" >&2; exit 1; fi
-            cp "${'$'}BIN" "$GUEST_BIN"
-            chmod 0755 "$GUEST_BIN"
-            rm -rf /tmp/codex-unpack /tmp/codex-linux-arm64.tgz
-            "$GUEST_BIN" --version
-        """.trimIndent()
-        val proc = buildProotProcess(listOf("/bin/sh", "-c", extractScript), guestCwd = "/root").redirectErrorStream(true).start()
-        val out = proc.inputStream.bufferedReader().use { it.readText() }
+        emit(mapOf("type" to "installProgress", "stage" to "extract", "progress" to 0.94, "message" to "正在本机 PRoot 环境中校验 Codex…"))
+        val proc = buildProotProcess(listOf(GUEST_BIN, "--version"), guestCwd = "/root").redirectErrorStream(true).start()
+        val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         val exitCode = proc.waitFor()
         require(exitCode == 0 && hostBin.isFile) {
-            "解压/校验失败 (code=$exitCode): ${out.takeLast(300)}"
+            "本机 PRoot 校验失败 (code=$exitCode): ${out.takeLast(300)}"
         }
 
-        val reportedVersion = out.lines().lastOrNull { it.trim().isNotEmpty() }?.trim() ?: version
+        val reportedVersion = out.lines().lastOrNull { it.trim().isNotEmpty() }?.trim() ?: chosen.version
         hostVersionFile.writeText(reportedVersion)
         ensureDefaultConfig(null)
         emit(mapOf("type" to "installProgress", "stage" to "done", "progress" to 1.0, "message" to "安装完成 ($reportedVersion)"))

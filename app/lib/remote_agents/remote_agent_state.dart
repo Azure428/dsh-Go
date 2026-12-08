@@ -259,6 +259,56 @@ final isCustomRemoteAgentActiveProvider = Provider<bool>((ref) {
   return ref.watch(remoteAgentCapabilitiesProvider).supports(backend);
 });
 
+/// Matches DSH's native `DrawerFilter` (全部 / 运行中 / 待确认 / 未读) so the drawer
+/// filter row stays 1:1 aligned across DSH, Codex, Antigravity, and Local Codex.
+enum RemoteDrawerFilter {
+  all('全部'),
+  running('运行中'),
+  pending('待确认'),
+  unread('未读');
+
+  const RemoteDrawerFilter(this.label);
+  final String label;
+}
+
+class RemoteDrawerFilterController extends Notifier<RemoteDrawerFilter> {
+  @override
+  RemoteDrawerFilter build() {
+    ref.watch(remoteAgentBackendProvider);
+    ref.watch(activeHostProvider);
+    return RemoteDrawerFilter.all;
+  }
+
+  void set(RemoteDrawerFilter filter) => state = filter;
+}
+
+final remoteDrawerFilterProvider = NotifierProvider<RemoteDrawerFilterController, RemoteDrawerFilter>(
+  RemoteDrawerFilterController.new,
+);
+
+/// Tracks remote conversation IDs with completed replies that haven't been opened yet.
+class RemoteUnreadIdsController extends Notifier<Set<String>> {
+  @override
+  Set<String> build() {
+    ref.watch(activeHostProvider);
+    return const {};
+  }
+
+  void markUnread(String id) {
+    if (state.contains(id)) return;
+    state = {...state, id};
+  }
+
+  void markRead(String id) {
+    if (!state.contains(id)) return;
+    state = {...state}..remove(id);
+  }
+}
+
+final remoteUnreadIdsProvider = NotifierProvider<RemoteUnreadIdsController, Set<String>>(
+  RemoteUnreadIdsController.new,
+);
+
 // ---------------------------------------------------------------------------
 // Live 5-hour & weekly quota state (Codex + Antigravity)
 // ---------------------------------------------------------------------------
@@ -1000,6 +1050,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   Future<void> openConversation(RemoteAgentConversation conv, {bool forceRefresh = false}) async {
+    ref.read(remoteUnreadIdsProvider.notifier).markRead(conv.id);
     final rpc = _rpc();
     if (rpc == null) {
       state = RemoteAgentChatState(conversation: conv, error: '远程主机未连接');

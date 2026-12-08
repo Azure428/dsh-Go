@@ -640,6 +640,9 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
       final next = LocalCodexStatus.fromMap(res);
       _syncRpcClient(next);
       state = next;
+    } on PlatformException catch (e) {
+      if (!ref.mounted) return;
+      state = state.copyWith(installing: false, lastError: e.message ?? e.toString());
     } catch (e) {
       if (!ref.mounted) return;
       state = state.copyWith(installing: false, lastError: e.toString());
@@ -653,6 +656,9 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
       final next = LocalCodexStatus.fromMap(res);
       _syncRpcClient(next);
       state = next;
+    } on PlatformException catch (e) {
+      if (!ref.mounted) return;
+      state = state.copyWith(running: false, lastError: e.message ?? e.toString());
     } catch (e) {
       if (!ref.mounted) return;
       state = state.copyWith(running: false, lastError: e.toString());

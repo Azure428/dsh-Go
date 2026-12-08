@@ -189,7 +189,7 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
           // Stage 3: Not installed yet
           else if (!status.installed) ...[
             Text(
-              '将从 npm 镜像按需下载官方 @openai/codex-linux-arm64 静态二进制（约 30 MB）并配置 PRoot 兼容参数。',
+              '将从国内 npmmirror 镜像（自动回退 npmjs / GitHub Releases）按需流式下载官方 @openai/codex ARM64 静态二进制（约 110–150 MB）并写入 PRoot 兼容配置。',
               style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant, height: 1.45),
             ),
             const SizedBox(height: 12),
