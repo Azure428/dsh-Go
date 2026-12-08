@@ -1203,7 +1203,7 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       });
 
       final created = await CodexRemoteAdapter(client).createThread('/root/workspace');
-      expect(created?.id, 'local-t1');
+      expect(created.id, 'local-t1');
       expect(sent.any((m) => m['method'] == 'initialize'), isTrue);
       expect(sent.any((m) => m['method'] == 'initialized'), isTrue);
 

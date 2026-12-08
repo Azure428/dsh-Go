@@ -139,15 +139,14 @@ typedef LocalFsCall = Future<Map<Object?, Object?>> Function(String method, Map<
 /// over JSON-RPC 2.0 stdio lines. Reuses [CodexRemoteAdapter] and all remote UI 1:1.
 class LocalCodexRpcClient implements RemoteRpcClient {
   LocalCodexRpcClient({
-    required Future<void> Function(String line) sendLine,
-    LocalFsCall? fsCall,
+    required this.sendLine,
+    this.fsCall,
     this.defaultWorkspace = '/root/workspace',
     this.defaultTimeout = const Duration(seconds: 60),
-  }) : _sendLine = sendLine,
-       _fsCall = fsCall;
+  });
 
-  final Future<void> Function(String line) _sendLine;
-  final LocalFsCall? _fsCall;
+  final Future<void> Function(String line) sendLine;
+  final LocalFsCall? fsCall;
   final String defaultWorkspace;
 
   @override
@@ -299,7 +298,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
         final handle = map['requestHandle'] as String? ?? '';
         final upstreamId = _approvalHandleToUpstreamId.remove(handle);
         if (upstreamId == null) return {'ok': false};
-        await _sendLine(jsonEncode({'jsonrpc': '2.0', 'id': upstreamId, 'result': map['result']}));
+        await sendLine(jsonEncode({'jsonrpc': '2.0', 'id': upstreamId, 'result': map['result']}));
         return {'ok': true};
 
       case 'harness.remote.call':
@@ -333,7 +332,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
         if (pending == null) {
           throw const RemoteRpcException('INVALID_MESSAGE', 'Unknown local uploadId', isLocal: true);
         }
-        final fs = _fsCall;
+        final fs = fsCall;
         if (fs == null) {
           throw const RemoteRpcException('UNSUPPORTED', '本地文件写入不可用', isLocal: true);
         }
@@ -370,7 +369,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
         timeout: const Duration(seconds: 25),
       );
       // Send initialized notification per JSON-RPC LSP/app-server convention.
-      await _sendLine(jsonEncode({'jsonrpc': '2.0', 'method': 'initialized', 'params': <String, Object?>{}}));
+      await sendLine(jsonEncode({'jsonrpc': '2.0', 'method': 'initialized', 'params': <String, Object?>{}}));
       _initialized = true;
     }();
     try {
@@ -455,7 +454,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
   }
 
   Future<Object?> _handleWorkspaceFsCall(String method, Map<String, Object?> params) async {
-    final fs = _fsCall;
+    final fs = fsCall;
     if (fs == null) {
       throw const RemoteRpcException('UNSUPPORTED', '本地文件系统桥接不可用', isLocal: true);
     }
@@ -505,7 +504,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
     });
     _pending[id] = _LocalPendingRpc(method, completer, timer);
     try {
-      await _sendLine(jsonEncode({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params}));
+      await sendLine(jsonEncode({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params}));
     } catch (e) {
       final p = _pending.remove(id);
       p?.timer.cancel();
