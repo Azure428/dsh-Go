@@ -45,7 +45,7 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
     final filter = ref.watch(remoteDrawerFilterProvider);
     final unreadIds = ref.watch(remoteUnreadIdsProvider);
     final activeConvId = ref.watch(remoteAgentChatProvider.select((s) => s.conversation?.id));
-    final hasPendingPermission = ref.watch(remoteAgentChatProvider.select((s) => s.pendingPermission != null));
+    final hasPendingPermission = ref.watch(remoteAgentChatProvider.select((s) => s.pendingApprovals.isNotEmpty));
     final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final connected = ref.watch(remoteAgentRpcProvider) != null;
 
@@ -62,7 +62,7 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
         }
       }
     }
-    AgyBackendOption? activeAgyOption;
+    AcpBackendOption? activeAgyOption;
     if (backend == RemoteAgentKind.antigravity && caps.agyBackends.length > 1) {
       for (final o in caps.agyBackends) {
         if (o.id == activeAgyBackend) {
@@ -322,7 +322,7 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
                     chevron: true,
                     onTap: () {
                       Navigator.of(sheetCtx).pop();
-                      unawaited(showLocalCodexSetupSheet(context));
+                      unawaited(showLocalCodexSetupSheet(context, ref));
                     },
                   )
                 else
@@ -367,8 +367,8 @@ class RemoteAgentSessionList extends ConsumerWidget {
     final filter = ref.watch(remoteDrawerFilterProvider);
     final unreadIds = ref.watch(remoteUnreadIdsProvider);
     final activeId = ref.watch(remoteAgentChatProvider.select((s) => s.conversation?.id));
-    final activeRunning = ref.watch(remoteAgentChatProvider.select((s) => s.running));
-    final activePending = ref.watch(remoteAgentChatProvider.select((s) => s.pendingPermission != null));
+    final activeRunning = ref.watch(remoteAgentChatProvider.select((s) => s.streaming));
+    final activePending = ref.watch(remoteAgentChatProvider.select((s) => s.pendingApprovals.isNotEmpty));
     final connected = ref.watch(remoteAgentRpcProvider) != null;
     final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final searchQuery = ref.watch(sessionSearchProvider.select((s) => s.text.trim().toLowerCase()));
