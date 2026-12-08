@@ -245,7 +245,7 @@ class _RemoteQuotaSheetBody extends ConsumerWidget {
                       const SizedBox(height: 6),
                       Text(
                         '请在电脑端重启 DSH 桌面端以加载已应用的额度扩展补丁，随后点击右上角刷新即可实时查看 5 小时与周额度。',
-                        style: TextStyle(fontSize: 12.5, color: dsh.textSecondary, height: 1.45),
+                        style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant, height: 1.45),
                       ),
                     ],
                   ),
@@ -264,7 +264,7 @@ class _RemoteQuotaSheetBody extends ConsumerWidget {
                   padding: const EdgeInsets.all(16),
                   child: Text(
                     connected ? '暂未获取到额度数据，请点击右上角刷新重试。' : '当前未连接到远程主机，请先重连主机。',
-                    style: TextStyle(fontSize: 13, color: dsh.textSecondary),
+                    style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
                   ),
                 ),
               ),

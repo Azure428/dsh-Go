@@ -16,7 +16,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../remote/link_status.dart' show HostLinkPhase, HostLinkStatus;
 import '../state/attachments.dart' show DraftAttachment;
 import '../state/connection_state.dart';
 import '../state/hosts_state.dart';
@@ -1747,7 +1746,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           if (!ref.mounted) return;
         }
         if (conv.kind == RemoteAgentKind.antigravity && pendingPermission != 'workspace-write') {
-          await selectPermissionPreset(pendingPermission);
+          await selectPermission(pendingPermission);
           if (!ref.mounted) return;
         }
       }

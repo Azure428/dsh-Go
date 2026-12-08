@@ -188,7 +188,7 @@ class _RemoteInfoPane extends ConsumerWidget {
       if (conv == null) return;
       final controller = TextEditingController(text: conv.title);
       final newTitle = await showAppDialog<String>(
-        context,
+        context: context,
         builder: (dialogCtx) => AlertDialog(
           title: const Text('重命名对话'),
           content: TextField(
@@ -221,7 +221,7 @@ class _RemoteInfoPane extends ConsumerWidget {
       if (conv == null) return;
       final isCodex = conv.kind == RemoteAgentKind.codex;
       final ok = await showAppDialog<bool>(
-        context,
+        context: context,
         builder: (dialogCtx) => AlertDialog(
           title: Text(isCodex ? '归档 / 删除对话' : '隐藏对话'),
           content: Text(
@@ -547,7 +547,7 @@ class _RemoteFilesPane extends ConsumerStatefulWidget {
 class _RemoteFilesPaneState extends ConsumerState<_RemoteFilesPane> {
   String _relPath = '';
   String? _loadedConvId;
-  List<RemoteDirectoryEntry> _entries = const [];
+  List<RemoteFileEntry> _entries = const [];
   bool _loading = false;
   String? _error;
 
@@ -561,7 +561,7 @@ class _RemoteFilesPaneState extends ConsumerState<_RemoteFilesPane> {
       _loadedConvId = conv.id;
     });
     try {
-      final res = await ref.read(remoteAgentChatProvider.notifier).readWorkspaceDirectory(relPath);
+      final res = await ref.read(remoteAgentChatProvider.notifier).listWorkspaceFiles(path: relPath);
       if (!mounted) return;
       setState(() {
         _entries = res.entries;
@@ -698,17 +698,17 @@ class _RemoteFilesPaneState extends ConsumerState<_RemoteFilesPane> {
             ListTile(
               dense: true,
               contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-              leading: item.isDir
+              leading: item.isDirectory
                   ? Icon(Icons.folder_rounded, size: 20, color: colors.primary)
                   : FileGlyph(name: item.name, size: 22),
               title: Text(item.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 13)),
-              trailing: item.isDir ? Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary) : null,
+              trailing: item.isDirectory ? Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary) : null,
               shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
               onTap: () {
-                if (item.isDir) {
-                  unawaited(_loadDir(item.path));
+                if (item.isDirectory) {
+                  unawaited(_loadDir(item.relativePath));
                 } else {
-                  unawaited(openRemoteFilePreview(context, ref, item.path));
+                  unawaited(openRemoteFilePreview(context, ref, item.relativePath));
                 }
               },
             ),
