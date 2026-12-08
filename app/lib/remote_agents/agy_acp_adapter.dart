@@ -11,6 +11,7 @@ import 'package:dsh_remote/dsh_remote.dart';
 import 'codex_remote_adapter.dart' show CodexRemoteAdapter;
 import 'remote_agent_history_parser.dart';
 import 'remote_agent_models.dart';
+import 'remote_agent_upload.dart';
 import 'remote_agent_uuid.dart';
 
 const int _acpTransferChunkBytes = 512 * 1024;
@@ -588,20 +589,50 @@ class AgyAcpAdapter {
     );
   }
 
-  /// Sends a text prompt to an Antigravity session (`session/prompt`).
+  /// Uploads a file directly into the Antigravity session's workspace root via `workspace.upload.*`.
+  Future<RemoteUploadedFile> uploadWorkspaceFile(
+    String sessionId, {
+    required String name,
+    required Uint8List bytes,
+    void Function(int sent, int total)? onProgress,
+  }) {
+    return uploadRemoteWorkspaceFile(
+      rpc,
+      scopedSessionId: scopedWorkspaceId(sessionId),
+      name: name,
+      bytes: bytes,
+      uuidGenerator: _uuid,
+      onProgress: onProgress,
+    );
+  }
+
+  /// Sends a text/image prompt to an Antigravity session (`session/prompt`).
+  /// Uses chunked transfer automatically when inline images are attached.
   Future<({bool inProgress, String? turnId, String? stopReason})> sendPrompt(
     String sessionId,
-    String text,
-  ) async {
+    String text, {
+    List<({String mimeType, Uint8List bytes})> images = const [],
+  }) async {
+    final prompt = <Map<String, Object?>>[
+      if (text.isNotEmpty) {'type': 'text', 'text': text},
+      for (final img in images)
+        {
+          'type': 'image',
+          'mimeType': img.mimeType,
+          'data': base64Encode(img.bytes),
+        },
+    ];
+    if (prompt.isEmpty) {
+      return (inProgress: false, turnId: null, stopReason: null);
+    }
     final result = await call(
       'session/prompt',
       {
         'sessionId': sessionId,
         'backend': backend,
-        'prompt': [
-          {'type': 'text', 'text': text},
-        ],
+        'prompt': prompt,
       },
+      useTransfer: images.isNotEmpty,
       timeout: const Duration(seconds: 120),
     );
     if (result is Map) {

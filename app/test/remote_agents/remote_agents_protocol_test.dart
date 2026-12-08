@@ -10,7 +10,9 @@ import 'package:dsh_app/remote_agents/agy_acp_adapter.dart';
 import 'package:dsh_app/remote_agents/codex_remote_adapter.dart';
 import 'package:dsh_app/remote_agents/remote_agent_models.dart';
 import 'package:dsh_app/remote_agents/remote_agent_state.dart';
+import 'package:dsh_app/remote_agents/remote_agent_upload.dart';
 import 'package:dsh_app/remote_agents/remote_agent_uuid.dart';
+import 'package:dsh_app/state/attachments.dart' show DraftAttachment;
 import 'package:dsh_remote/dsh_remote.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -782,6 +784,198 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       final finalState = container.read(remoteAgentChatProvider);
       expect(finalState.streaming, isFalse);
       expect(finalState.entries.last.text, 'First step done.\n\nFinal summary.');
+    });
+
+    test('LRU cache restores previously visited conversation instantaneously on switch back', () async {
+      var historyFetchesA = 0;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        final p = params! as Map<String, Object?>;
+        if (method == 'codex.app.stream.open') return {'opened': true};
+        if (method == 'codex.app.stream.close') return {'closed': true};
+        if (method == 'codex.app.call') {
+          final inner = p['method'] as String;
+          final innerParams = p['params'] as Map<String, Object?>;
+          if (inner == 'model/list') return {'data': <Object>[]};
+          if (inner == 'dsh/sessionHistory') {
+            final tid = innerParams['threadId'] as String;
+            if (tid == 'thread-A') {
+              historyFetchesA++;
+              return {
+                'hasMore': false,
+                'records': [
+                  {
+                    'type': 'event',
+                    'event': {
+                      'type': 'user/message',
+                      'seq': 1,
+                      'data': {'id': 'uA', 'role': 'user', 'content': [{'type': 'text', 'text': 'Cached Thread A'}]},
+                    },
+                  },
+                ],
+              };
+            }
+            return {
+              'hasMore': false,
+              'records': [
+                {
+                  'type': 'event',
+                  'event': {
+                    'type': 'user/message',
+                    'seq': 1,
+                    'data': {'id': 'uB', 'role': 'user', 'content': [{'type': 'text', 'text': 'Thread B'}]},
+                  },
+                },
+              ],
+            };
+          }
+        }
+        fail('Unexpected RPC: $method $params');
+      });
+
+      final container = makeContainer(rpc);
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.codex);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      const convA = RemoteAgentConversation(id: 'thread-A', kind: RemoteAgentKind.codex, title: 'A');
+      const convB = RemoteAgentConversation(id: 'thread-B', kind: RemoteAgentKind.codex, title: 'B');
+
+      await chat.openConversation(convA);
+      expect(container.read(remoteAgentChatProvider).entries.single.text, 'Cached Thread A');
+      await chat.openConversation(convB);
+      expect(container.read(remoteAgentChatProvider).entries.single.text, 'Thread B');
+
+      // Switching back to A should synchronously restore cached entries with loading=false!
+      await chat.openConversation(convA);
+      final restored = container.read(remoteAgentChatProvider);
+      expect(restored.loading, isFalse);
+      expect(restored.entries.single.text, 'Cached Thread A');
+      expect(historyFetchesA, greaterThanOrEqualTo(1));
+    });
+
+    test('sendMessage uploads non-image files via workspace.upload.* and sends inline images via transfer', () async {
+      final pngBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]);
+      final pdfBytes = Uint8List.fromList(List<int>.filled(70 * 1024, 65)); // 70KB -> 2 chunks
+      final uploadedChunks = <int>[];
+      String? uploadId;
+      Map<String, Object?>? committedPrompt;
+      final transferBuf = <int>[];
+
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        final p = params! as Map<String, Object?>;
+        switch (method) {
+          case 'agent.acp.stream.open':
+            return {'opened': true};
+          case 'agent.acp.stream.close':
+            return {'closed': true};
+          case 'agent.acp.call':
+            final inner = p['method'] as String;
+            if (inner == 'dsh/sessionModels') return {'groups': <Object>[], 'routable': false};
+            if (inner == 'dsh/sessionModes') return {'availableModes': <Object>[]};
+            fail('Unexpected direct ACP call: $p');
+          case 'workspace.upload.open':
+            expect(p['sessionId'], 'acp:agy-up');
+            expect(_uuidV4Pattern.hasMatch(p['uploadId'] as String), isTrue);
+            expect(p['name'], 'spec.pdf');
+            expect(p['totalBytes'], pdfBytes.length);
+            uploadId = p['uploadId'] as String;
+            return {'uploadId': uploadId, 'chunkBytes': 64 * 1024};
+          case 'workspace.upload.chunk':
+            expect(p['uploadId'], uploadId);
+            expect(p['offset'], uploadedChunks.length);
+            uploadedChunks.addAll(base64Decode(p['data'] as String));
+            return {'uploadId': uploadId, 'receivedBytes': uploadedChunks.length};
+          case 'workspace.upload.commit':
+            expect(p, {'sessionId': 'acp:agy-up', 'uploadId': uploadId});
+            return {'name': 'spec.pdf', 'path': './spec.pdf', 'bytes': pdfBytes.length};
+          case 'agent.acp.transfer.open':
+            expect(_uuidV4Pattern.hasMatch(p['transferId'] as String), isTrue);
+            transferBuf.clear();
+            return {'opened': true, 'transferId': p['transferId']};
+          case 'agent.acp.transfer.chunk':
+            transferBuf.addAll(base64Decode(p['data'] as String));
+            return {'accepted': true};
+          case 'agent.acp.transfer.commit':
+            committedPrompt = jsonDecode(utf8.decode(transferBuf)) as Map<String, Object?>;
+            return {'kind': 'inline', 'response': {'accepted': true, 'stopReason': 'in_progress', 'turnId': 't-img'}};
+          case 'agent.acp.transfer.close':
+            return {'closed': true};
+          default:
+            fail('Unexpected RPC: $method $params');
+        }
+      });
+
+      final container = makeContainer(rpc);
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      await chat.openConversation(
+        const RemoteAgentConversation(
+          id: 'agy-up',
+          kind: RemoteAgentKind.antigravity,
+          backendId: 'antigravity',
+          title: 'Upload Test',
+          isBlank: true,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      await chat.sendMessage(
+        '看下这两份材料',
+        attachments: [
+          DraftAttachment.sniff('shot.png', pngBytes),
+          DraftAttachment.sniff('spec.pdf', pdfBytes),
+        ],
+      );
+
+      expect(uploadedChunks.length, pdfBytes.length);
+      expect(committedPrompt, isNotNull);
+      expect(committedPrompt!['method'], 'session/prompt');
+      final promptParams = committedPrompt!['params']! as Map<String, Object?>;
+      final blocks = promptParams['prompt']! as List<Object?>;
+      expect(blocks, hasLength(2));
+      expect((blocks[0]! as Map)['type'], 'text');
+      expect((blocks[0]! as Map)['text'], contains('./spec.pdf'));
+      expect((blocks[1]! as Map)['type'], 'image');
+      expect((blocks[1]! as Map)['mimeType'], 'image/png');
+      expect((blocks[1]! as Map)['data'], base64Encode(pngBytes));
+    });
+  });
+
+  group('normalizeRemoteFilePath & uploadRemoteWorkspaceFile', () {
+    test('normalizes file:// URIs, leading Windows slash, and line suffixes', () {
+      expect(normalizeRemoteFilePath('file:///C:/Users/azure/test.dart#L10-L20'), 'C:/Users/azure/test.dart');
+      expect(normalizeRemoteFilePath('/C:/Users/azure/app.ts:42:8'), 'C:/Users/azure/app.ts');
+      expect(joinRemotePath(r'C:\repo\demo', 'app/lib/main.dart'), r'C:\repo\demo\app\lib\main.dart');
+    });
+
+    test('uploadRemoteWorkspaceFile aborts cleanly if chunk fails', () async {
+      var aborted = false;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'workspace.upload.open') {
+          return {'uploadId': (params! as Map)['uploadId'], 'chunkBytes': 64 * 1024};
+        }
+        if (method == 'workspace.upload.chunk') {
+          throw const RemoteRpcException('UPLOAD_FAILED', 'boom');
+        }
+        if (method == 'workspace.upload.abort') {
+          aborted = true;
+          return {'aborted': true};
+        }
+        fail('Unexpected method: $method');
+      });
+
+      await expectLater(
+        uploadRemoteWorkspaceFile(
+          rpc,
+          scopedSessionId: 'codex:t-fail',
+          name: 'bad.txt',
+          bytes: Uint8List.fromList([1, 2, 3]),
+        ),
+        throwsA(isA<RemoteRpcException>()),
+      );
+      expect(aborted, isTrue);
     });
   });
 }

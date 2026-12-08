@@ -401,6 +401,8 @@ class RemoteFileContent {
     this.bytes,
     this.version = '',
     this.offset = 0,
+    this.lines = 0,
+    this.usesLinePagination = false,
     this.eof = true,
     this.totalBytes,
   });
@@ -410,6 +412,8 @@ class RemoteFileContent {
   final Uint8List? bytes;
   final String version;
   final int offset;
+  final int lines;
+  final bool usesLinePagination;
   final bool eof;
   final int? totalBytes;
 
@@ -592,6 +596,102 @@ final RegExp _inlineCodePathPattern = RegExp(
   r'`((?:[A-Za-z0-9_.\-/\\]+/[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}|[A-Za-z]:[/\\][^\s`]+\.[A-Za-z0-9]{1,8})(?::\d+(?::\d+)?)?)`',
 );
 
+/// Result of uploading a file into a remote Codex/ACP session workspace (`workspace.upload.*`).
+@immutable
+class RemoteUploadedFile {
+  const RemoteUploadedFile({
+    required this.name,
+    required this.path,
+    required this.bytes,
+  });
+
+  final String name;
+  final String path;
+  final int bytes;
+}
+
+/// Normalizes a file path extracted from chat markdown, `file:///` URIs, or tool outputs.
+String normalizeRemoteFilePath(String raw) {
+  var p = raw.trim();
+  if (p.isEmpty) return p;
+  if (p.startsWith('file:///')) {
+    p = p.substring('file:///'.length);
+    try {
+      p = Uri.decodeFull(p);
+    } catch (_) {}
+  } else if (p.startsWith('file://')) {
+    p = p.substring('file://'.length);
+    try {
+      p = Uri.decodeFull(p);
+    } catch (_) {}
+  }
+  // Strip anchor `#L10-L20` and line/column `:42:10` suffixes.
+  p = p.replaceFirst(RegExp(r'#.*$'), '');
+  p = p.replaceFirst(RegExp(r':\d+(?::\d+)?$'), '');
+  // On Windows, `file:///C:/...` sometimes arrives as `/C:/...`.
+  if (RegExp(r'^/[A-Za-z]:[/\\]').hasMatch(p)) {
+    p = p.substring(1);
+  }
+  return p.trim();
+}
+
+/// True when [path] is an absolute Windows (`C:\...`, `C:/...`, `\\server\...`) or POSIX (`/...`) path.
+bool isAbsoluteRemotePath(String path) {
+  final p = normalizeRemoteFilePath(path);
+  return RegExp(r'^[A-Za-z]:[/\\]').hasMatch(p) || p.startsWith(r'\\') || p.startsWith('/');
+}
+
+/// Joins a workspace root directory with a relative file path preserving Windows or POSIX separators.
+String joinRemotePath(String baseDir, String relPath) {
+  final sep = baseDir.contains(r'\') && !baseDir.contains('/') ? r'\' : '/';
+  final cleanBase = baseDir.replaceAll(RegExp(r'[/\\]+$'), '');
+  final cleanRel = relPath.replaceFirst(RegExp(r'^(\.[/\\])+'), '').replaceAll(RegExp(r'^[/\\]+'), '');
+  if (cleanBase.isEmpty) return cleanRel;
+  if (cleanRel.isEmpty) return cleanBase;
+  final normalizedRel = sep == r'\' ? cleanRel.replaceAll('/', r'\') : cleanRel.replaceAll(r'\', '/');
+  return '$cleanBase$sep$normalizedRel';
+}
+
+/// Maps a Codex or Antigravity tool step name to a native DSH [ToolGlyph] name.
+String mapRemoteToolGlyphName(String rawName) {
+  final lower = rawName.toLowerCase();
+  if (lower.startsWith('命令') ||
+      lower.contains('command') ||
+      lower.contains('bash') ||
+      lower.contains('shell') ||
+      lower.contains('pwsh') ||
+      lower.contains('terminal')) {
+    return 'bash';
+  }
+  if (lower.startsWith('文件变更') ||
+      lower.contains('edit') ||
+      lower.contains('write') ||
+      lower.contains('replace') ||
+      lower.contains('patch') ||
+      lower.contains('filechange')) {
+    return 'edit';
+  }
+  if (lower.startsWith('查看图片') || lower.startsWith('图片') || lower.contains('image')) {
+    return 'read_image';
+  }
+  if (lower.contains('read') || lower.contains('view_file') || lower.contains('cat')) {
+    return 'read';
+  }
+  if (lower.startsWith('搜索') || lower.contains('web') || lower.contains('search_web') || lower.contains('fetch')) {
+    return 'web_search';
+  }
+  if (lower.contains('grep') || lower.contains('find') || lower.contains('glob') || lower.contains('list')) {
+    return 'grep';
+  }
+  if (lower.contains('subagent') || lower.contains('子代理')) {
+    return 'subagent';
+  }
+  if (lower.startsWith('mcp:') || lower.startsWith('mcp__')) {
+    return 'mcp__tool';
+  }
+  return 'tool';
+}
+
 /// Extracts likely clickable file paths from markdown/message text (ignoring http/https URLs).
 List<String> extractRemoteFilePaths(String text, {int maxPaths = 8}) {
   if (text.isEmpty) return const [];
@@ -600,9 +700,7 @@ List<String> extractRemoteFilePaths(String text, {int maxPaths = 8}) {
 
   void addCandidate(String raw) {
     if (found.length >= maxPaths) return;
-    var cleaned = raw.trim();
-    // Strip trailing punctuation or :line(:col) suffix.
-    cleaned = cleaned.replaceFirst(RegExp(r':\d+(?::\d+)?$'), '');
+    var cleaned = normalizeRemoteFilePath(raw);
     cleaned = cleaned.replaceAll(RegExp(r'[.,;:]+$'), '');
     if (cleaned.isEmpty || cleaned.length > 260) return;
     final lower = cleaned.toLowerCase();

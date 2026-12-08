@@ -11,6 +11,7 @@ import 'package:dsh_remote/dsh_remote.dart';
 
 import 'remote_agent_history_parser.dart';
 import 'remote_agent_models.dart';
+import 'remote_agent_upload.dart';
 import 'remote_agent_uuid.dart';
 
 const int _codexTransferChunkBytes = 512 * 1024;
@@ -434,11 +435,13 @@ class CodexRemoteAdapter {
     });
   }
 
-  /// Sends a text prompt to a Codex thread (`thread/resume` + `turn/start`).
+  /// Sends a text/image prompt to a Codex thread (`thread/resume` + `turn/start`).
+  /// Uses chunked transfer automatically when inline images are attached.
   /// Returns the new turnId if provided.
   Future<String?> sendPrompt(
     String threadId,
     String text, {
+    List<({String mediaType, Uint8List bytes})> images = const [],
     String? model,
     String? effort,
     String? permissionPreset,
@@ -451,21 +454,51 @@ class CodexRemoteAdapter {
         if (e.code != 'CODEX_UPSTREAM_ERROR' && e.code != 'CODEX_THREAD_UNMATERIALIZED') rethrow;
       }
     }
-    final result = await call('turn/start', {
-      'threadId': threadId,
-      'input': [
-        {'type': 'text', 'text': text},
-      ],
-      if (model != null && model.isNotEmpty) 'model': model,
-      if (effort != null && effort.isNotEmpty) 'effort': effort,
-      if (permissionPreset != null && permissionPreset.isNotEmpty) 'permissionPreset': permissionPreset,
-    });
+    final input = <Map<String, Object?>>[
+      if (text.isNotEmpty) {'type': 'text', 'text': text},
+      for (final img in images)
+        {
+          'type': 'image',
+          'mediaType': img.mediaType,
+          'data': base64Encode(img.bytes),
+        },
+    ];
+    if (input.isEmpty) return null;
+    final result = await call(
+      'turn/start',
+      {
+        'threadId': threadId,
+        'input': input,
+        if (model != null && model.isNotEmpty) 'model': model,
+        if (effort != null && effort.isNotEmpty) 'effort': effort,
+        if (permissionPreset != null && permissionPreset.isNotEmpty) 'permissionPreset': permissionPreset,
+      },
+      useTransfer: images.isNotEmpty,
+      timeout: const Duration(seconds: 90),
+    );
     if (result is Map) {
       final turn = result['turn'];
       if (turn is Map) return _str(turn['id']);
       return _str(result['turnId']);
     }
     return null;
+  }
+
+  /// Uploads a file directly into the Codex thread's workspace root via `workspace.upload.*`.
+  Future<RemoteUploadedFile> uploadWorkspaceFile(
+    String threadId, {
+    required String name,
+    required Uint8List bytes,
+    void Function(int sent, int total)? onProgress,
+  }) {
+    return uploadRemoteWorkspaceFile(
+      rpc,
+      scopedSessionId: 'codex:$threadId',
+      name: name,
+      bytes: bytes,
+      uuidGenerator: _uuid,
+      onProgress: onProgress,
+    );
   }
 
   /// Renames a Codex thread (`thread/name/set`).

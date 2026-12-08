@@ -1,19 +1,40 @@
 // [custom:remote-agents]
-// Native DSH-Go-styled chat screen for remote Codex and Antigravity sessions.
-// Reuses DSH Go's GlassSurface, DshSurfaces, AppShape, FileGlyph, and MarkdownBody,
-// with native-style model/effort pills, mode/permission switcher, clickable files,
-// workspace browser, inline images, and paginated history loading.
+// Unified native DSH-Go chat screen for remote Codex and Antigravity sessions.
+// Directly reuses DSH Go's ChatHeader, Composer, AttachButton, ComposerTray,
+// UserBubble, ThinkingPill, StreamRowFrame/StreamThread, ToolGlyph, FileGlyph,
+// CodeBlock, and MarkdownBody so visual style and ergonomics match DSH 1:1.
 
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/attachments.dart'
+    show
+        DraftAttachment,
+        PickedAttachments,
+        attachmentBudgetProblem,
+        attachmentPickerProvider,
+        attachmentProblem,
+        maxAttachments,
+        totalAttachmentBytes;
 import '../../state/connection_state.dart';
+import '../../ui/chat/chat_header.dart';
+import '../../ui/chat/composer.dart';
+import '../../ui/chat/render/code_block.dart';
 import '../../ui/chat/render/markdown_body.dart';
+import '../../ui/chat/widgets/attachments.dart' show AttachButton, AttachSource, ComposerTray;
+import '../../ui/chat/widgets/plus_panel.dart' show PlusPanelMetrics;
+import '../../ui/chat/widgets/stream_row.dart';
+import '../../ui/chat/widgets/thinking_pill.dart';
+import '../../ui/chat/widgets/user_bubble.dart';
+import '../../ui/common/app_sheet.dart';
+import '../../ui/common/status_dot.dart';
+import '../../ui/common/tool_glyph.dart';
 import '../../ui/files/file_glyph.dart';
+import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
@@ -31,32 +52,61 @@ class RemoteAgentChatScreen extends ConsumerStatefulWidget {
 
 class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   final _inputController = TextEditingController();
+  final _focusNode = FocusNode();
   final _scrollController = ScrollController();
+  final _scrolledUnder = ValueNotifier<double>(0);
+  List<DraftAttachment> _drafts = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_onScroll);
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    final v = (_scrollController.offset / 16.0).clamp(0.0, 1.0);
+    if ((v - _scrolledUnder.value).abs() > 0.02) {
+      _scrolledUnder.value = v;
+    }
+  }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_onScroll);
     _inputController.dispose();
+    _focusNode.dispose();
     _scrollController.dispose();
+    _scrolledUnder.dispose();
     super.dispose();
   }
 
-  void _scrollToBottom() {
+  void _scrollToBottom({bool animate = true}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!_scrollController.hasClients) return;
-      _scrollController.animateTo(
-        _scrollController.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
+      final target = _scrollController.position.maxScrollExtent;
+      if (animate) {
+        _scrollController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      } else {
+        _scrollController.jumpTo(target);
+      }
     });
   }
 
   Future<void> _send() async {
     final text = _inputController.text.trim();
-    if (text.isEmpty) return;
+    if (text.isEmpty && _drafts.isEmpty) return;
+    final outgoingDrafts = _drafts;
     _inputController.clear();
+    if (_drafts.isNotEmpty) {
+      setState(() => _drafts = const []);
+    }
     _scrollToBottom();
-    await ref.read(remoteAgentChatProvider.notifier).sendMessage(text);
+    await ref.read(remoteAgentChatProvider.notifier).sendMessage(text, attachments: outgoingDrafts);
     _scrollToBottom();
   }
 
@@ -79,27 +129,266 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     }
   }
 
+  void _pasteContent(KeyboardInsertedContent content) {
+    final data = content.data;
+    if (data == null || data.isEmpty) return;
+    final ext = switch (content.mimeType) {
+      'image/jpeg' => 'jpg',
+      'image/gif' => 'gif',
+      'image/webp' => 'webp',
+      _ => 'png',
+    };
+    _addDrafts([DraftAttachment.sniff('image.$ext', data)]);
+  }
+
+  void _addDrafts(List<DraftAttachment> picked, {String? problem}) {
+    final room = maxAttachments - _drafts.length;
+    var heldBytes = totalAttachmentBytes(_drafts);
+    final ok = <DraftAttachment>[];
+    for (final a in picked) {
+      final p = attachmentProblem(a) ?? attachmentBudgetProblem(heldBytes, a);
+      if (p != null) {
+        problem ??= p;
+      } else if (ok.length < room) {
+        ok.add(a);
+        heldBytes += a.size;
+      } else {
+        problem ??= '单条消息最多附加 $maxAttachments 个附件';
+      }
+    }
+    if (ok.isNotEmpty) {
+      setState(() => _drafts = [..._drafts, ...ok]);
+    }
+    if (problem != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(problem)));
+    }
+  }
+
+  void _removeDraft(DraftAttachment a) {
+    setState(() => _drafts = [for (final d in _drafts) if (d.id != a.id) d]);
+  }
+
+  Future<void> _pickAttachment(AttachSource source) async {
+    final room = maxAttachments - _drafts.length;
+    if (room <= 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('附件数量已达上限')));
+      }
+      return;
+    }
+    final picker = ref.read(attachmentPickerProvider);
+    try {
+      final PickedAttachments picked = switch (source) {
+        AttachSource.gallery => PickedAttachments(await picker.pickImages(limit: room)),
+        AttachSource.camera => PickedAttachments([?await picker.takePhoto()]),
+        AttachSource.files => await picker.pickFiles(limit: room, heldBytes: totalAttachmentBytes(_drafts)),
+      };
+      if (!mounted) return;
+      _addDrafts(picked.attachments, problem: picked.problem);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      final msg = e.code.contains('denied') || e.code.contains('permission')
+          ? '请在系统设置中授予相册/相机/文件权限'
+          : '打开附件失败：${e.message ?? e.code}';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('读取附件失败：$e')));
+      }
+    }
+  }
+
+  Future<void> _openPlusSheet() async {
+    _focusNode.unfocus();
+    final chat = ref.read(remoteAgentChatProvider);
+    final scheme = Theme.of(context).colorScheme;
+    final dsh = DshColors.of(context);
+    final isDark = scheme.brightness == Brightness.dark;
+    final cardFill = isDark
+        ? Colors.white.withValues(alpha: 0.06)
+        : scheme.surfaceContainerHighest.withValues(alpha: 0.55);
+
+    final action = await showAppSheet<String>(
+      context,
+      glass: true,
+      builder: (sheetCtx) {
+        final modelLabel = chat.selectedModel != null
+            ? (chat.selectedModel!.reasoningEffort != null
+                  ? '${chat.selectedModel!.displayName} · ${formatRemoteEffortLabel(chat.selectedModel!.reasoningEffort!)}'
+                  : chat.selectedModel!.displayName)
+            : '选择模型';
+        final permLabel = formatRemotePermissionLabel(chat.permissionPreset);
+        final modeLabel = chat.currentMode?.name;
+
+        Widget tile({
+          required IconData icon,
+          required String label,
+          required Color color,
+          required String value,
+        }) {
+          return Expanded(
+            child: InkWell(
+              borderRadius: AppShape.radiusMd,
+              onTap: () => Navigator.of(sheetCtx).pop(value),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: PlusPanelMetrics.square,
+                      height: PlusPanelMetrics.square,
+                      decoration: ShapeDecoration(
+                        color: color.withValues(alpha: isDark ? 0.2 : 0.12),
+                        shape: Squircle.border(16),
+                      ),
+                      child: Icon(icon, size: 26, color: color),
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: scheme.onSurface),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(PlusPanelMetrics.side, 6, PlusPanelMetrics.side, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    tile(icon: Icons.photo_library_outlined, label: '相册', color: const Color(0xFF3B82F6), value: 'gallery'),
+                    const SizedBox(width: PlusPanelMetrics.gap),
+                    tile(icon: Icons.photo_camera_outlined, label: '拍照', color: const Color(0xFF10B981), value: 'camera'),
+                    const SizedBox(width: PlusPanelMetrics.gap),
+                    tile(icon: Icons.attach_file_rounded, label: '传文件', color: const Color(0xFFF59E0B), value: 'files'),
+                    const SizedBox(width: PlusPanelMetrics.gap),
+                    tile(icon: Icons.folder_open_rounded, label: '工作区', color: const Color(0xFF8B5CF6), value: 'workspace'),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Padding(
+                  padding: const EdgeInsets.only(left: 4, bottom: 8),
+                  child: Text('本对话', style: groupTitleStyle(sheetCtx)),
+                ),
+                Material(
+                  color: cardFill,
+                  shape: AppShape.card,
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    children: [
+                      ListTile(
+                        dense: true,
+                        leading: Icon(Icons.auto_awesome_rounded, size: 19, color: scheme.primary),
+                        title: const Text('模型与思考深度', style: TextStyle(fontSize: 14)),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 150),
+                              child: Text(
+                                modelLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 12.5, color: dsh.textTertiary),
+                              ),
+                            ),
+                            Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary),
+                          ],
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('model'),
+                      ),
+                      Divider(height: 1, indent: 48, color: scheme.outlineVariant.withValues(alpha: 0.4)),
+                      ListTile(
+                        dense: true,
+                        leading: Icon(
+                          chat.permissionPreset == 'danger-full-access' ? Icons.bolt_rounded : Icons.shield_outlined,
+                          size: 19,
+                          color: chat.permissionPreset == 'danger-full-access'
+                              ? const Color(0xFFF59E0B)
+                              : scheme.onSurfaceVariant,
+                        ),
+                        title: Text(modeLabel != null ? '模式与权限' : '权限策略', style: const TextStyle(fontSize: 14)),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              modeLabel != null ? '$modeLabel · $permLabel' : permLabel,
+                              style: TextStyle(fontSize: 12.5, color: dsh.textTertiary),
+                            ),
+                            Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary),
+                          ],
+                        ),
+                        onTap: () => Navigator.of(sheetCtx).pop('permission'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+
+    if (!mounted || action == null) return;
+    switch (action) {
+      case 'gallery':
+        await _pickAttachment(AttachSource.gallery);
+      case 'camera':
+        await _pickAttachment(AttachSource.camera);
+      case 'files':
+        await _pickAttachment(AttachSource.files);
+      case 'workspace':
+        if (ref.read(remoteAgentChatProvider).conversation != null) {
+          await showRemoteWorkspaceBrowser(context, ref);
+        } else if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先打开或发送消息建立对话后再浏览工作区')));
+        }
+      case 'model':
+        await showRemoteModelSheet(context, ref);
+      case 'permission':
+        await showRemoteModeAndPermissionSheet(context, ref);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final backend = ref.watch(remoteAgentBackendProvider);
     final caps = ref.watch(remoteAgentCapabilitiesProvider);
     final activeAgyBackend = ref.watch(remoteAgentAgyBackendProvider);
     final chat = ref.watch(remoteAgentChatProvider);
+    final connected = ref.watch(remoteAgentRpcProvider) != null;
     final hostLabel = ref.watch(activeConnectionProvider).value?.label ?? '远程主机';
     final scheme = Theme.of(context).colorScheme;
-    final surfaces = DshSurfaces.of(context);
-    final topPad = MediaQuery.paddingOf(context).top;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final bottomPad = MediaQuery.paddingOf(context).bottom;
+    final headerHeight = ChatHeader.heightOf(context);
 
-    // Only auto-scroll to bottom when appending new entries (not when loading older history).
-    ref.listen<(int, bool)>(
-      remoteAgentChatProvider.select((s) => (s.entries.length, s.loadingOlder)),
+    // Jump to bottom on conversation switch; animate on newly appended entries (not when loading older).
+    ref.listen<(String?, int, bool)>(
+      remoteAgentChatProvider.select((s) => (s.conversation?.id, s.entries.length, s.loadingOlder)),
       (prev, next) {
-        final prevCount = prev?.$1 ?? 0;
-        final wasLoadingOlder = prev?.$2 ?? false;
-        if (!wasLoadingOlder && !next.$2 && next.$1 > prevCount) {
-          _scrollToBottom();
+        if (prev?.$1 != next.$1) {
+          _scrolledUnder.value = 0;
+          _scrollToBottom(animate: false);
+          return;
+        }
+        final prevCount = prev?.$2 ?? 0;
+        final wasLoadingOlder = prev?.$3 ?? false;
+        if (!wasLoadingOlder && !next.$3 && next.$2 > prevCount) {
+          _scrollToBottom(animate: true);
         }
       },
     );
@@ -109,354 +398,245 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
         : null;
     final backendDisplay = agyProfileLabel != null ? 'AGY $agyProfileLabel' : backend.label;
     final title = chat.conversation?.title ?? '$backendDisplay 新对话';
-    final statusText = chat.streaming
-        ? '生成中…'
-        : (chat.loading ? '加载记录…' : '$backendDisplay · $hostLabel');
 
-    final selectedModel = chat.selectedModel;
-    final modelPillText = () {
-      if (selectedModel != null) {
-        final eff = selectedModel.reasoningEffort;
-        return (eff != null && eff.isNotEmpty)
-            ? '${selectedModel.displayName} · ${formatRemoteEffortLabel(eff)}'
-            : selectedModel.displayName;
-      }
-      if (chat.loadingModels) return '加载模型…';
-      return '选择模型';
+    final (StatusTone tone, String statusLabel) = () {
+      if (!connected) return (StatusTone.idle, '未连接');
+      if (chat.uploading) return (StatusTone.busy, chat.uploadStatus ?? '上传中');
+      if (chat.streaming) return (StatusTone.busy, '生成中');
+      if (chat.loading) return (StatusTone.busy, '加载中');
+      if (chat.syncing) return (StatusTone.ok, '同步中');
+      return (StatusTone.ok, backendDisplay);
     }();
 
-    final modeOrPermText = () {
-      final mode = chat.currentMode;
-      if (mode != null) return mode.name;
-      return formatRemotePermissionLabel(chat.permissionPreset);
-    }();
+    final wsFolder = chat.conversation?.cwd != null && chat.conversation!.cwd!.isNotEmpty
+        ? remoteWorkspaceBasename(chat.conversation!.cwd!)
+        : null;
+    final detailLabel = wsFolder != null ? '$hostLabel · $wsFolder' : hostLabel;
 
     final itemCount = chat.entries.length + (chat.hasMoreHistory ? 1 : 0);
 
-    return Column(
+    return Stack(
       children: [
-        // Floating glass chrome header matching DSH Go's ChatHeader
-        Padding(
-          padding: EdgeInsets.fromLTRB(12, topPad + 8, 12, 8),
-          child: Row(
-            children: [
-              GlassSurface(
-                tier: GlassTier.chrome,
-                circle: true,
-                padding: const EdgeInsets.all(10),
-                onTap: widget.onOpenDrawer,
-                child: Icon(Icons.menu_rounded, size: 20, color: scheme.onSurface),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: GlassSurface(
-                  tier: GlassTier.chrome,
-                  stadium: true,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                  onTap: widget.onOpenDrawer,
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                          color: scheme.onSurface,
-                        ),
-                      ),
-                      const SizedBox(height: 1),
-                      Row(
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            margin: const EdgeInsets.only(right: 5),
-                            decoration: BoxDecoration(
-                              color: chat.streaming ? const Color(0xFF22C55E) : scheme.primary,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          Expanded(
-                            child: Text(
-                              statusText,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (chat.conversation != null) ...[
-                const SizedBox(width: 6),
-                GlassSurface(
-                  tier: GlassTier.chrome,
-                  circle: true,
-                  padding: const EdgeInsets.all(10),
-                  onTap: () => unawaited(showRemoteWorkspaceBrowser(context, ref)),
-                  child: Icon(Icons.folder_open_rounded, size: 19, color: scheme.onSurface),
-                ),
-              ],
-              const SizedBox(width: 6),
-              GlassSurface(
-                tier: GlassTier.chrome,
-                circle: true,
-                padding: const EdgeInsets.all(10),
-                onTap: _newChat,
-                child: Icon(Icons.add_rounded, size: 20, color: scheme.onSurface),
-              ),
-            ],
-          ),
-        ),
-
-        // Error banner
-        if (chat.error != null)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: GlassSurface(
-              tier: GlassTier.card,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(
-                children: [
-                  Icon(Icons.warning_amber_rounded, size: 17, color: scheme.error),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(chat.error!, style: TextStyle(fontSize: 12.5, color: scheme.error)),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-        // Messages list
-        Expanded(
-          child: chat.loading && chat.entries.isEmpty
-              ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-              : chat.entries.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(28),
-                    child: GlassSurface(
-                      tier: GlassTier.card,
-                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            backend == RemoteAgentKind.codex ? Icons.terminal_rounded : Icons.auto_awesome_rounded,
-                            size: 28,
-                            color: scheme.primary,
-                          ),
-                          const SizedBox(height: 10),
-                          Text(
-                            '已切换到远程 $backendDisplay',
-                            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: scheme.onSurface),
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            chat.conversation == null
-                                ? '直接发送消息开始新对话，或左滑打开抽屉选择已有会话。'
-                                : '在下方可切换模型与权限，直接输入消息即可驱动电脑上的 $backendDisplay。',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                )
-              : ListView.builder(
-                  controller: _scrollController,
-                  padding: const EdgeInsets.fromLTRB(AppSpace.gutter, 8, AppSpace.gutter, 16),
-                  itemCount: itemCount,
-                  itemBuilder: (context, index) {
-                    if (chat.hasMoreHistory && index == 0) {
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 14),
-                        child: Center(
-                          child: GlassSurface(
-                            tier: GlassTier.pill,
-                            stadium: true,
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                            onTap: chat.loadingOlder
-                                ? null
-                                : () => unawaited(ref.read(remoteAgentChatProvider.notifier).loadOlderHistory()),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (chat.loadingOlder)
-                                  const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 2))
-                                else
-                                  Icon(Icons.history_rounded, size: 15, color: scheme.primary),
-                                const SizedBox(width: 6),
-                                Text(
-                                  chat.loadingOlder ? '加载更早消息…' : '加载更早消息',
-                                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: scheme.primary),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                      );
-                    }
-                    final entry = chat.entries[chat.hasMoreHistory ? index - 1 : index];
-                    return Padding(
-                      padding: const EdgeInsets.only(bottom: 14),
-                      child: _ChatEntryTile(
-                        entry: entry,
-                        surfaces: surfaces,
-                        onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
-                        onExpandDetail: (toolId, detailId) => unawaited(
-                          ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-        ),
-
-        // Pending tool approval cards
-        for (final req in chat.pendingApprovals)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-            child: GlassSurface(
-              tier: GlassTier.card,
-              padding: const EdgeInsets.all(14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Icon(Icons.shield_outlined, size: 18, color: scheme.primary),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          req.toolName,
-                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurface),
-                        ),
-                      ),
-                    ],
-                  ),
-                  if (req.detail != null && req.detail!.isNotEmpty) ...[
-                    const SizedBox(height: 6),
-                    Text(
-                      req.detail!,
-                      maxLines: 5,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
-                    ),
-                  ],
-                  const SizedBox(height: 10),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      OutlinedButton(
-                        onPressed: () => ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: false),
-                        child: const Text('拒绝'),
-                      ),
-                      const SizedBox(width: 10),
-                      FilledButton(
-                        onPressed: () => ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: true),
-                        child: const Text('允许'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-
-        // Floating glass composer matching native DSH Go layout (input + control pills row)
-        Padding(
-          padding: EdgeInsets.fromLTRB(12, 4, 12, (bottomInset > 0 ? bottomInset : bottomPad) + 10),
-          child: GlassSurface(
-            tier: GlassTier.chrome,
-            borderRadius: AppShape.radiusXl,
-            padding: const EdgeInsets.fromLTRB(14, 6, 8, 8),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: _inputController,
-                  minLines: 1,
-                  maxLines: 5,
-                  textInputAction: TextInputAction.newline,
-                  decoration: InputDecoration(
-                    hintText: '给远程 $backendDisplay 发消息…',
-                    border: InputBorder.none,
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
-                    filled: false,
-                    isDense: true,
-                    contentPadding: const EdgeInsets.symmetric(vertical: 8),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Row(
-                  children: [
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            _ComposerPill(
-                              icon: Icons.auto_awesome_rounded,
-                              label: modelPillText,
-                              onTap: () => unawaited(showRemoteModelSheet(context, ref)),
-                            ),
-                            const SizedBox(width: 6),
-                            _ComposerPill(
-                              icon: chat.permissionPreset == 'danger-full-access'
-                                  ? Icons.bolt_rounded
-                                  : Icons.shield_outlined,
-                              label: modeOrPermText,
-                              accentColor: chat.permissionPreset == 'danger-full-access'
-                                  ? const Color(0xFFF59E0B)
-                                  : null,
-                              onTap: () => unawaited(showRemoteModeAndPermissionSheet(context, ref)),
-                            ),
-                            if (chat.conversation != null) ...[
-                              const SizedBox(width: 6),
-                              _ComposerPill(
-                                icon: Icons.folder_outlined,
-                                label: '文件',
-                                onTap: () => unawaited(showRemoteWorkspaceBrowser(context, ref)),
+        // Main scrollable chat body + bottom composer column
+        Column(
+          children: [
+            Expanded(
+              child: chat.loading && chat.entries.isEmpty
+                  ? Padding(
+                      padding: EdgeInsets.only(top: headerHeight),
+                      child: const Center(child: CircularProgressIndicator(strokeWidth: 2)),
+                    )
+                  : chat.entries.isEmpty
+                  ? Padding(
+                      padding: EdgeInsets.fromLTRB(28, headerHeight + 12, 28, 12),
+                      child: Center(
+                        child: GlassSurface(
+                          tier: GlassTier.card,
+                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                backend == RemoteAgentKind.codex
+                                    ? Icons.terminal_rounded
+                                    : Icons.auto_awesome_rounded,
+                                size: 28,
+                                color: scheme.primary,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                '已切换到远程 $backendDisplay',
+                                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: scheme.onSurface),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                chat.conversation == null
+                                    ? '直接发送消息或点左下角 ＋ 上传图片/文件，也可左滑打开抽屉选择会话。'
+                                    : '点击顶栏模型切换模型与深度，点左下角 ＋ 可上传图片/文件或浏览工作区。',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant, height: 1.45),
                               ),
                             ],
-                          ],
+                          ),
                         ),
                       ),
+                    )
+                  : ListView.builder(
+                      controller: _scrollController,
+                      padding: EdgeInsets.fromLTRB(AppSpace.gutter, headerHeight + 8, AppSpace.gutter, 16),
+                      itemCount: itemCount,
+                      itemBuilder: (context, index) {
+                        if (chat.hasMoreHistory && index == 0) {
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: Center(
+                              child: GlassSurface(
+                                tier: GlassTier.pill,
+                                stadium: true,
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                onTap: chat.loadingOlder
+                                    ? null
+                                    : () => unawaited(ref.read(remoteAgentChatProvider.notifier).loadOlderHistory()),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    if (chat.loadingOlder)
+                                      const SizedBox(
+                                        width: 13,
+                                        height: 13,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    else
+                                      Icon(Icons.history_rounded, size: 15, color: scheme.primary),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      chat.loadingOlder ? '加载更早消息…' : '加载更早消息',
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: scheme.primary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                        final entryIndex = chat.hasMoreHistory ? index - 1 : index;
+                        final entry = chat.entries[entryIndex];
+                        final nextRole = entryIndex + 1 < chat.entries.length ? chat.entries[entryIndex + 1].role : null;
+                        final gap = (nextRole != null && nextRole != entry.role) ? AppSpace.betweenTurns : AppSpace.md;
+                        return Padding(
+                          padding: EdgeInsets.only(bottom: gap),
+                          child: _UnifiedChatEntry(
+                            entry: entry,
+                            onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
+                            onExpandDetail: (toolId, detailId) => unawaited(
+                              ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
+                            ),
+                          ),
+                        );
+                      },
                     ),
-                    const SizedBox(width: 8),
-                    if (chat.streaming)
-                      IconButton.filled(
-                        style: IconButton.styleFrom(
-                          backgroundColor: scheme.errorContainer,
-                          foregroundColor: scheme.error,
-                          minimumSize: const Size(38, 38),
-                        ),
-                        tooltip: '停止生成',
-                        onPressed: () => ref.read(remoteAgentChatProvider.notifier).interrupt(),
-                        icon: const Icon(Icons.stop_rounded, size: 20),
-                      )
-                    else
-                      IconButton.filled(
-                        style: IconButton.styleFrom(minimumSize: const Size(38, 38)),
-                        tooltip: '发送',
-                        onPressed: _send,
-                        icon: const Icon(Icons.arrow_upward_rounded, size: 20),
-                      ),
-                  ],
-                ),
-              ],
             ),
+
+            // Error / upload status banner above composer
+            if (chat.error != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: GlassSurface(
+                  tier: GlassTier.card,
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Row(
+                    children: [
+                      Icon(Icons.warning_amber_rounded, size: 17, color: scheme.error),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(chat.error!, style: TextStyle(fontSize: 12.5, color: scheme.error)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+            // Pending tool approval cards (matching DSH ApprovalCard tone)
+            for (final req in chat.pendingApprovals)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                child: GlassSurface(
+                  tier: GlassTier.card,
+                  borderRadius: AppShape.radiusLg,
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(Icons.shield_outlined, size: 18, color: scheme.primary),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              req.toolName,
+                              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurface),
+                            ),
+                          ),
+                        ],
+                      ),
+                      if (req.detail != null && req.detail!.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          req.detail!,
+                          maxLines: 5,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          OutlinedButton(
+                            onPressed: () =>
+                                ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: false),
+                            child: const Text('拒绝'),
+                          ),
+                          const SizedBox(width: 10),
+                          FilledButton(
+                            onPressed: () =>
+                                ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: true),
+                            child: const Text('允许'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+            // Native DSH-Go Composer (exact same 28dp chrome-glass pill, + AttachButton, ComposerTray, send/stop key)
+            Padding(
+              padding: EdgeInsets.fromLTRB(12, 4, 12, (bottomInset > 0 ? bottomInset : bottomPad) + 8),
+              child: Composer(
+                controller: _inputController,
+                focusNode: _focusNode,
+                connected: connected,
+                running: chat.streaming,
+                busy: chat.uploading,
+                onSend: _send,
+                onStop: () => unawaited(ref.read(remoteAgentChatProvider.notifier).interrupt()),
+                placeholder: '给远程 $backendDisplay 发消息…',
+                leading: AttachButton(onPressed: chat.uploading ? null : () => unawaited(_openPlusSheet())),
+                tray: _drafts.isEmpty ? null : ComposerTray(items: _drafts, onRemove: _removeDraft),
+                hasAttachments: _drafts.isNotEmpty,
+                onContentInserted: _pasteContent,
+                maxLines: Composer.linesFor(context),
+                keyboardInset: bottomInset,
+              ),
+            ),
+          ],
+        ),
+
+        // Floating native DSH-Go ChatHeader with ModelChip (exact 1:1 visual parity with DSH)
+        Positioned(
+          top: 0,
+          left: 0,
+          right: 0,
+          child: ChatHeader(
+            title: title,
+            status: HeaderStatus(tone, statusLabel),
+            detail: detailLabel,
+            trailing: _RemoteModelChip(
+              selection: chat.selectedModel,
+              loading: chat.loadingModels,
+              onTap: () => unawaited(showRemoteModelSheet(context, ref)),
+            ),
+            onOpenDrawer: widget.onOpenDrawer,
+            onTitleTap: chat.conversation != null
+                ? () => unawaited(showRemoteWorkspaceBrowser(context, ref))
+                : widget.onOpenDrawer,
+            onNewChat: _newChat,
+            scrolledUnder: _scrolledUnder,
           ),
         ),
       ],
@@ -464,47 +644,53 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   }
 }
 
-class _ComposerPill extends StatelessWidget {
-  const _ComposerPill({
-    required this.icon,
-    required this.label,
+/// Top-bar model capsule matching native DSH-Go's `ModelChip` (`✦ Model · Effort ⌄`).
+class _RemoteModelChip extends StatelessWidget {
+  const _RemoteModelChip({
+    required this.selection,
+    required this.loading,
     required this.onTap,
-    this.accentColor,
   });
 
-  final IconData icon;
-  final String label;
+  final RemoteModelSelection? selection;
+  final bool loading;
   final VoidCallback onTap;
-  final Color? accentColor;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final fg = accentColor ?? scheme.onSurface;
-    return Material(
-      color: (accentColor ?? scheme.onSurface).withValues(alpha: 0.07),
-      shape: const StadiumBorder(),
-      child: InkWell(
-        customBorder: const StadiumBorder(),
-        onTap: onTap,
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dsh = DshColors.of(context);
+    final name = selection?.displayName ?? (loading ? '模型…' : '模型');
+    final effort = selection?.reasoningEffort;
+    final effortText = (effort != null && effort.isNotEmpty) ? formatRemoteEffortLabel(effort) : null;
+    final style = theme.textTheme.labelMedium?.copyWith(fontSize: 13, color: colors.onSurface);
+
+    return GlassSurface(
+      tier: GlassTier.chrome,
+      style: DshThemeStyle.of(context).headerGlass(colors),
+      stadium: true,
+      grouped: true,
+      onTap: onTap,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 44, maxWidth: 168),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          padding: const EdgeInsets.fromLTRB(12, 0, 8, 0),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 14, color: accentColor ?? scheme.primary),
+              Icon(Icons.auto_awesome_rounded, size: 13.5, color: colors.primary),
               const SizedBox(width: 5),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 160),
+              Flexible(
                 child: Text(
-                  label,
+                  effortText != null ? '$name · $effortText' : name,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: fg),
+                  style: style,
                 ),
               ),
               const SizedBox(width: 2),
-              Icon(Icons.keyboard_arrow_down_rounded, size: 14, color: scheme.onSurfaceVariant),
+              Icon(AppIcons.expand, size: 15, color: dsh.textTertiary),
             ],
           ),
         ),
@@ -513,56 +699,41 @@ class _ComposerPill extends StatelessWidget {
   }
 }
 
-class _ChatEntryTile extends StatelessWidget {
-  const _ChatEntryTile({
+class _UnifiedChatEntry extends StatelessWidget {
+  const _UnifiedChatEntry({
     required this.entry,
-    required this.surfaces,
     required this.onOpenFile,
     required this.onExpandDetail,
   });
 
   final RemoteChatEntry entry;
-  final DshSurfaces surfaces;
   final ValueChanged<String> onOpenFile;
   final void Function(String toolId, String detailId) onExpandDetail;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final dsh = DshColors.of(context);
+
+    // 1. User message -> native DSH UserBubble!
     if (entry.role == RemoteMessageRole.user) {
-      return Align(
-        alignment: AlignmentDirectional.centerEnd,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: MediaQuery.sizeOf(context).width * 0.84),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              if (entry.images.isNotEmpty) ...[
-                _ImageStrip(images: entry.images),
-                const SizedBox(height: 6),
-              ],
-              if (entry.text.isNotEmpty)
-                Material(
-                  color: surfaces.userBubble,
-                  shape: AppShape.bubble,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    child: SelectableText(
-                      entry.text,
-                      style: TextStyle(fontSize: 15, height: 1.45, color: surfaces.onUserBubble),
-                    ),
-                  ),
-                ),
-              if (entry.filePaths.isNotEmpty) ...[
-                const SizedBox(height: 6),
-                _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
-              ],
-            ],
-          ),
-        ),
+      final hasVisualAttachments = entry.images.isNotEmpty || entry.filePaths.isNotEmpty;
+      return UserBubble(
+        text: entry.text,
+        attachments: !hasVisualAttachments
+            ? null
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (entry.images.isNotEmpty) _ImageStrip(images: entry.images),
+                  if (entry.images.isNotEmpty && entry.filePaths.isNotEmpty) const SizedBox(height: 6),
+                  if (entry.filePaths.isNotEmpty) _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
+                ],
+              ),
       );
     }
 
+    // 2. Error row
     if (entry.role == RemoteMessageRole.error) {
       return GlassSurface(
         tier: GlassTier.card,
@@ -571,114 +742,181 @@ class _ChatEntryTile extends StatelessWidget {
       );
     }
 
+    // 3. Assistant turn -> native ThinkingPill + borderless StreamRow tool rows + full-width MarkdownBody!
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (entry.reasoning.isNotEmpty) ...[
-          _CollapsibleSection(
-            icon: Icons.psychology_outlined,
-            title: entry.streaming && entry.text.isEmpty ? '思考中…' : '思考过程',
-            initiallyExpanded: false,
-            child: MarkdownBody(text: entry.reasoning, secondary: true, streaming: entry.streaming && entry.text.isEmpty),
+          ThinkingPill(
+            reasoning: entry.reasoning,
+            active: entry.streaming && entry.text.isEmpty,
+            streaming: entry.streaming,
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: AppSpace.inTurn),
         ],
         if (entry.tools.isNotEmpty) ...[
-          _CollapsibleSection(
-            icon: Icons.build_outlined,
-            title: '工具调用 (${entry.tools.length})',
-            initiallyExpanded: entry.tools.any((t) => t.isRunning),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final tool in entry.tools)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Icon(
-                              tool.isFailed
-                                  ? Icons.error_outline_rounded
-                                  : (tool.isRunning ? Icons.timelapse_rounded : Icons.check_circle_outline_rounded),
-                              size: 14,
-                              color: tool.isFailed
-                                  ? scheme.error
-                                  : (tool.isRunning ? scheme.primary : const Color(0xFF22C55E)),
-                            ),
-                            const SizedBox(width: 6),
-                            Expanded(
-                              child: Text(
-                                tool.name,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: scheme.onSurface),
-                              ),
-                            ),
-                          ],
-                        ),
-                        if (tool.filePaths.isNotEmpty) ...[
-                          const SizedBox(height: 5),
-                          _FilePathChips(paths: tool.filePaths, onTap: onOpenFile),
-                        ],
-                        if (tool.output != null && tool.output!.trim().isNotEmpty) ...[
-                          const SizedBox(height: 4),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: scheme.surfaceContainerHighest.withValues(alpha: 0.45),
-                              borderRadius: AppShape.radiusSm,
-                            ),
-                            child: SelectableText(
-                              tool.output!.length > 1400 ? '${tool.output!.substring(0, 1400)}…' : tool.output!,
-                              style: TextStyle(fontFamily: 'monospace', fontSize: 11.5, color: scheme.onSurfaceVariant),
-                            ),
-                          ),
-                        ],
-                        if (tool.remoteDetailId != null) ...[
-                          const SizedBox(height: 4),
-                          Align(
-                            alignment: AlignmentDirectional.centerStart,
-                            child: TextButton.icon(
-                              style: TextButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                              ),
-                              onPressed: () => onExpandDetail(tool.id, tool.remoteDetailId!),
-                              icon: const Icon(Icons.unfold_more_rounded, size: 15),
-                              label: const Text('展开完整输出', style: TextStyle(fontSize: 12)),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-              ],
+          for (final tool in entry.tools)
+            _RemoteStreamToolRow(
+              tool: tool,
+              onOpenFile: onOpenFile,
+              onExpandDetail: tool.remoteDetailId == null
+                  ? null
+                  : () => onExpandDetail(tool.id, tool.remoteDetailId!),
             ),
-          ),
-          const SizedBox(height: 8),
+          const SizedBox(height: AppSpace.inTurn),
         ],
         if (entry.images.isNotEmpty) ...[
           _ImageStrip(images: entry.images),
-          const SizedBox(height: 8),
+          const SizedBox(height: AppSpace.inTurn),
         ],
         if (entry.text.isNotEmpty)
-          MarkdownBody(text: entry.text, streaming: entry.streaming)
+          MarkdownBody(text: entry.text, streaming: entry.streaming, replyTypography: true)
         else if (entry.streaming && entry.reasoning.isEmpty && entry.tools.isEmpty)
-          Row(
-            children: [
-              const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-              const SizedBox(width: 8),
-              Text('正在等待响应…', style: TextStyle(fontSize: 13, color: scheme.onSurfaceVariant)),
-            ],
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
+              children: [
+                const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 8),
+                Text('正在等待响应…', style: TextStyle(fontSize: 13.5, color: dsh.textTertiary)),
+              ],
+            ),
           ),
         if (entry.filePaths.isNotEmpty) ...[
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
         ],
+        if (!entry.streaming && entry.text.isNotEmpty) ...[
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              InkWell(
+                borderRadius: AppShape.radiusSm,
+                onTap: () {
+                  unawaited(Clipboard.setData(ClipboardData(text: entry.text)));
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制回复内容')));
+                },
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(AppIcons.copy, size: 15, color: dsh.textTertiary),
+                      const SizedBox(width: 4),
+                      Text('复制', style: TextStyle(fontSize: 12, color: dsh.textTertiary)),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// Borderless 32dp tool step row matching native DSH-Go's `ToolRow` (`StreamRowFrame` + `ToolGlyph` + `StreamThread`).
+class _RemoteStreamToolRow extends StatefulWidget {
+  const _RemoteStreamToolRow({
+    required this.tool,
+    required this.onOpenFile,
+    this.onExpandDetail,
+  });
+
+  final RemoteToolStep tool;
+  final ValueChanged<String> onOpenFile;
+  final VoidCallback? onExpandDetail;
+
+  @override
+  State<_RemoteStreamToolRow> createState() => _RemoteStreamToolRowState();
+}
+
+class _RemoteStreamToolRowState extends State<_RemoteStreamToolRow> {
+  bool _expanded = false;
+
+  bool get _hasDetail =>
+      (widget.tool.output != null && widget.tool.output!.trim().isNotEmpty) ||
+      widget.tool.filePaths.isNotEmpty ||
+      widget.onExpandDetail != null;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final dsh = DshColors.of(context);
+    final tool = widget.tool;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        StreamRowFrame(
+          onTap: _hasDetail ? () => setState(() => _expanded = !_expanded) : null,
+          child: Row(
+            children: [
+              StreamLead(child: ToolGlyph(name: mapRemoteToolGlyphName(tool.name))),
+              const SizedBox(width: StreamRow.gap),
+              Expanded(
+                child: Text(
+                  tool.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: StreamRow.label(context),
+                ),
+              ),
+              const SizedBox(width: 6),
+              if (tool.isRunning)
+                const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.8))
+              else if (tool.isFailed)
+                Icon(Icons.error_outline_rounded, size: 15, color: scheme.error)
+              else if (_hasDetail)
+                StreamChevron(open: _expanded)
+              else
+                Icon(Icons.check_rounded, size: 14, color: dsh.textTertiary),
+            ],
+          ),
+        ),
+        if (_expanded && _hasDetail)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: StreamThread(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (tool.filePaths.isNotEmpty) ...[
+                    _FilePathChips(paths: tool.filePaths, onTap: widget.onOpenFile),
+                    const SizedBox(height: 6),
+                  ],
+                  if (tool.output != null && tool.output!.trim().isNotEmpty)
+                    Container(
+                      width: double.infinity,
+                      decoration: ShapeDecoration(
+                        color: dsh.codeWellBg,
+                        shape: AppShape.card,
+                      ),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      child: CodeBlock(
+                        code: tool.output!.length > 2400 ? '${tool.output!.substring(0, 2400)}…' : tool.output!,
+                        embedded: true,
+                        dense: true,
+                        maxHeight: 240,
+                      ),
+                    ),
+                  if (widget.onExpandDetail != null) ...[
+                    const SizedBox(height: 4),
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      ),
+                      onPressed: widget.onExpandDetail,
+                      icon: const Icon(Icons.unfold_more_rounded, size: 15),
+                      label: const Text('展开完整输出', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -854,65 +1092,6 @@ class _RemoteInlineImageCardState extends ConsumerState<_RemoteInlineImageCard> 
                 ],
               ),
             ),
-    );
-  }
-}
-
-class _CollapsibleSection extends StatefulWidget {
-  const _CollapsibleSection({
-    required this.icon,
-    required this.title,
-    required this.child,
-    this.initiallyExpanded = false,
-  });
-
-  final IconData icon;
-  final String title;
-  final Widget child;
-  final bool initiallyExpanded;
-
-  @override
-  State<_CollapsibleSection> createState() => _CollapsibleSectionState();
-}
-
-class _CollapsibleSectionState extends State<_CollapsibleSection> {
-  late bool _expanded = widget.initiallyExpanded;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    return GlassSurface(
-      tier: GlassTier.card,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          InkWell(
-            onTap: () => setState(() => _expanded = !_expanded),
-            child: Row(
-              children: [
-                Icon(widget.icon, size: 15, color: scheme.onSurfaceVariant),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    widget.title,
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: scheme.onSurfaceVariant),
-                  ),
-                ),
-                Icon(
-                  _expanded ? Icons.keyboard_arrow_up_rounded : Icons.keyboard_arrow_down_rounded,
-                  size: 18,
-                  color: scheme.onSurfaceVariant,
-                ),
-              ],
-            ),
-          ),
-          if (_expanded) ...[
-            const SizedBox(height: 8),
-            widget.child,
-          ],
-        ],
-      ),
     );
   }
 }

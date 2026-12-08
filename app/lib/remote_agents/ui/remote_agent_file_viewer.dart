@@ -1,6 +1,6 @@
 // [custom:remote-agents]
-// Native DSH-Go-styled remote workspace file browser and file/image previewer
-// for Codex (`harness.remote.call` -> `workspaceFiles/*`) and Antigravity (`dsh/toolCall`).
+// Native DSH-Go-styled remote workspace file browser (with direct upload),
+// out-of-workspace DSH-fallback file preview, and pinch-zoomable image viewer.
 
 import 'dart:async';
 
@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/attachments.dart' show attachmentPickerProvider;
 import '../../ui/chat/render/code_block.dart';
 import '../../ui/chat/render/markdown_body.dart';
 import '../../ui/chat/widgets/image_gallery.dart' show ZoomableImage;
@@ -35,7 +36,7 @@ Future<void> showRemoteWorkspaceBrowser(
 Future<void> openRemoteFilePreview(BuildContext context, WidgetRef ref, String path) {
   return Navigator.of(context).push<void>(
     MaterialPageRoute<void>(
-      builder: (_) => RemoteFilePreviewPage(path: path),
+      builder: (_) => RemoteFilePreviewPage(path: normalizeRemoteFilePath(path)),
     ),
   );
 }
@@ -62,6 +63,7 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
   late String _currentPath = widget.initialPath;
   List<RemoteFileEntry> _entries = const [];
   bool _loading = true;
+  bool _uploading = false;
   bool _truncated = false;
   String? _error;
 
@@ -91,6 +93,40 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
         _loading = false;
         _error = e.toString();
       });
+    }
+  }
+
+  Future<void> _uploadFiles() async {
+    if (_uploading) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      final picked = await ref.read(attachmentPickerProvider).pickFiles();
+      if (!mounted) return;
+      if (picked.attachments.isEmpty) {
+        if (picked.problem != null) {
+          messenger?.showSnackBar(SnackBar(content: Text(picked.problem!)));
+        }
+        return;
+      }
+      setState(() => _uploading = true);
+      final ctrl = ref.read(remoteAgentChatProvider.notifier);
+      final uploaded = <String>[];
+      for (final file in picked.attachments) {
+        final receipt = await ctrl.uploadWorkspaceFile(name: file.name, bytes: file.bytes);
+        uploaded.add(receipt.name);
+      }
+      if (!mounted) return;
+      setState(() => _uploading = false);
+      if (uploaded.isNotEmpty) {
+        messenger?.showSnackBar(
+          SnackBar(content: Text('已上传 ${uploaded.length} 个文件到工作区根目录：${uploaded.join('、')}')),
+        );
+        unawaited(_load(''));
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _uploading = false);
+      messenger?.showSnackBar(SnackBar(content: Text('上传失败：$e')));
     }
   }
 
@@ -134,6 +170,14 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
                         ),
                     ],
                   ),
+                ),
+                IconButton(
+                  tooltip: '上传文件到工作区',
+                  iconSize: 19,
+                  onPressed: _uploading ? null : _uploadFiles,
+                  icon: _uploading
+                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.upload_file_rounded),
                 ),
                 IconButton(
                   tooltip: '刷新',
@@ -204,7 +248,18 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
                   )
                 : _entries.isEmpty
                 ? Center(
-                    child: Text('此目录为空', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5)),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('此目录为空', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5)),
+                        const SizedBox(height: 12),
+                        FilledButton.tonalIcon(
+                          onPressed: _uploading ? null : _uploadFiles,
+                          icon: const Icon(Icons.upload_file_rounded, size: 18),
+                          label: const Text('传文件到工作区'),
+                        ),
+                      ],
+                    ),
                   )
                 : RefreshIndicator(
                     onRefresh: () => _load(_currentPath),
@@ -310,7 +365,8 @@ class _CrumbPill extends StatelessWidget {
   }
 }
 
-/// Full-screen preview page for a file in the active Codex / Antigravity workspace.
+/// Full-screen preview page for a file in the active Codex / Antigravity workspace
+/// (or outside the workspace via same-host native DSH fallback).
 class RemoteFilePreviewPage extends ConsumerStatefulWidget {
   const RemoteFilePreviewPage({super.key, required this.path});
 
@@ -357,7 +413,7 @@ class _RemoteFilePreviewPageState extends ConsumerState<RemoteFilePreviewPage> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = e.toString();
+        _error = e.toString().replaceFirst(RegExp(r'^RemoteRpcException\([^)]*\):\s*'), '');
       });
     }
   }
@@ -367,12 +423,21 @@ class _RemoteFilePreviewPageState extends ConsumerState<RemoteFilePreviewPage> {
     if (cur == null || cur.eof || _loadingMore) return;
     setState(() => _loadingMore = true);
     try {
+      final nextOffset = cur.usesLinePagination ? (cur.offset + max(cur.lines, 1)) : _accumulatedText.length;
       final next = await ref
           .read(remoteAgentChatProvider.notifier)
-          .readWorkspaceFileText(widget.path, offset: _accumulatedText.length, limit: 200000);
+          .readWorkspaceFileText(
+            cur.absolutePath.isNotEmpty ? cur.absolutePath : widget.path,
+            offset: nextOffset,
+            limit: 200000,
+            forceNativeDsh: cur.usesLinePagination,
+          );
       if (!mounted) return;
       setState(() {
-        _accumulatedText = '$_accumulatedText${next.text ?? ''}';
+        final chunk = next.text ?? '';
+        _accumulatedText = cur.usesLinePagination && _accumulatedText.isNotEmpty && chunk.isNotEmpty
+            ? '$_accumulatedText\n$chunk'
+            : '$_accumulatedText$chunk';
         _content = next;
         _loadingMore = false;
       });
@@ -380,10 +445,12 @@ class _RemoteFilePreviewPageState extends ConsumerState<RemoteFilePreviewPage> {
       if (!mounted) return;
       setState(() {
         _loadingMore = false;
-        _error = e.toString();
+        _error = e.toString().replaceFirst(RegExp(r'^RemoteRpcException\([^)]*\):\s*'), '');
       });
     }
   }
+
+  int max(int a, int b) => a > b ? a : b;
 
   @override
   Widget build(BuildContext context) {
@@ -442,11 +509,28 @@ class _RemoteFilePreviewPageState extends ConsumerState<RemoteFilePreviewPage> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(Icons.error_outline_rounded, size: 32, color: scheme.error),
-                    const SizedBox(height: 10),
-                    Text(_error!, textAlign: TextAlign.center, style: TextStyle(color: scheme.error, fontSize: 13.5)),
-                    const SizedBox(height: 14),
-                    FilledButton.tonal(onPressed: _load, child: const Text('重试')),
+                    Icon(Icons.folder_off_outlined, size: 34, color: scheme.onSurfaceVariant),
+                    const SizedBox(height: 12),
+                    Text(
+                      _error!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5, height: 1.5),
+                    ),
+                    const SizedBox(height: 16),
+                    Wrap(
+                      spacing: 10,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () {
+                            unawaited(Clipboard.setData(ClipboardData(text: widget.path)));
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制文件路径')));
+                          },
+                          icon: const Icon(Icons.copy_rounded, size: 16),
+                          label: const Text('复制路径'),
+                        ),
+                        FilledButton.tonal(onPressed: _load, child: const Text('重试')),
+                      ],
+                    ),
                   ],
                 ),
               ),
