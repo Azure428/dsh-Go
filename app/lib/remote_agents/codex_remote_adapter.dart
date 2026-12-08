@@ -435,6 +435,37 @@ class CodexRemoteAdapter {
     });
   }
 
+  /// Forks a Codex thread (`thread/fork`) into a new branch conversation, optionally up to [lastTurnId].
+  Future<RemoteAgentConversation?> forkThread(
+    String threadId, {
+    String? lastTurnId,
+    String? permissionPreset,
+    String? fallbackCwd,
+    String? fallbackTitle,
+  }) async {
+    final res = await call('thread/fork', {
+      'threadId': threadId,
+      if (lastTurnId != null && lastTurnId.isNotEmpty) 'lastTurnId': lastTurnId,
+      if (permissionPreset != null && permissionPreset.isNotEmpty) 'permissionPreset': permissionPreset,
+    });
+    if (res is Map) {
+      final rawThread = res['thread'] is Map ? res['thread'] as Map : res;
+      final parsed = parseThread(rawThread);
+      if (parsed != null) return parsed;
+      final newId = _str(rawThread['id']) ?? _str(res['threadId']);
+      if (newId != null && newId.isNotEmpty) {
+        return RemoteAgentConversation(
+          id: newId,
+          kind: RemoteAgentKind.codex,
+          title: fallbackTitle != null && fallbackTitle.isNotEmpty ? '$fallbackTitle (分支)' : 'Codex 分支对话',
+          cwd: fallbackCwd,
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+      }
+    }
+    return null;
+  }
+
   /// Sends a text/image prompt to a Codex thread (`thread/resume` + `turn/start`).
   /// Uses chunked transfer automatically when inline images are attached.
   /// Returns the new turnId if provided.

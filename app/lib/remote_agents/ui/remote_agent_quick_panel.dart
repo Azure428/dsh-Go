@@ -20,8 +20,10 @@ import '../../ui/shell/drawer/drawer_destination.dart';
 import '../../ui/shell/quick_panel.dart' show DrawerDestinationLook;
 import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
+import '../local_codex_bridge.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
+import 'local_codex_setup_sheet.dart';
 import 'remote_agent_file_viewer.dart';
 import 'remote_agent_model_sheet.dart';
 import 'remote_agent_quota_sheet.dart';
@@ -150,8 +152,10 @@ class _RemoteInfoPane extends ConsumerWidget {
     final chat = ref.watch(remoteAgentChatProvider);
     final quota = ref.watch(remoteAgentQuotaProvider).snapshot;
     final connected = ref.watch(remoteAgentRpcProvider) != null;
+    final isLocalCodex = ref.watch(isLocalCodexModeProvider);
+    final localCodex = isLocalCodex ? ref.watch(localCodexProvider) : null;
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
-    final hostLabel = ref.watch(activeConnectionProvider).value?.label ?? '远程主机';
+    final hostLabel = isLocalCodex ? '本机 PRoot Codex' : (ref.watch(activeConnectionProvider).value?.label ?? '远程主机');
 
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
@@ -271,7 +275,7 @@ class _RemoteInfoPane extends ConsumerWidget {
         ),
         const SizedBox(height: 14),
 
-        // 2. Host connection & quick reconnect card
+        // 2. Host connection / Local Codex runtime card
         Material(
           color: cardFill,
           shape: AppShape.card,
@@ -293,29 +297,40 @@ class _RemoteInfoPane extends ConsumerWidget {
                         style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
                       ),
                       Text(
-                        hostStateText,
+                        isLocalCodex
+                            ? (localCodex?.installed == true
+                                  ? '${localCodex?.version ?? 'Codex'} · ${connected ? '运行中' : '未启动'}'
+                                  : '尚未安装本机二进制')
+                            : hostStateText,
                         style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
                       ),
                     ],
                   ),
                 ),
-                TextButton(
-                  onPressed: () => unawaited(reconnectRemoteHost(ref, forceReconnect: !connected)),
-                  child: Text(connected ? '刷新' : '重连'),
-                ),
-                if (connected)
-                  IconButton(
-                    tooltip: '强制重新握手连接',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 18,
-                    onPressed: () {
-                      unawaited(reconnectRemoteHost(ref, forceReconnect: true));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('正在重新建立远程主机连接…')),
-                      );
-                    },
-                    icon: Icon(Icons.bolt_rounded, color: dsh.textTertiary),
+                if (isLocalCodex)
+                  TextButton(
+                    onPressed: () => unawaited(showLocalCodexSetupSheet(context, ref)),
+                    child: const Text('管理'),
+                  )
+                else ...[
+                  TextButton(
+                    onPressed: () => unawaited(reconnectRemoteHost(ref, forceReconnect: !connected)),
+                    child: Text(connected ? '刷新' : '重连'),
                   ),
+                  if (connected)
+                    IconButton(
+                      tooltip: '强制重新握手连接',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 18,
+                      onPressed: () {
+                        unawaited(reconnectRemoteHost(ref, forceReconnect: true));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('正在重新建立远程主机连接…')),
+                        );
+                      },
+                      icon: Icon(Icons.bolt_rounded, color: dsh.textTertiary),
+                    ),
+                ],
               ],
             ),
           ),

@@ -751,6 +751,28 @@ class AgyAcpAdapter {
     return (currentModeId: _str(raw['currentModeId']), availableModes: modes);
   }
 
+  /// Forks an Antigravity ACP session (`session/fork`) into a new branch conversation.
+  Future<RemoteAgentConversation?> forkSession(
+    String sessionId, {
+    String? cwd,
+    String? title,
+  }) async {
+    final res = await call('session/fork', {
+      'sessionId': sessionId,
+      'backend': backend,
+    });
+    final newId = res is Map ? (_str(res['sessionId']) ?? _str(res['conversationId']) ?? _str(res['id'])) : null;
+    if (newId == null || newId.isEmpty) return null;
+    return RemoteAgentConversation(
+      id: newId,
+      kind: RemoteAgentKind.antigravity,
+      backendId: backend,
+      title: title != null && title.isNotEmpty ? '$title (分支)' : 'Antigravity 分支对话',
+      cwd: cwd,
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
   /// Reads live 5-hour and weekly Antigravity quotas via `dsh/quotaStatus`.
   /// Degrades gracefully if the host has not enabled the quota RPC extension.
   Future<RemoteQuotaSnapshot> readQuota({bool refresh = false}) async {

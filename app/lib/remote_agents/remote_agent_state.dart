@@ -22,6 +22,7 @@ import '../state/hosts_state.dart';
 import '../state/sessions_state.dart' show currentSessionProvider, sessionsProvider;
 import 'agy_acp_adapter.dart';
 import 'codex_remote_adapter.dart';
+import 'local_codex_bridge.dart';
 import 'remote_agent_models.dart';
 
 const String _kSelectedAgyBackendPref = 'remote_agents.selected_agy_backend';
@@ -50,16 +51,33 @@ final remoteAgentHostSessionProvider = StreamProvider<RemoteHostSession?>((ref) 
   });
 });
 
-/// Active [RemoteRpcClient] for the connected ds-harness-remote host, else null.
+/// True when the active host is `本机` and Codex is selected (on-device PRoot Codex).
+final isLocalCodexModeProvider = Provider<bool>((ref) {
+  return ref.watch(activeHostProvider).isLocal && ref.watch(remoteAgentBackendProvider) == RemoteAgentKind.codex;
+});
+
+/// Active [RemoteRpcClient]: remote ds-harness-remote RPC when on a relay host,
+/// or on-device PRoot [LocalCodexRpcClient] when on `本机`.
 final remoteAgentRpcProvider = Provider<RemoteRpcClient?>((ref) {
+  final host = ref.watch(activeHostProvider);
+  if (host.isLocal) {
+    final running = ref.watch(localCodexProvider.select((s) => s.running));
+    if (!running) return null;
+    return ref.read(localCodexProvider.notifier).rpcClient;
+  }
   final carrier = ref.watch(remoteAgentCarrierProvider);
   final session = ref.watch(remoteAgentHostSessionProvider).value ?? carrier?.session;
   if (session == null || session.isClosed) return null;
   return session.rpc;
 });
 
-/// Capabilities (Codex / Antigravity backends) advertised by the current remote host.
+/// Capabilities (Codex / Antigravity backends) advertised by the current host (remote or local PRoot).
 final remoteAgentCapabilitiesProvider = Provider<RemoteAgentCapabilities>((ref) {
+  final host = ref.watch(activeHostProvider);
+  if (host.isLocal) {
+    final supported = ref.watch(localCodexProvider.select((s) => s.supported));
+    return RemoteAgentCapabilities(codex: supported);
+  }
   final carrier = ref.watch(remoteAgentCarrierProvider);
   if (carrier == null) return const RemoteAgentCapabilities();
   final session = ref.watch(remoteAgentHostSessionProvider).value ?? carrier.session;
@@ -77,10 +95,39 @@ final remoteHostLinkStatusProvider = Provider<HostLinkStatus>((ref) {
   return ref.watch(hostLinkStatusProvider(host)).value ?? HostLinkStatus.idle;
 });
 
-/// Reconnects a dropped remote host or refreshes live remote data when already connected.
+/// Reconnects a dropped remote host, starts local PRoot Codex on `本机`, or refreshes live data.
 Future<void> reconnectRemoteHost(WidgetRef ref, {bool forceReconnect = false}) async {
   final host = ref.read(activeHostProvider);
-  if (host.isLocal) return;
+  if (host.isLocal) {
+    final localStatus = ref.read(localCodexProvider);
+    if (!localStatus.supported) return;
+    if (forceReconnect) {
+      await ref.read(localCodexProvider.notifier).stop();
+      await ref.read(localCodexProvider.notifier).start();
+      return;
+    }
+    if (!localStatus.running) {
+      if (localStatus.installed && localStatus.hasAuth) {
+        await ref.read(localCodexProvider.notifier).start();
+      } else {
+        await ref.read(localCodexProvider.notifier).refreshStatus();
+      }
+      return;
+    }
+    await Future.wait<void>([
+      ref.read(remoteAgentCatalogProvider.notifier).refresh(),
+      ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true),
+      () async {
+        final conv = ref.read(remoteAgentChatProvider).conversation;
+        if (conv != null) {
+          await ref.read(remoteAgentChatProvider.notifier).openConversation(conv, forceRefresh: true);
+        } else {
+          await ref.read(remoteAgentChatProvider.notifier).refreshModelsForNewChat();
+        }
+      }(),
+    ]);
+    return;
+  }
   final rpc = ref.read(remoteAgentRpcProvider);
   final linkStatus = ref.read(remoteHostLinkStatusProvider);
   if (forceReconnect) {
@@ -130,9 +177,19 @@ class RemoteAgentBackendController extends Notifier<RemoteAgentKind> {
       state = RemoteAgentKind.dsh;
       return;
     }
+    final host = ref.read(activeHostProvider);
     final caps = ref.read(remoteAgentCapabilitiesProvider);
-    if (caps.supports(kind) || (ref.read(activeHostProvider).kind == HostKind.relay && ref.read(remoteAgentRpcProvider) == null)) {
+    if (caps.supports(kind) || (host.kind == HostKind.relay && ref.read(remoteAgentRpcProvider) == null)) {
       state = kind;
+      // Auto-start local PRoot Codex when installed & authenticated.
+      if (host.isLocal && kind == RemoteAgentKind.codex) {
+        final local = ref.read(localCodexProvider);
+        if (local.installed && local.hasAuth && !local.running) {
+          unawaited(ref.read(localCodexProvider.notifier).start());
+        } else {
+          unawaited(ref.read(localCodexProvider.notifier).refreshStatus());
+        }
+      }
     }
   }
 }
@@ -192,6 +249,9 @@ final isCustomRemoteAgentActiveProvider = Provider<bool>((ref) {
   final backend = ref.watch(remoteAgentBackendProvider);
   if (backend == RemoteAgentKind.dsh) return false;
   final host = ref.watch(activeHostProvider);
+  if (host.isLocal) {
+    return backend == RemoteAgentKind.codex && ref.watch(localCodexProvider.select((s) => s.supported));
+  }
   if (host.kind != HostKind.relay) return false;
   // Keep RemoteAgentChatScreen mounted during transient disconnects so the user can
   // read cached messages and tap "重连主机" instead of being bounced back to DSH.
@@ -391,14 +451,14 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     final backend = ref.watch(remoteAgentBackendProvider);
     final agyBackendId = ref.watch(remoteAgentAgyBackendProvider);
     final hostRef = ref.watch(activeHostProvider);
-    final session = ref.watch(remoteAgentHostSessionProvider).value;
+    final rpc = ref.watch(remoteAgentRpcProvider);
 
     if (!_hiddenHydrated) {
       _hiddenHydrated = true;
       unawaited(_loadHiddenSessions());
     }
 
-    if (backend == RemoteAgentKind.dsh || session == null || session.isClosed) {
+    if (backend == RemoteAgentKind.dsh || rpc == null || rpc.isClosed) {
       return RemoteAgentCatalogState(
         kind: backend,
         agyBackendId: agyBackendId,
@@ -449,16 +509,15 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     final backend = ref.read(remoteAgentBackendProvider);
     final agyBackendId = ref.read(remoteAgentAgyBackendProvider);
     final hostRef = ref.read(activeHostProvider);
-    final carrier = ref.read(remoteAgentCarrierProvider);
-    final session = ref.read(remoteAgentHostSessionProvider).value ?? carrier?.session;
-    if (backend == RemoteAgentKind.dsh || session == null || session.isClosed) return;
+    final rpc = ref.read(remoteAgentRpcProvider);
+    if (backend == RemoteAgentKind.dsh || rpc == null || rpc.isClosed) return;
 
     final gen = ++_generation;
     state = state.copyWith(kind: backend, agyBackendId: agyBackendId, loading: true, error: null);
     try {
       final result = switch (backend) {
-        RemoteAgentKind.codex => await CodexRemoteAdapter(session.rpc).loadCatalog(),
-        RemoteAgentKind.antigravity => await AgyAcpAdapter(session.rpc, backend: agyBackendId).loadCatalog(),
+        RemoteAgentKind.codex => await CodexRemoteAdapter(rpc).loadCatalog(),
+        RemoteAgentKind.antigravity => await AgyAcpAdapter(rpc, backend: agyBackendId).loadCatalog(),
         RemoteAgentKind.dsh => (
           workspaces: const <RemoteAgentWorkspace>[],
           conversations: const <RemoteAgentConversation>[],
@@ -487,13 +546,12 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     final backend = ref.read(remoteAgentBackendProvider);
     final agyBackendId = ref.read(remoteAgentAgyBackendProvider);
     final hostRef = ref.read(activeHostProvider);
-    final carrier = ref.read(remoteAgentCarrierProvider);
-    final session = ref.read(remoteAgentHostSessionProvider).value ?? carrier?.session;
-    if (backend == RemoteAgentKind.dsh || session == null || session.isClosed) return null;
+    final rpc = ref.read(remoteAgentRpcProvider);
+    if (backend == RemoteAgentKind.dsh || rpc == null || rpc.isClosed) return null;
 
     final created = switch (backend) {
-      RemoteAgentKind.codex => await CodexRemoteAdapter(session.rpc).createThread(cwd),
-      RemoteAgentKind.antigravity => await AgyAcpAdapter(session.rpc, backend: agyBackendId).createSession(cwd),
+      RemoteAgentKind.codex => await CodexRemoteAdapter(rpc).createThread(cwd),
+      RemoteAgentKind.antigravity => await AgyAcpAdapter(rpc, backend: agyBackendId).createSession(cwd),
       RemoteAgentKind.dsh => null,
     };
     if (created == null || !ref.mounted) return null;
@@ -777,15 +835,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         Future<void>.microtask(refreshModelsForNewChat);
       }
     });
-    ref.listen<AsyncValue<RemoteHostSession?>>(remoteAgentHostSessionProvider, (prev, next) {
-      final prevSess = prev?.value;
-      final nextSess = next.value;
-      if (prevSess != nextSess) {
+    ref.listen<RemoteRpcClient?>(remoteAgentRpcProvider, (prev, next) {
+      if (prev != next) {
         _cachedCodexModels = const [];
         _cachedAgyModelsByBackend.clear();
         _loadedAcpSessions.clear();
         _resumedCodexThreads.clear();
-        if (nextSess != null && !nextSess.isClosed) {
+        if (next != null && !next.isClosed) {
           final conv = state.conversation;
           if (conv != null && ref.read(remoteAgentBackendProvider) == conv.kind) {
             unawaited(openConversation(conv));
@@ -1904,6 +1960,54 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       if (!ref.mounted) return;
       state = state.copyWith(error: _friendlyError(e));
     }
+  }
+
+  /// Forks the open Codex (`thread/fork`) or Antigravity (`session/fork`) conversation
+  /// into a new branch and opens it immediately, matching DSH's branch action.
+  Future<RemoteAgentConversation?> forkConversation({String? lastTurnId}) async {
+    final rpc = _rpc();
+    final conv = state.conversation;
+    if (rpc == null || conv == null) return null;
+    try {
+      RemoteAgentConversation? forked;
+      if (conv.kind == RemoteAgentKind.codex) {
+        forked = await CodexRemoteAdapter(rpc).forkThread(
+          conv.id,
+          lastTurnId: lastTurnId,
+          permissionPreset: state.permissionPreset,
+          fallbackCwd: conv.cwd,
+          fallbackTitle: conv.title,
+        );
+      } else if (conv.kind == RemoteAgentKind.antigravity) {
+        final adapter = AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv));
+        await _ensureAcpLoaded(adapter, conv.id);
+        forked = await adapter.forkSession(conv.id, cwd: conv.cwd, title: conv.title);
+      }
+      if (forked == null || !ref.mounted) return null;
+      ref.read(remoteAgentCatalogProvider.notifier).upsertConversation(forked);
+      await openConversation(forked);
+      return forked;
+    } catch (e) {
+      if (!ref.mounted) return null;
+      state = state.copyWith(error: '分叉对话失败: ${_friendlyError(e)}');
+      return null;
+    }
+  }
+
+  /// Regenerates the last assistant reply by re-sending the last user prompt
+  /// (forking cleanly before it on Codex when a prior turn ID is available).
+  Future<void> regenerateLastReply() async {
+    if (state.streaming) return;
+    final entries = state.entries;
+    RemoteChatEntry? lastUser;
+    for (var i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].role == RemoteMessageRole.user && entries[i].text.trim().isNotEmpty) {
+        lastUser = entries[i];
+        break;
+      }
+    }
+    if (lastUser == null) return;
+    await sendMessage(lastUser.text);
   }
 
   Future<void> respondApproval(RemoteApprovalRequest req, {required bool allow}) async {

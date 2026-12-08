@@ -1079,3 +1079,59 @@ String formatQuotaResetCountdown(DateTime? resetsAt, {DateTime? now}) {
   }
   return '$mins分钟后重置';
 }
+
+/// One time/pinned group in the drawer list, matching native DSH's `DrawerEyebrow` sections.
+@immutable
+class RemoteConversationSection {
+  const RemoteConversationSection({required this.label, required this.items});
+
+  final String label;
+  final List<RemoteAgentConversation> items;
+}
+
+/// Groups conversations into `置顶`, `今天`, `昨天`, `近 7 天`, and `更早` matching native DSH.
+List<RemoteConversationSection> groupRemoteConversationsByDay(
+  List<RemoteAgentConversation> conversations, {
+  DateTime? now,
+}) {
+  if (conversations.isEmpty) return const [];
+  final refNow = now ?? DateTime.now();
+  final todayStart = DateTime(refNow.year, refNow.month, refNow.day);
+  final yesterdayStart = todayStart.subtract(const Duration(days: 1));
+  final weekStart = todayStart.subtract(const Duration(days: 7));
+
+  final pinned = <RemoteAgentConversation>[];
+  final today = <RemoteAgentConversation>[];
+  final yesterday = <RemoteAgentConversation>[];
+  final last7 = <RemoteAgentConversation>[];
+  final older = <RemoteAgentConversation>[];
+
+  for (final c in conversations) {
+    if (c.pinned) {
+      pinned.add(c);
+      continue;
+    }
+    if (c.updatedAtMs <= 0) {
+      older.add(c);
+      continue;
+    }
+    final dt = DateTime.fromMillisecondsSinceEpoch(c.updatedAtMs);
+    if (!dt.isBefore(todayStart)) {
+      today.add(c);
+    } else if (!dt.isBefore(yesterdayStart)) {
+      yesterday.add(c);
+    } else if (!dt.isBefore(weekStart)) {
+      last7.add(c);
+    } else {
+      older.add(c);
+    }
+  }
+
+  return [
+    if (pinned.isNotEmpty) RemoteConversationSection(label: '置顶', items: pinned),
+    if (today.isNotEmpty) RemoteConversationSection(label: '今天', items: today),
+    if (yesterday.isNotEmpty) RemoteConversationSection(label: '昨天', items: yesterday),
+    if (last7.isNotEmpty) RemoteConversationSection(label: '近 7 天', items: last7),
+    if (older.isNotEmpty) RemoteConversationSection(label: '更早', items: older),
+  ];
+}

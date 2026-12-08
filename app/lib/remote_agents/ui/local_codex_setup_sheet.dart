@@ -1,0 +1,390 @@
+// [custom:remote-agents]
+// On-device PRoot Codex setup card & management bottom sheet:
+// - 1-tap download & install official `@openai/codex-linux-arm64` into DSH-Go's Ubuntu PRoot
+// - ChatGPT OAuth device-code sign-in OR OpenAI / custom compatible API key configuration
+// - Start / stop / logout / upgrade controls
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../ui/common/app_sheet.dart';
+import '../../ui/common/status_dot.dart';
+import '../../ui/theme/app_icons.dart';
+import '../../ui/theme/theme.dart';
+import '../local_codex_bridge.dart';
+
+/// Opens the full Local Codex management & auth sheet.
+Future<void> showLocalCodexSetupSheet(BuildContext context, WidgetRef ref) async {
+  unawaited(ref.read(localCodexProvider.notifier).refreshStatus());
+  await showAppSheet<void>(
+    context,
+    glass: true,
+    isScrollControlled: true,
+    builder: (_) => const _LocalCodexSheetBody(),
+  );
+}
+
+/// Inline onboarding card displayed on Local Codex chat screen whenever local Codex
+/// is not yet installed, authenticated, or started.
+class LocalCodexSetupCard extends ConsumerStatefulWidget {
+  const LocalCodexSetupCard({super.key, this.compact = false});
+
+  final bool compact;
+
+  @override
+  ConsumerState<LocalCodexSetupCard> createState() => _LocalCodexSetupCardState();
+}
+
+class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
+  final _apiKeyController = TextEditingController();
+  final _baseUrlController = TextEditingController();
+  bool _showApiKeyForm = false;
+  bool _savingKey = false;
+
+  @override
+  void dispose() {
+    _apiKeyController.dispose();
+    _baseUrlController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveApiKey() async {
+    final key = _apiKeyController.text.trim();
+    if (key.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请先输入 API Key')));
+      return;
+    }
+    setState(() => _savingKey = true);
+    try {
+      await ref.read(localCodexProvider.notifier).configureApiKey(
+            apiKey: key,
+            baseUrl: _baseUrlController.text.trim(),
+          );
+      if (mounted) {
+        setState(() => _showApiKeyForm = false);
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已保存 API Key 并启动本机 Codex')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('保存失败：$e')));
+      }
+    } finally {
+      if (mounted) setState(() => _savingKey = false);
+    }
+  }
+
+  Future<void> _openDeviceUrl(String url, String? code) async {
+    if (code != null && code.isNotEmpty) {
+      await Clipboard.setData(ClipboardData(text: code));
+    }
+    final uri = Uri.tryParse(url);
+    if (uri != null) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+    if (mounted && code != null && code.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已复制设备码 $code 并打开登录页')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = ref.watch(localCodexProvider);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final dsh = DshColors.of(context);
+
+    return GlassSurface(
+      tier: GlassTier.card,
+      borderRadius: AppShape.radiusLg,
+      padding: EdgeInsets.all(widget.compact ? 14 : 18),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 36,
+                height: 36,
+                decoration: ShapeDecoration(
+                  color: colors.primary.withValues(alpha: 0.12),
+                  shape: Squircle.border(10),
+                ),
+                child: Icon(Icons.terminal_rounded, size: 20, color: colors.primary),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '本机 Codex (PRoot Linux ARM64)',
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    Text(
+                      status.installed
+                          ? '已安装 ${status.version ?? ''} · ${status.running ? '运行中' : '未启动'}'
+                          : '运行于 DSH-Go 内置 Ubuntu 24.04 容器，按需下载不占 APK 体积',
+                      style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
+                    ),
+                  ],
+                ),
+              ),
+              StatusDot(
+                tone: status.running
+                    ? StatusTone.ok
+                    : (status.installing || status.loggingIn ? StatusTone.busy : StatusTone.idle),
+                size: 8,
+              ),
+            ],
+          ),
+          if (status.lastError != null && status.lastError!.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: colors.errorContainer.withValues(alpha: 0.45),
+                borderRadius: AppShape.radiusSm,
+              ),
+              child: Text(
+                status.lastError!,
+                style: TextStyle(fontSize: 12, color: colors.error),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+
+          // Stage 1: Rootfs not yet unpacked
+          if (!status.rootfsInstalled) ...[
+            Text(
+              '本机 Ubuntu 运行时尚未初始化。请先切回 DSH 并启动一次本机引擎，完成后即可一键安装本机 Codex。',
+              style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant, height: 1.45),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              onPressed: () => unawaited(ref.read(localCodexProvider.notifier).refreshStatus()),
+              icon: const Icon(Icons.refresh_rounded, size: 17),
+              label: const Text('重新检测运行时'),
+            ),
+          ]
+          // Stage 2: Installing
+          else if (status.installing) ...[
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: status.installProgress > 0 ? status.installProgress : null,
+                minHeight: 6,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              status.installMessage ?? '正在下载并部署本机 Codex…',
+              style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant),
+            ),
+          ]
+          // Stage 3: Not installed yet
+          else if (!status.installed) ...[
+            Text(
+              '将从 npm 镜像按需下载官方 @openai/codex-linux-arm64 静态二进制（约 30 MB）并配置 PRoot 兼容参数。',
+              style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant, height: 1.45),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: () => unawaited(ref.read(localCodexProvider.notifier).install()),
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: const Text('一键安装本机 Codex'),
+            ),
+          ]
+          // Stage 4: Device login in progress
+          else if (status.loggingIn) ...[
+            Text(
+              '正在等待 ChatGPT 账号设备码授权…',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: colors.onSurface),
+            ),
+            const SizedBox(height: 8),
+            if (status.deviceCode != null && status.deviceCode!.isNotEmpty)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                decoration: BoxDecoration(
+                  color: colors.primary.withValues(alpha: 0.1),
+                  borderRadius: AppShape.radiusMd,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: SelectableText(
+                        status.deviceCode!,
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: 2,
+                          color: colors.primary,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '复制设备码',
+                      icon: Icon(AppIcons.copy, size: 18, color: colors.primary),
+                      onPressed: () {
+                        unawaited(Clipboard.setData(ClipboardData(text: status.deviceCode!)));
+                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制设备码')));
+                      },
+                    ),
+                  ],
+                ),
+              )
+            else
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 8),
+                child: Row(
+                  children: [
+                    SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
+                    SizedBox(width: 8),
+                    Text('正在向 OpenAI 请求设备验证码…', style: TextStyle(fontSize: 12.5)),
+                  ],
+                ),
+              ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                if (status.deviceUrl != null && status.deviceUrl!.isNotEmpty)
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => unawaited(_openDeviceUrl(status.deviceUrl!, status.deviceCode)),
+                      icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                      label: const Text('复制并打开登录页'),
+                    ),
+                  ),
+                if (status.deviceUrl != null && status.deviceUrl!.isNotEmpty) const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: () => unawaited(ref.read(localCodexProvider.notifier).cancelDeviceLogin()),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ]
+          // Stage 5: Installed, needs login/auth or manual API key form
+          else if (!status.hasAuth || _showApiKeyForm) ...[
+            if (!_showApiKeyForm) ...[
+              Text(
+                '选择登录方式以启动本机 Codex（支持 ChatGPT 订阅账号或 OpenAI / 兼容中转 API Key）：',
+                style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant, height: 1.45),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.icon(
+                onPressed: () => unawaited(ref.read(localCodexProvider.notifier).startDeviceLogin()),
+                icon: const Icon(Icons.login_rounded, size: 18),
+                label: const Text('ChatGPT 账号设备码登录'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () => setState(() => _showApiKeyForm = true),
+                icon: const Icon(Icons.key_rounded, size: 17),
+                label: const Text('使用 OpenAI / 自定义 API Key'),
+              ),
+            ] else ...[
+              TextField(
+                controller: _apiKeyController,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'OpenAI API Key',
+                  hintText: 'sk-...',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextField(
+                controller: _baseUrlController,
+                decoration: const InputDecoration(
+                  labelText: '自定义 Base URL（可选）',
+                  hintText: '留空使用官方，例如 https://api.example.com/v1',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton(
+                      onPressed: _savingKey ? null : _saveApiKey,
+                      child: Text(_savingKey ? '保存中…' : '保存并启动'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: () => setState(() => _showApiKeyForm = false),
+                    child: const Text('返回'),
+                  ),
+                ],
+              ),
+            ],
+          ]
+          // Stage 6: Installed & authenticated
+          else ...[
+            Row(
+              children: [
+                if (!status.running)
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () => unawaited(ref.read(localCodexProvider.notifier).start()),
+                      icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                      label: const Text('启动本机 Codex'),
+                    ),
+                  )
+                else
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => unawaited(ref.read(localCodexProvider.notifier).stop()),
+                      icon: const Icon(Icons.stop_rounded, size: 18),
+                      label: const Text('停止运行'),
+                    ),
+                  ),
+                const SizedBox(width: 8),
+                OutlinedButton(
+                  onPressed: () => setState(() => _showApiKeyForm = true),
+                  child: const Text('换 Key'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                TextButton.icon(
+                  onPressed: () => unawaited(ref.read(localCodexProvider.notifier).install()),
+                  icon: const Icon(Icons.system_update_alt_rounded, size: 16),
+                  label: const Text('检查更新', style: TextStyle(fontSize: 12.5)),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: () => unawaited(ref.read(localCodexProvider.notifier).logout()),
+                  icon: Icon(Icons.logout_rounded, size: 16, color: colors.error),
+                  label: Text('退出登录', style: TextStyle(fontSize: 12.5, color: colors.error)),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _LocalCodexSheetBody extends StatelessWidget {
+  const _LocalCodexSheetBody();
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(16, 6, 16, bottomInset + 20),
+        child: const LocalCodexSetupCard(),
+      ),
+    );
+  }
+}

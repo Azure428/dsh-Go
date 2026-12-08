@@ -10,11 +10,13 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../remote/link_status.dart' show HostLinkPhase;
 import '../../state/hosts_state.dart' show HostKind, activeHostProvider;
 import '../../ui/theme/theme.dart';
+import '../local_codex_bridge.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
+import 'local_codex_setup_sheet.dart';
 
 /// Compact glass pill switcher (`DSH` | `Codex` | `Antigravity`) with a 1-tap host
-/// reconnect / refresh key on remote relay hosts.
+/// reconnect / refresh key on remote relay hosts and local Codex setup key on `本机`.
 class RemoteAgentBackendBar extends ConsumerWidget {
   const RemoteAgentBackendBar({super.key});
 
@@ -25,9 +27,11 @@ class RemoteAgentBackendBar extends ConsumerWidget {
     final selected = ref.watch(remoteAgentBackendProvider);
     final connected = ref.watch(remoteAgentRpcProvider) != null;
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
+    final localCodex = ref.watch(localCodexProvider);
     final isRelay = host.kind == HostKind.relay;
+    final isLocalCodexCapable = host.isLocal && localCodex.supported;
 
-    if (!caps.hasAnyExtraAgent && !isRelay) return const SizedBox.shrink();
+    if (!caps.hasAnyExtraAgent && !isRelay && !isLocalCodexCapable) return const SizedBox.shrink();
 
     final kinds = caps.hasAnyExtraAgent
         ? caps.availableKinds
@@ -55,7 +59,7 @@ class RemoteAgentBackendBar extends ConsumerWidget {
                     for (final kind in kinds)
                       Expanded(
                         child: _BackendPill(
-                          label: kind.label,
+                          label: host.isLocal && kind == RemoteAgentKind.codex ? '本机 Codex' : kind.label,
                           selected: kind == selected,
                           accentColor: _accentFor(kind, scheme),
                           onTap: () => ref.read(remoteAgentBackendProvider.notifier).select(kind),
@@ -133,6 +137,32 @@ class RemoteAgentBackendBar extends ConsumerWidget {
                               color: connected ? scheme.onSurfaceVariant : scheme.error,
                             ),
                     ),
+                  ),
+                ),
+              ),
+            ),
+          ] else if (isLocalCodexCapable && selected == RemoteAgentKind.codex) ...[
+            const SizedBox(width: 6),
+            Tooltip(
+              message: '本机 Codex 运行时与登录管理',
+              child: SizedBox.square(
+                dimension: 34,
+                child: GlassSurface(
+                  tier: GlassTier.pill,
+                  circle: true,
+                  onTap: () => unawaited(showLocalCodexSetupSheet(context, ref)),
+                  child: Center(
+                    child: localCodex.installing
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(strokeWidth: 1.8),
+                          )
+                        : Icon(
+                            localCodex.running ? Icons.tune_rounded : Icons.power_settings_new_rounded,
+                            size: 17,
+                            color: localCodex.running ? scheme.primary : scheme.onSurfaceVariant,
+                          ),
                   ),
                 ),
               ),

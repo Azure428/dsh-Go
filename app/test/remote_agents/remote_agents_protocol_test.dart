@@ -8,6 +8,7 @@ import 'dart:typed_data';
 
 import 'package:dsh_app/remote_agents/agy_acp_adapter.dart';
 import 'package:dsh_app/remote_agents/codex_remote_adapter.dart';
+import 'package:dsh_app/remote_agents/local_codex_bridge.dart';
 import 'package:dsh_app/remote_agents/remote_agent_models.dart';
 import 'package:dsh_app/remote_agents/remote_agent_state.dart';
 import 'package:dsh_app/remote_agents/remote_agent_upload.dart';
@@ -1088,6 +1089,142 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect(formatQuotaResetCountdown(base.add(const Duration(hours: 3, minutes: 5)), now: base), '3小时5分后重置');
       expect(formatQuotaResetCountdown(base.add(const Duration(days: 5, hours: 2)), now: base), '5天2小时后重置');
       expect(formatQuotaResetCountdown(base.subtract(const Duration(minutes: 1)), now: base), '即将重置');
+    });
+  });
+
+  group('Drawer grouping, fork RPCs, and LocalCodexRpcClient bridge', () {
+    test('groupRemoteConversationsByDay groups pinned, today, yesterday, last 7 days, and older', () {
+      final now = DateTime(2026, 12, 8, 13, 0);
+      final list = [
+        RemoteAgentConversation(
+          id: 'p1',
+          kind: RemoteAgentKind.antigravity,
+          title: 'Pinned',
+          pinned: true,
+          updatedAtMs: DateTime(2026, 11, 1).millisecondsSinceEpoch,
+        ),
+        RemoteAgentConversation(
+          id: 't1',
+          kind: RemoteAgentKind.codex,
+          title: 'Today',
+          updatedAtMs: DateTime(2026, 12, 8, 9, 0).millisecondsSinceEpoch,
+        ),
+        RemoteAgentConversation(
+          id: 'y1',
+          kind: RemoteAgentKind.codex,
+          title: 'Yesterday',
+          updatedAtMs: DateTime(2026, 12, 7, 15, 0).millisecondsSinceEpoch,
+        ),
+        RemoteAgentConversation(
+          id: 'w1',
+          kind: RemoteAgentKind.codex,
+          title: 'Last week',
+          updatedAtMs: DateTime(2026, 12, 4, 10, 0).millisecondsSinceEpoch,
+        ),
+        RemoteAgentConversation(
+          id: 'o1',
+          kind: RemoteAgentKind.codex,
+          title: 'Older',
+          updatedAtMs: DateTime(2026, 11, 20, 10, 0).millisecondsSinceEpoch,
+        ),
+      ];
+      final groups = groupRemoteConversationsByDay(list, now: now);
+      expect(groups.map((g) => g.label).toList(), ['置顶', '今天', '昨天', '近 7 天', '更早']);
+      expect(groups[0].items.single.id, 'p1');
+      expect(groups[1].items.single.id, 't1');
+      expect(groups[2].items.single.id, 'y1');
+      expect(groups[3].items.single.id, 'w1');
+      expect(groups[4].items.single.id, 'o1');
+    });
+
+    test('CodexRemoteAdapter.forkThread and AgyAcpAdapter.forkSession invoke protocol fork RPCs', () async {
+      final codexRpc = _FakeRemoteRpcClient((method, params) {
+        expect(method, 'codex.app.call');
+        final env = params! as Map<String, Object?>;
+        expect(env['method'], 'thread/fork');
+        final p = env['params']! as Map<String, Object?>;
+        expect(p['threadId'], 't-src');
+        expect(p['lastTurnId'], 'turn-2');
+        return {
+          'thread': {'id': 't-branch', 'name': 'Branch Title', 'cwd': r'C:\repo'},
+        };
+      });
+      final forkedCodex = await CodexRemoteAdapter(codexRpc).forkThread('t-src', lastTurnId: 'turn-2');
+      expect(forkedCodex?.id, 't-branch');
+      expect(forkedCodex?.title, 'Branch Title');
+
+      final agyRpc = _FakeRemoteRpcClient((method, params) {
+        expect(method, 'agent.acp.call');
+        final env = params! as Map<String, Object?>;
+        expect(env['method'], 'session/fork');
+        final p = env['params']! as Map<String, Object?>;
+        expect(p['sessionId'], 's-src');
+        expect(p['backend'], 'antigravity');
+        return {'sessionId': 's-branch'};
+      });
+      final forkedAgy = await AgyAcpAdapter(agyRpc, backend: 'antigravity').forkSession('s-src', title: 'Origin');
+      expect(forkedAgy?.id, 's-branch');
+      expect(forkedAgy?.title, 'Origin (分支)');
+    });
+
+    test('LocalCodexRpcClient handshakes, translates PRoot sandbox, streams frames, and responds to approvals', () async {
+      final sent = <Map<String, Object?>>[];
+      late LocalCodexRpcClient client;
+      client = LocalCodexRpcClient(
+        defaultWorkspace: '/root/workspace',
+        sendLine: (line) async {
+          final msg = Map<String, Object?>.from(jsonDecode(line) as Map);
+          sent.add(msg);
+          final method = msg['method'];
+          final id = msg['id'];
+          if (method == 'initialize') {
+            client.handleStdoutLine(jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': {'serverInfo': {'name': 'codex'}}}));
+          } else if (method == 'thread/start') {
+            final p = msg['params']! as Map<String, Object?>;
+            expect(p['sandbox'], 'danger-full-access');
+            expect(p['approvalPolicy'], 'on-request');
+            expect(p.containsKey('permissionPreset'), isFalse);
+            client.handleStdoutLine(jsonEncode({
+              'jsonrpc': '2.0',
+              'id': id,
+              'result': {'thread': {'id': 'local-t1', 'cwd': '/root/workspace', 'name': 'Local Chat'}},
+            }));
+          }
+        },
+      );
+
+      final openRes = await client.call('codex.app.stream.open', {'threadId': 'local-t1'}) as Map;
+      final streamId = openRes['streamId'] as String;
+      final frames = <Map<String, Object?>>[];
+      final sub = client.events.listen((e) {
+        if (e.event == 'codex.app.frame') {
+          frames.add(Map<String, Object?>.from(e.data! as Map));
+        }
+      });
+
+      final created = await CodexRemoteAdapter(client).createThread('/root/workspace');
+      expect(created?.id, 'local-t1');
+      expect(sent.any((m) => m['method'] == 'initialize'), isTrue);
+      expect(sent.any((m) => m['method'] == 'initialized'), isTrue);
+
+      // Simulate server-initiated approval request on stdout
+      client.handleStdoutLine(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 9001,
+        'method': 'item/commandExecution/requestApproval',
+        'params': {'threadId': 'local-t1', 'command': 'ls -la'},
+      }));
+      expect(frames, hasLength(1));
+      expect(frames.first['streamId'], streamId);
+      final frameParams = (frames.first['frame']! as Map)['params']! as Map;
+      final handle = frameParams['requestHandle'] as String;
+
+      await client.call('codex.app.respond', {'requestHandle': handle, 'result': {'decision': 'accept'}});
+      expect(sent.last['id'], 9001);
+      expect((sent.last['result']! as Map)['decision'], 'accept');
+
+      await sub.cancel();
+      await client.close();
     });
   });
 }

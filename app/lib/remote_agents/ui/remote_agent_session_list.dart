@@ -11,9 +11,11 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../state/session_search.dart' show sessionSearchProvider;
 import '../../ui/common/app_dialog.dart';
 import '../../ui/common/app_sheet.dart';
+import '../../ui/shell/drawer/session_tile.dart' show DrawerEyebrow, SessionTile;
 import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
+import 'local_codex_setup_sheet.dart';
 
 class RemoteAgentSessionList extends ConsumerWidget {
   const RemoteAgentSessionList({super.key, required this.onClose});
@@ -28,10 +30,9 @@ class RemoteAgentSessionList extends ConsumerWidget {
     final catalog = ref.watch(remoteAgentCatalogProvider);
     final activeId = ref.watch(remoteAgentChatProvider.select((s) => s.conversation?.id));
     final connected = ref.watch(remoteAgentRpcProvider) != null;
+    final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final searchQuery = ref.watch(sessionSearchProvider.select((s) => s.text.trim().toLowerCase()));
     final scheme = Theme.of(context).colorScheme;
-    final isDark = scheme.brightness == Brightness.dark;
-    final selectFill = scheme.primary.withValues(alpha: isDark ? 0.18 : 0.09);
 
     void startNewConversation() {
       ref.read(remoteAgentChatProvider.notifier).startNewChat();
@@ -193,55 +194,33 @@ class RemoteAgentSessionList extends ConsumerWidget {
             ),
           ),
 
-        // Workspace chips + actions
-        Padding(
-          padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
-          child: Row(
-            children: [
-              Expanded(
-                child: SizedBox(
-                  height: 32,
-                  child: ListView(
-                    scrollDirection: Axis.horizontal,
-                    children: [
-                      _WorkspaceChip(
-                        label: '全部 (${catalog.visibleConversations.length})',
-                        selected: catalog.selectedWorkspacePath == null,
-                        onTap: () => ref.read(remoteAgentCatalogProvider.notifier).selectWorkspace(null),
-                      ),
-                      for (final ws in catalog.workspaces)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 6),
-                          child: _WorkspaceChip(
-                            label: ws.name,
-                            selected: catalog.selectedWorkspacePath == ws.path,
-                            onTap: () => ref.read(remoteAgentCatalogProvider.notifier).selectWorkspace(ws.path),
-                          ),
-                        ),
-                    ],
+        // Compact workspace filter chips (matches DSH drawer chrome cleanly without duplicate icons)
+        if (catalog.workspaces.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+            child: SizedBox(
+              height: 30,
+              child: ListView(
+                scrollDirection: Axis.horizontal,
+                children: [
+                  _WorkspaceChip(
+                    label: '全部 (${catalog.visibleConversations.length})',
+                    selected: catalog.selectedWorkspacePath == null,
+                    onTap: () => ref.read(remoteAgentCatalogProvider.notifier).selectWorkspace(null),
                   ),
-                ),
+                  for (final ws in catalog.workspaces)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: _WorkspaceChip(
+                        label: ws.name,
+                        selected: catalog.selectedWorkspacePath == ws.path,
+                        onTap: () => ref.read(remoteAgentCatalogProvider.notifier).selectWorkspace(ws.path),
+                      ),
+                    ),
+                ],
               ),
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: connected ? '刷新会话与额度' : '重连主机',
-                visualDensity: VisualDensity.compact,
-                iconSize: 18,
-                onPressed: catalog.loading ? null : () => unawaited(reconnectRemoteHost(ref)),
-                icon: catalog.loading && conversations.isNotEmpty
-                    ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.8))
-                    : Icon(connected ? Icons.refresh_rounded : Icons.sync_problem_rounded, color: connected ? null : scheme.error),
-              ),
-              IconButton(
-                tooltip: '新建 ${backend.label} 对话',
-                visualDensity: VisualDensity.compact,
-                iconSize: 19,
-                onPressed: startNewConversation,
-                icon: const Icon(Icons.add_comment_outlined),
-              ),
-            ],
+            ),
           ),
-        ),
         if (catalog.error != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
@@ -267,25 +246,27 @@ class RemoteAgentSessionList extends ConsumerWidget {
         Expanded(
           child: !connected && conversations.isEmpty
               ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.cloud_off_rounded, size: 28, color: scheme.error),
-                        const SizedBox(height: 8),
-                        Text(
-                          '远程主机连接已断开',
-                          style: TextStyle(color: scheme.onSurface, fontSize: 14, fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 10),
-                        FilledButton.tonalIcon(
-                          onPressed: () => unawaited(reconnectRemoteHost(ref)),
-                          icon: const Icon(Icons.refresh_rounded, size: 18),
-                          label: const Text('重新连接主机'),
-                        ),
-                      ],
-                    ),
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.all(14),
+                    child: isLocalCodex
+                        ? const LocalCodexSetupCard(compact: true)
+                        : Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.cloud_off_rounded, size: 28, color: scheme.error),
+                              const SizedBox(height: 8),
+                              Text(
+                                '远程主机连接已断开',
+                                style: TextStyle(color: scheme.onSurface, fontSize: 14, fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 10),
+                              FilledButton.tonalIcon(
+                                onPressed: () => unawaited(reconnectRemoteHost(ref)),
+                                icon: const Icon(Icons.refresh_rounded, size: 18),
+                                label: const Text('重新连接主机'),
+                              ),
+                            ],
+                          ),
                   ),
                 )
               : catalog.loading && conversations.isEmpty
@@ -320,12 +301,51 @@ class RemoteAgentSessionList extends ConsumerWidget {
                 )
               : RefreshIndicator(
                   onRefresh: () => reconnectRemoteHost(ref),
-                  child: ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(10, 2, 10, 16),
-                    itemCount: conversations.length + (hiddenCount > 0 ? 1 : 0),
-                    itemBuilder: (context, index) {
-                      if (index >= conversations.length) {
-                        return Padding(
+                  child: () {
+                    // Build flat list of DSH-native DrawerEyebrow + 44dp SessionTile rows.
+                    final rows = <Widget>[];
+                    if (searchQuery.isNotEmpty) {
+                      for (final conv in conversations) {
+                        rows.add(
+                          SessionTile(
+                            key: ValueKey('remote-session-${conv.kind.name}-${conv.id}'),
+                            title: conv.title,
+                            running: conv.isRunning,
+                            current: conv.id == activeId,
+                            pinned: conv.pinned,
+                            onTap: () {
+                              unawaited(ref.read(remoteAgentChatProvider.notifier).openConversation(conv));
+                              onClose();
+                            },
+                            onLongPress: () => unawaited(showConversationMenu(conv)),
+                          ),
+                        );
+                      }
+                    } else {
+                      final sections = groupRemoteConversationsByDay(conversations);
+                      for (final section in sections) {
+                        rows.add(DrawerEyebrow(section.label, key: ValueKey('remote-eyebrow-${section.label}')));
+                        for (final conv in section.items) {
+                          rows.add(
+                            SessionTile(
+                              key: ValueKey('remote-session-${conv.kind.name}-${conv.id}'),
+                              title: conv.title,
+                              running: conv.isRunning,
+                              current: conv.id == activeId,
+                              pinned: section.label != '置顶' && conv.pinned,
+                              onTap: () {
+                                unawaited(ref.read(remoteAgentChatProvider.notifier).openConversation(conv));
+                                onClose();
+                              },
+                              onLongPress: () => unawaited(showConversationMenu(conv)),
+                            ),
+                          );
+                        }
+                      }
+                    }
+                    if (hiddenCount > 0) {
+                      rows.add(
+                        Padding(
                           padding: const EdgeInsets.only(top: 10),
                           child: Center(
                             child: TextButton.icon(
@@ -335,113 +355,15 @@ class RemoteAgentSessionList extends ConsumerWidget {
                               label: Text('恢复 $hiddenCount 条已隐藏对话', style: const TextStyle(fontSize: 12.5)),
                             ),
                           ),
-                        );
-                      }
-                      final conv = conversations[index];
-                      final isSelected = conv.id == activeId;
-                      final wsName = conv.cwd != null && conv.cwd!.isNotEmpty
-                          ? remoteWorkspaceBasename(conv.cwd!)
-                          : null;
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 2),
-                        child: Material(
-                          color: isSelected ? selectFill : Colors.transparent,
-                          borderRadius: AppShape.radiusMd,
-                          child: InkWell(
-                            borderRadius: AppShape.radiusMd,
-                            onTap: () {
-                              unawaited(ref.read(remoteAgentChatProvider.notifier).openConversation(conv));
-                              onClose();
-                            },
-                            onLongPress: () => unawaited(showConversationMenu(conv)),
-                            child: Padding(
-                              padding: const EdgeInsets.fromLTRB(10, 9, 4, 9),
-                              child: Row(
-                                children: [
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            if (conv.pinned) ...[
-                                              Icon(
-                                                Icons.push_pin_rounded,
-                                                size: 12.5,
-                                                color: scheme.primary.withValues(alpha: 0.85),
-                                              ),
-                                              const SizedBox(width: 4),
-                                            ],
-                                            if (conv.isRunning) ...[
-                                              Container(
-                                                width: 7,
-                                                height: 7,
-                                                margin: const EdgeInsets.only(right: 6),
-                                                decoration: const BoxDecoration(
-                                                  color: Color(0xFF22C55E),
-                                                  shape: BoxShape.circle,
-                                                ),
-                                              ),
-                                            ],
-                                            Expanded(
-                                              child: Text(
-                                                conv.title,
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
-                                                style: TextStyle(
-                                                  fontSize: 14,
-                                                  fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
-                                                  color: scheme.onSurface,
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        if (wsName != null || conv.updatedAtMs > 0) ...[
-                                          const SizedBox(height: 3),
-                                          Row(
-                                            children: [
-                                              if (wsName != null)
-                                                Flexible(
-                                                  child: Text(
-                                                    wsName,
-                                                    maxLines: 1,
-                                                    overflow: TextOverflow.ellipsis,
-                                                    style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-                                                  ),
-                                                ),
-                                              if (wsName != null && conv.updatedAtMs > 0)
-                                                Text(
-                                                  ' · ',
-                                                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-                                                ),
-                                              if (conv.updatedAtMs > 0)
-                                                Text(
-                                                  _formatRelative(conv.updatedAtMs),
-                                                  style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
-                                                ),
-                                            ],
-                                          ),
-                                        ],
-                                      ],
-                                    ),
-                                  ),
-                                  IconButton(
-                                    tooltip: '更多操作',
-                                    visualDensity: VisualDensity.compact,
-                                    iconSize: 16,
-                                    color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
-                                    onPressed: () => unawaited(showConversationMenu(conv)),
-                                    icon: const Icon(Icons.more_vert_rounded),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
                         ),
                       );
-                    },
-                  ),
+                    }
+                    return ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(10, 4, 10, 16),
+                      itemCount: rows.length,
+                      itemBuilder: (context, index) => rows[index],
+                    );
+                  }(),
                 ),
         ),
       ],
@@ -544,16 +466,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
         ),
       ),
     );
-  }
-
-  static String _formatRelative(int epochMs) {
-    final diff = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(epochMs));
-    if (diff.inMinutes < 1) return '刚刚';
-    if (diff.inHours < 1) return '${diff.inMinutes}分钟前';
-    if (diff.inDays < 1) return '${diff.inHours}小时前';
-    if (diff.inDays < 30) return '${diff.inDays}天前';
-    final d = DateTime.fromMillisecondsSinceEpoch(epochMs);
-    return '${d.month}/${d.day}';
   }
 }
 

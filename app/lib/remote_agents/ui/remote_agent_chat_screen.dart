@@ -29,6 +29,8 @@ import '../../ui/chat/composer.dart';
 import '../../ui/chat/render/code_block.dart';
 import '../../ui/chat/render/markdown_body.dart';
 import '../../ui/chat/widgets/attachments.dart' show AttachButton, AttachSource, ComposerTray;
+import '../../ui/chat/widgets/message_actions.dart' show MessageAction, ReplyActionRow, copyMessage, showMessageMenu;
+import '../../ui/chat/widgets/message_selection.dart' show MessageSelection;
 import '../../ui/chat/widgets/notice_row.dart' show ErrorBanner;
 import '../../ui/chat/widgets/plus_panel.dart' show PlusPanelMetrics;
 import '../../ui/chat/widgets/quote_chip.dart' show ComposerTrayStack, QuoteChip;
@@ -36,6 +38,7 @@ import '../../ui/chat/widgets/stream_row.dart';
 import '../../ui/chat/widgets/thinking_pill.dart';
 import '../../ui/chat/widgets/user_bubble.dart';
 import '../../ui/common/app_sheet.dart';
+import '../../ui/common/expand_reveal.dart';
 import '../../ui/common/fluid_bits.dart';
 import '../../ui/common/pressable.dart';
 import '../../ui/common/smooth_size.dart';
@@ -44,8 +47,10 @@ import '../../ui/common/tool_glyph.dart';
 import '../../ui/files/file_glyph.dart';
 import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
+import '../local_codex_bridge.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
+import 'local_codex_setup_sheet.dart';
 import 'remote_agent_file_viewer.dart';
 import 'remote_agent_model_sheet.dart';
 import 'remote_agent_quota_sheet.dart';
@@ -75,6 +80,8 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   String _activeDraftKey = 'codex:new';
   bool _swappingDraft = false;
   bool _draftEdited = false;
+  String? _branchingEntryId;
+  bool _regenerating = false;
 
   @override
   void initState() {
@@ -211,46 +218,68 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     _focusNode.requestFocus();
   }
 
-  Future<void> _showMessageActions(RemoteChatEntry entry) async {
+  void _editPrompt(String text) {
+    final clean = text.trim();
+    if (clean.isEmpty) return;
+    _inputController.value = TextEditingValue(
+      text: clean,
+      selection: TextSelection.collapsed(offset: clean.length),
+    );
+    _draftEdited = true;
+    _persistCurrentDraft();
+    _focusNode.requestFocus();
+  }
+
+  Future<void> _branchFromEntry(RemoteChatEntry entry) async {
+    if (_branchingEntryId != null) return;
+    setState(() => _branchingEntryId = entry.id);
+    try {
+      final forked = await ref.read(remoteAgentChatProvider.notifier).forkConversation();
+      if (mounted && forked != null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已在新对话中分叉打开')));
+      }
+    } finally {
+      if (mounted) setState(() => _branchingEntryId = null);
+    }
+  }
+
+  Future<void> _regenerateLast() async {
+    if (_regenerating) return;
+    setState(() => _regenerating = true);
+    try {
+      await ref.read(remoteAgentChatProvider.notifier).regenerateLastReply();
+    } finally {
+      if (mounted) setState(() => _regenerating = false);
+    }
+  }
+
+  Future<void> _showMessageActions(RemoteChatEntry entry, {required bool isLastAssistant}) async {
     final text = entry.text.trim();
     if (text.isEmpty) return;
-    await showAppSheet<void>(
-      context,
-      glass: true,
-      builder: (sheetCtx) => SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              ListTile(
-                leading: Icon(AppIcons.copy, size: 20),
-                title: const Text('复制文本'),
-                shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                onTap: () {
-                  Navigator.of(sheetCtx).pop();
-                  unawaited(Clipboard.setData(ClipboardData(text: text)));
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制内容')));
-                  }
-                },
-              ),
-              ListTile(
-                leading: Icon(AppIcons.quote, size: 20),
-                title: const Text('引用回复'),
-                shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                onTap: () {
-                  Navigator.of(sheetCtx).pop();
-                  _quoteMessage(text);
-                },
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+    final isUser = entry.role == RemoteMessageRole.user;
+    final actions = <MessageAction>[
+      MessageAction.copy,
+      MessageAction.quote,
+      if (isUser) MessageAction.edit,
+      if (!isUser && isLastAssistant) MessageAction.regenerate,
+      if (!isUser && ref.read(remoteAgentChatProvider).conversation != null) MessageAction.branch,
+    ];
+    final picked = await showMessageMenu(context, text: text, actions: actions);
+    if (!mounted || picked == null) return;
+    switch (picked) {
+      case MessageAction.copy:
+        await copyMessage(context, text);
+      case MessageAction.quote:
+        _quoteMessage(text);
+      case MessageAction.edit:
+        _editPrompt(text);
+      case MessageAction.regenerate:
+        await _regenerateLast();
+      case MessageAction.branch:
+        await _branchFromEntry(entry);
+      default:
+        break;
+    }
   }
 
   Future<void> _pickNewChatWorkspace() async {
@@ -557,8 +586,10 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     final catalog = ref.watch(remoteAgentCatalogProvider);
     final chat = ref.watch(remoteAgentChatProvider);
     final connected = ref.watch(remoteAgentRpcProvider) != null;
+    final isLocalCodex = ref.watch(isLocalCodexModeProvider);
+    final localCodex = isLocalCodex ? ref.watch(localCodexProvider) : null;
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
-    final hostLabel = ref.watch(activeConnectionProvider).value?.label ?? '远程主机';
+    final hostLabel = isLocalCodex ? '本机' : (ref.watch(activeConnectionProvider).value?.label ?? '远程主机');
     final scheme = Theme.of(context).colorScheme;
     final dsh = DshColors.of(context);
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
@@ -600,11 +631,20 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     final agyProfileLabel = backend == RemoteAgentKind.antigravity
         ? (caps.agyBackendById(activeAgyBackend)?.label ?? '桌面端')
         : null;
-    final backendDisplay = agyProfileLabel != null ? 'AGY $agyProfileLabel' : backend.label;
+    final backendDisplay = isLocalCodex
+        ? '本机 Codex'
+        : (agyProfileLabel != null ? 'AGY $agyProfileLabel' : backend.label);
     final title = isNewChat ? '新对话' : chat.conversation!.title;
 
     final (StatusTone tone, String statusLabel) = () {
       if (!connected) {
+        if (isLocalCodex) {
+          if (localCodex?.installing == true) return (StatusTone.busy, '安装中');
+          if (localCodex?.loggingIn == true) return (StatusTone.busy, '等待登录');
+          if (localCodex?.installed == false) return (StatusTone.idle, '未安装');
+          if (localCodex?.hasAuth == false) return (StatusTone.idle, '待登录');
+          return (StatusTone.idle, '未启动');
+        }
         return switch (linkStatus.phase) {
           HostLinkPhase.connecting || HostLinkPhase.reconnecting => (StatusTone.busy, '重连中'),
           HostLinkPhase.failed => (StatusTone.error, '连接断开'),
@@ -642,17 +682,24 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                       child: const Center(child: CircularProgressIndicator(strokeWidth: 2)),
                     )
                   : chat.entries.isEmpty
-                  ? _RemoteEmptyState(
-                      backend: backend,
-                      backendDisplay: backendDisplay,
-                      isNewChat: isNewChat,
-                      connected: connected,
-                      workspaceName: wsFolder,
-                      selectedModelName: chat.selectedModel?.displayName,
-                      headerHeight: headerHeight,
-                      onPickWorkspace: _pickNewChatWorkspace,
-                      onReconnect: () => unawaited(reconnectRemoteHost(ref)),
-                    )
+                  ? (isLocalCodex && !connected
+                        ? Center(
+                            child: SingleChildScrollView(
+                              padding: EdgeInsets.fromLTRB(18, headerHeight + 16, 18, 16),
+                              child: const LocalCodexSetupCard(),
+                            ),
+                          )
+                        : _RemoteEmptyState(
+                            backend: backend,
+                            backendDisplay: backendDisplay,
+                            isNewChat: isNewChat,
+                            connected: connected,
+                            workspaceName: wsFolder,
+                            selectedModelName: chat.selectedModel?.displayName,
+                            headerHeight: headerHeight,
+                            onPickWorkspace: _pickNewChatWorkspace,
+                            onReconnect: () => unawaited(reconnectRemoteHost(ref)),
+                          ))
                   : ListView.builder(
                       controller: _scrollController,
                       padding: EdgeInsets.fromLTRB(AppSpace.gutter, headerHeight + 8, AppSpace.gutter, 16),
@@ -699,34 +746,56 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                         final entry = chat.entries[entryIndex];
                         final nextRole = entryIndex + 1 < chat.entries.length ? chat.entries[entryIndex + 1].role : null;
                         final gap = (nextRole != null && nextRole != entry.role) ? AppSpace.betweenTurns : AppSpace.md;
+                        var lastAssistantIdx = -1;
+                        for (var i = chat.entries.length - 1; i >= 0; i--) {
+                          if (chat.entries[i].role == RemoteMessageRole.assistant) {
+                            lastAssistantIdx = i;
+                            break;
+                          }
+                        }
+                        final isLastAssistant = entryIndex == lastAssistantIdx;
                         return Padding(
                           padding: EdgeInsets.only(bottom: gap),
                           child: _UnifiedChatEntry(
                             entry: entry,
+                            isLastAssistant: isLastAssistant,
+                            canBranch: connected && chat.conversation != null && !chat.streaming,
+                            branching: _branchingEntryId == entry.id,
+                            regenerating: isLastAssistant && _regenerating,
                             onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
                             onExpandDetail: (toolId, detailId) => unawaited(
                               ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
                             ),
-                            onLongPress: () => unawaited(_showMessageActions(entry)),
-                            onQuote: entry.text.trim().isNotEmpty ? () => _quoteMessage(entry.text) : null,
+                            onMore: () => unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
+                            onQuoteSelection: _quoteMessage,
+                            onBranch: () => unawaited(_branchFromEntry(entry)),
+                            onRegenerate: isLastAssistant && connected && !chat.streaming
+                                ? () => unawaited(_regenerateLast())
+                                : null,
                           ),
                         );
                       },
                     ),
             ),
 
-            // Host disconnect / reconnect banner (one-tap reconnect matching DSH ErrorBanner)
-            if (!connected)
+            // Host disconnect / reconnect banner (suppressed on empty local Codex where setup card is shown)
+            if (!connected && !(isLocalCodex && chat.entries.isEmpty))
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
                 child: ErrorBanner(
-                  info: linkStatus.phase == HostLinkPhase.connecting || linkStatus.phase == HostLinkPhase.reconnecting,
-                  message: linkStatus.phase == HostLinkPhase.reconnecting
-                      ? '主机连接已断开，正在尝试自动重连…'
-                      : (linkStatus.error?.message ?? '远程主机连接已断开，请点击重连刷新'),
+                  info: isLocalCodex ||
+                      linkStatus.phase == HostLinkPhase.connecting ||
+                      linkStatus.phase == HostLinkPhase.reconnecting,
+                  message: isLocalCodex
+                      ? '本机 Codex 尚未运行，点击启动或配置登录'
+                      : (linkStatus.phase == HostLinkPhase.reconnecting
+                            ? '主机连接已断开，正在尝试自动重连…'
+                            : (linkStatus.error?.message ?? '远程主机连接已断开，请点击重连刷新')),
                   action: (
-                    label: '重连主机',
-                    onPressed: () => unawaited(reconnectRemoteHost(ref)),
+                    label: isLocalCodex ? '管理本机' : '重连主机',
+                    onPressed: isLocalCodex
+                        ? () => unawaited(showLocalCodexSetupSheet(context, ref))
+                        : () => unawaited(reconnectRemoteHost(ref)),
                   ),
                 ),
               ),
@@ -836,7 +905,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                 busy: chat.uploading,
                 onSend: _send,
                 onStop: () => unawaited(ref.read(remoteAgentChatProvider.notifier).interrupt()),
-                placeholder: '给远程 $backendDisplay 发消息…',
+                placeholder: isLocalCodex ? '给本机 Codex 发消息…' : '给远程 $backendDisplay 发消息…',
                 leading: AttachButton(onPressed: chat.uploading ? null : () => unawaited(_openPlusSheet())),
                 footer: _RemoteComposerModelPill(
                   selection: chat.selectedModel,
@@ -1161,28 +1230,40 @@ class _RemoteEmptyState extends ConsumerWidget {
 class _UnifiedChatEntry extends StatelessWidget {
   const _UnifiedChatEntry({
     required this.entry,
+    required this.isLastAssistant,
+    required this.canBranch,
+    required this.branching,
+    required this.regenerating,
     required this.onOpenFile,
     required this.onExpandDetail,
-    this.onLongPress,
-    this.onQuote,
+    required this.onMore,
+    required this.onQuoteSelection,
+    required this.onBranch,
+    this.onRegenerate,
   });
 
   final RemoteChatEntry entry;
+  final bool isLastAssistant;
+  final bool canBranch;
+  final bool branching;
+  final bool regenerating;
   final ValueChanged<String> onOpenFile;
   final void Function(String toolId, String detailId) onExpandDetail;
-  final VoidCallback? onLongPress;
-  final VoidCallback? onQuote;
+  final VoidCallback onMore;
+  final ValueChanged<String> onQuoteSelection;
+  final VoidCallback onBranch;
+  final VoidCallback? onRegenerate;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final dsh = DshColors.of(context);
 
-    // 1. User message -> native DSH UserBubble + long-press copy/quote
+    // 1. User message -> native DSH UserBubble + native showMessageMenu on long press
     if (entry.role == RemoteMessageRole.user) {
       final hasVisualAttachments = entry.images.isNotEmpty || entry.filePaths.isNotEmpty;
       return GestureDetector(
-        onLongPress: entry.text.trim().isNotEmpty ? onLongPress : null,
+        onLongPress: entry.text.trim().isNotEmpty ? onMore : null,
         child: UserBubble(
           text: entry.text,
           attachments: !hasVisualAttachments
@@ -1208,97 +1289,262 @@ class _UnifiedChatEntry extends StatelessWidget {
       );
     }
 
-    // 3. Assistant turn -> native ThinkingPill + borderless StreamRow tool rows + full-width MarkdownBody!
-    return GestureDetector(
-      onLongPress: !entry.streaming && entry.text.trim().isNotEmpty ? onLongPress : null,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (entry.reasoning.isNotEmpty) ...[
-            ThinkingPill(
-              reasoning: entry.reasoning,
-              active: entry.streaming && entry.text.isEmpty,
-              streaming: entry.streaming,
-            ),
-            const SizedBox(height: AppSpace.inTurn),
-          ],
-          if (entry.tools.isNotEmpty) ...[
-            for (final tool in entry.tools)
-              _RemoteStreamToolRow(
-                tool: tool,
-                onOpenFile: onOpenFile,
-                onExpandDetail: tool.remoteDetailId == null
-                    ? null
-                    : () => onExpandDetail(tool.id, tool.remoteDetailId!),
-              ),
-            const SizedBox(height: AppSpace.inTurn),
-          ],
-          if (entry.images.isNotEmpty) ...[
-            _ImageStrip(images: entry.images),
-            const SizedBox(height: AppSpace.inTurn),
-          ],
-          if (entry.text.isNotEmpty)
-            MarkdownBody(text: entry.text, streaming: entry.streaming, replyTypography: true)
-          else if (entry.streaming && entry.reasoning.isEmpty && entry.tools.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Row(
-                children: [
-                  const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-                  const SizedBox(width: 8),
-                  Text('正在等待响应…', style: TextStyle(fontSize: 13.5, color: dsh.textTertiary)),
-                ],
-              ),
-            ),
-          if (entry.filePaths.isNotEmpty) ...[
-            const SizedBox(height: 10),
-            _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
-          ],
-          if (!entry.streaming && entry.text.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Row(
+    final hasProcess = entry.reasoning.trim().isNotEmpty || entry.tools.isNotEmpty;
+
+    // 3. Assistant turn -> collapsible DSH TurnProcess (thinking + tools) + selectable MarkdownBody + native ReplyActionRow
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (hasProcess) ...[
+          _RemoteTurnProcess(
+            key: ValueKey('proc-${entry.id}'),
+            reasoning: entry.reasoning,
+            tools: entry.tools,
+            streaming: entry.streaming,
+            hasReplyText: entry.text.isNotEmpty,
+            onOpenFile: onOpenFile,
+            onExpandDetail: onExpandDetail,
+          ),
+          const SizedBox(height: AppSpace.inTurn),
+        ],
+        if (entry.images.isNotEmpty) ...[
+          _ImageStrip(images: entry.images),
+          const SizedBox(height: AppSpace.inTurn),
+        ],
+        if (entry.text.isNotEmpty)
+          MessageSelection(
+            text: entry.text,
+            live: entry.streaming,
+            onQuote: onQuoteSelection,
+            onMore: !entry.streaming ? onMore : null,
+            child: MarkdownBody(text: entry.text, streaming: entry.streaming, replyTypography: true),
+          )
+        else if (entry.streaming && !hasProcess)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Row(
               children: [
-                InkWell(
-                  borderRadius: AppShape.radiusSm,
-                  onTap: () {
-                    unawaited(Clipboard.setData(ClipboardData(text: entry.text)));
-                    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制回复内容')));
-                  },
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(AppIcons.copy, size: 15, color: dsh.textTertiary),
-                        const SizedBox(width: 4),
-                        Text('复制', style: TextStyle(fontSize: 12, color: dsh.textTertiary)),
-                      ],
-                    ),
-                  ),
-                ),
-                if (onQuote != null) ...[
-                  const SizedBox(width: 8),
-                  InkWell(
-                    borderRadius: AppShape.radiusSm,
-                    onTap: onQuote,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(AppIcons.quote, size: 15, color: dsh.textTertiary),
-                          const SizedBox(width: 4),
-                          Text('引用', style: TextStyle(fontSize: 12, color: dsh.textTertiary)),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
+                const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 8),
+                Text('正在等待响应…', style: TextStyle(fontSize: 13.5, color: dsh.textTertiary)),
               ],
             ),
-          ],
+          ),
+        if (entry.filePaths.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
         ],
-      ),
+        if (!entry.streaming && entry.text.isNotEmpty) ...[
+          const SizedBox(height: 2),
+          ReplyActionRow(
+            text: () => entry.text,
+            onBranch: canBranch ? onBranch : null,
+            branching: branching,
+            onRegenerate: isLastAssistant ? onRegenerate : null,
+            regenerating: regenerating,
+            onMore: onMore,
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// DSH-aligned collapsible turn process:
+/// - While streaming: shows live [ThinkingPill] and folds completed tools when >= 3 steps run.
+/// - Once finished: smoothly settles into a single quiet summary row (`✓ 已完成 · N 次工具调用 · 1 段思考 ⌄`)
+///   that expands with [ExpandReveal] + [StreamThread] so the final reply stays clean.
+class _RemoteTurnProcess extends StatefulWidget {
+  const _RemoteTurnProcess({
+    super.key,
+    required this.reasoning,
+    required this.tools,
+    required this.streaming,
+    required this.hasReplyText,
+    required this.onOpenFile,
+    required this.onExpandDetail,
+  });
+
+  final String reasoning;
+  final List<RemoteToolStep> tools;
+  final bool streaming;
+  final bool hasReplyText;
+  final ValueChanged<String> onOpenFile;
+  final void Function(String toolId, String detailId) onExpandDetail;
+
+  @override
+  State<_RemoteTurnProcess> createState() => _RemoteTurnProcessState();
+}
+
+class _RemoteTurnProcessState extends State<_RemoteTurnProcess> {
+  bool _expanded = false;
+  bool _liveGroupExpanded = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // Auto-expand finished turns that had a failed tool so errors remain visible immediately.
+    _expanded = !widget.streaming && widget.tools.any((t) => t.isFailed);
+  }
+
+  @override
+  void didUpdateWidget(covariant _RemoteTurnProcess oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Smoothly settle (auto-collapse) when a live streaming turn completes cleanly.
+    if (oldWidget.streaming && !widget.streaming && !widget.tools.any((t) => t.isFailed)) {
+      _expanded = false;
+    }
+  }
+
+  String _summaryLabel() {
+    final hasThoughts = widget.reasoning.trim().isNotEmpty;
+    final toolCount = widget.tools.length;
+    final failedCount = widget.tools.where((t) => t.isFailed).length;
+    final parts = <String>[
+      failedCount > 0 ? '包含 $failedCount 个失败步骤' : '已完成',
+      if (toolCount > 0) '$toolCount 次工具调用',
+      if (hasThoughts) '1 段思考',
+    ];
+    return parts.join(' · ');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final dsh = DshColors.of(context);
+    final hasThoughts = widget.reasoning.trim().isNotEmpty;
+    final tools = widget.tools;
+
+    // 1. Live streaming mode: show ThinkingPill + live tool rows (folding older tools once >= 3 steps)
+    if (widget.streaming) {
+      final foldOlder = tools.length >= 3;
+      final olderTools = foldOlder ? tools.sublist(0, tools.length - 1) : const <RemoteToolStep>[];
+      final visibleTools = foldOlder ? [tools.last] : tools;
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (hasThoughts) ...[
+            ThinkingPill(
+              reasoning: widget.reasoning,
+              active: !widget.hasReplyText,
+              streaming: true,
+            ),
+            if (tools.isNotEmpty) const SizedBox(height: 4),
+          ],
+          if (foldOlder) ...[
+            StreamRowFrame(
+              onTap: () => setState(() => _liveGroupExpanded = !_liveGroupExpanded),
+              child: Row(
+                children: [
+                  const StreamLead(child: ToolGlyph(name: 'tool')),
+                  const SizedBox(width: StreamRow.gap),
+                  Expanded(
+                    child: Text(
+                      '已执行 ${olderTools.length} 步工具调用',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: StreamRow.label(context),
+                    ),
+                  ),
+                  StreamChevron(open: _liveGroupExpanded),
+                ],
+              ),
+            ),
+            ExpandReveal(
+              open: _liveGroupExpanded,
+              child: StreamThread(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final tool in olderTools)
+                      _RemoteStreamToolRow(
+                        tool: tool,
+                        onOpenFile: widget.onOpenFile,
+                        onExpandDetail: tool.remoteDetailId == null
+                            ? null
+                            : () => widget.onExpandDetail(tool.id, tool.remoteDetailId!),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          for (final tool in visibleTools)
+            _RemoteStreamToolRow(
+              tool: tool,
+              onOpenFile: widget.onOpenFile,
+              onExpandDetail: tool.remoteDetailId == null
+                  ? null
+                  : () => widget.onExpandDetail(tool.id, tool.remoteDetailId!),
+            ),
+        ],
+      );
+    }
+
+    // 2. Completed turn with ONLY thinking and NO tools -> keep native ThinkingPill directly
+    // (already collapsible with 1-line preview matching DSH!).
+    if (hasThoughts && tools.isEmpty) {
+      return ThinkingPill(reasoning: widget.reasoning, active: false, streaming: false);
+    }
+
+    // 3. Completed turn with tools (and optional thinking) -> DSH TurnProcess summary row + ExpandReveal!
+    final hasFailure = tools.any((t) => t.isFailed);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        StreamRowFrame(
+          onTap: () => setState(() => _expanded = !_expanded),
+          child: Row(
+            children: [
+              StreamLead(
+                child: Icon(
+                  hasFailure ? Icons.error_outline_rounded : AppIcons.done,
+                  size: 15,
+                  color: hasFailure ? scheme.error : dsh.textTertiary,
+                ),
+              ),
+              const SizedBox(width: StreamRow.gap),
+              Expanded(
+                child: Text(
+                  _summaryLabel(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: StreamRow.label(context)?.copyWith(
+                    color: hasFailure ? scheme.error : dsh.textTertiary,
+                  ),
+                ),
+              ),
+              StreamChevron(open: _expanded),
+            ],
+          ),
+        ),
+        ExpandReveal(
+          open: _expanded,
+          child: Padding(
+            padding: const EdgeInsets.only(top: 2, bottom: 4),
+            child: StreamThread(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (hasThoughts) ...[
+                    ThinkingPill(reasoning: widget.reasoning, active: false, streaming: false),
+                    if (tools.isNotEmpty) const SizedBox(height: 4),
+                  ],
+                  for (final tool in tools)
+                    _RemoteStreamToolRow(
+                      tool: tool,
+                      onOpenFile: widget.onOpenFile,
+                      onExpandDetail: tool.remoteDetailId == null
+                          ? null
+                          : () => widget.onExpandDetail(tool.id, tool.remoteDetailId!),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }
