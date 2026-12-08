@@ -39,7 +39,9 @@ $AndroidHome = Join-Path $ToolchainRoot 'android-sdk'
 $NdkVersion  = '28.2.13676358'
 $NdkHome     = Join-Path $AndroidHome "ndk\$NdkVersion"
 $GradleHome  = Join-Path $ToolchainRoot 'gradle-home'
-$PubCache    = Join-Path $ToolchainRoot 'pub-cache'
+# Keep PUB_CACHE on the same drive as the repo (C:) so Kotlin's Windows
+# incremental compiler can compute relative paths to Flutter plugin sources.
+$PubCache    = Join-Path $env:LOCALAPPDATA 'Pub\Cache'
 $KeyProps    = Join-Path $ToolchainRoot 'keys\key.properties'
 
 foreach ($required in @($JdkHome, $FlutterRoot, $AndroidHome)) {
@@ -56,8 +58,7 @@ $env:ANDROID_NDK_HOME = $NdkHome
 $env:GRADLE_USER_HOME = $GradleHome
 $env:PUB_CACHE        = $PubCache
 $env:GRADLE_OPTS      = '-Xmx4096m -XX:MaxMetaspaceSize=1024m'
-$env:FLUTTER_STORAGE_BASE_URL = 'https://storage.flutter-io.cn'
-$env:PUB_HOSTED_URL           = 'https://pub.flutter-io.cn'
+$env:DSH_MAVEN_MIRRORS = '0'
 
 $pathEntries = @(
     (Join-Path $FlutterRoot 'bin'),
@@ -153,7 +154,7 @@ try {
 
     Write-Host "[4/5] Building arm64 release APK ($verName+$verCode, $BuildType, sha=$shortSha)..." -ForegroundColor Cyan
     Set-Location $AppDir
-    flutter build apk --release `
+    flutter build apk --release --no-pub `
         --flavor arm64 `
         --target-platform android-arm64 `
         --build-name $verName `
