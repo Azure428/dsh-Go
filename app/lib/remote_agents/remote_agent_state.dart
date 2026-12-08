@@ -11,7 +11,6 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data' show BytesBuilder;
 
-import 'package:dsh_client/dsh_client.dart' show DshClient, DshWorkspaceApi;
 import 'package:dsh_remote/dsh_remote.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -1310,7 +1309,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       }
       final sessions = ref.read(sessionsProvider).value;
       if (sessions != null && sessions.isNotEmpty) {
-        return (client: client, sessionId: sessions.first.id);
+        return (client: client, sessionId: sessions.first.sessionId);
       }
     } catch (_) {}
     return null;
