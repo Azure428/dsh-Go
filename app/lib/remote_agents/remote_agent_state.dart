@@ -1745,7 +1745,9 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           await selectModel(pendingModel.modelId, reasoningEffort: pendingModel.reasoningEffort);
           if (!ref.mounted) return;
         }
-        if (conv.kind == RemoteAgentKind.antigravity && pendingPermission != 'workspace-write') {
+        if (conv.kind == RemoteAgentKind.antigravity &&
+            pendingPermission != null &&
+            pendingPermission != 'workspace-write') {
           await selectPermission(pendingPermission);
           if (!ref.mounted) return;
         }
