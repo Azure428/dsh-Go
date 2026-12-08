@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../state/session_search.dart' show sessionSearchProvider;
 import '../../ui/common/app_dialog.dart';
 import '../../ui/common/app_sheet.dart';
 import '../../ui/theme/theme.dart';
@@ -26,39 +27,15 @@ class RemoteAgentSessionList extends ConsumerWidget {
     final activeAgyBackend = ref.watch(remoteAgentAgyBackendProvider);
     final catalog = ref.watch(remoteAgentCatalogProvider);
     final activeId = ref.watch(remoteAgentChatProvider.select((s) => s.conversation?.id));
+    final connected = ref.watch(remoteAgentRpcProvider) != null;
+    final searchQuery = ref.watch(sessionSearchProvider.select((s) => s.text.trim().toLowerCase()));
     final scheme = Theme.of(context).colorScheme;
     final isDark = scheme.brightness == Brightness.dark;
     final selectFill = scheme.primary.withValues(alpha: isDark ? 0.18 : 0.09);
 
-    Future<void> startNewConversation() async {
-      final workspaces = catalog.workspaces;
-      String? targetCwd = catalog.selectedWorkspacePath;
-      if (targetCwd == null || targetCwd.isEmpty) {
-        if (workspaces.isEmpty) {
-          if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('当前电脑上还没有可用的 ${backend.label} 工作区目录')),
-            );
-          }
-          return;
-        }
-        if (workspaces.length == 1) {
-          targetCwd = workspaces.first.path;
-        } else {
-          targetCwd = await _pickWorkspace(context, backend, workspaces);
-        }
-      }
-      if (targetCwd == null || targetCwd.isEmpty) return;
-      try {
-        final created = await ref.read(remoteAgentCatalogProvider.notifier).createConversation(targetCwd);
-        if (created == null) return;
-        unawaited(ref.read(remoteAgentChatProvider.notifier).openConversation(created));
-        onClose();
-      } catch (e) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('新建对话失败: $e')));
-        }
-      }
+    void startNewConversation() {
+      ref.read(remoteAgentChatProvider.notifier).startNewChat();
+      onClose();
     }
 
     Future<void> showConversationMenu(RemoteAgentConversation conv) async {
@@ -160,7 +137,15 @@ class RemoteAgentSessionList extends ConsumerWidget {
       );
     }
 
-    final conversations = catalog.filteredConversations;
+    final baseConversations = catalog.filteredConversations;
+    final conversations = searchQuery.isEmpty
+        ? baseConversations
+        : baseConversations.where((c) {
+            final t = c.title.toLowerCase();
+            final p = (c.preview ?? '').toLowerCase();
+            final cwd = (c.cwd ?? '').toLowerCase();
+            return t.contains(searchQuery) || p.contains(searchQuery) || cwd.contains(searchQuery);
+          }).toList();
     final hiddenCount = catalog.hiddenCountInCurrentBackend;
 
     return Column(
@@ -239,13 +224,13 @@ class RemoteAgentSessionList extends ConsumerWidget {
               ),
               const SizedBox(width: 4),
               IconButton(
-                tooltip: '刷新',
+                tooltip: connected ? '刷新会话与额度' : '重连主机',
                 visualDensity: VisualDensity.compact,
                 iconSize: 18,
-                onPressed: catalog.loading ? null : () => ref.read(remoteAgentCatalogProvider.notifier).refresh(),
+                onPressed: catalog.loading ? null : () => unawaited(reconnectRemoteHost(ref)),
                 icon: catalog.loading && conversations.isNotEmpty
                     ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.8))
-                    : const Icon(Icons.refresh_rounded),
+                    : Icon(connected ? Icons.refresh_rounded : Icons.sync_problem_rounded, color: connected ? null : scheme.error),
               ),
               IconButton(
                 tooltip: '新建 ${backend.label} 对话',
@@ -280,7 +265,30 @@ class RemoteAgentSessionList extends ConsumerWidget {
             ),
           ),
         Expanded(
-          child: catalog.loading && conversations.isEmpty
+          child: !connected && conversations.isEmpty
+              ? Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.cloud_off_rounded, size: 28, color: scheme.error),
+                        const SizedBox(height: 8),
+                        Text(
+                          '远程主机连接已断开',
+                          style: TextStyle(color: scheme.onSurface, fontSize: 14, fontWeight: FontWeight.w600),
+                        ),
+                        const SizedBox(height: 10),
+                        FilledButton.tonalIcon(
+                          onPressed: () => unawaited(reconnectRemoteHost(ref)),
+                          icon: const Icon(Icons.refresh_rounded, size: 18),
+                          label: const Text('重新连接主机'),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              : catalog.loading && conversations.isEmpty
               ? const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)))
               : conversations.isEmpty
               ? Center(
@@ -290,7 +298,7 @@ class RemoteAgentSessionList extends ConsumerWidget {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          '暂无 ${backend.label} 对话',
+                          searchQuery.isNotEmpty ? '没有匹配「$searchQuery」的对话' : '暂无 ${backend.label} 对话',
                           style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5),
                         ),
                         const SizedBox(height: 10),
@@ -311,7 +319,7 @@ class RemoteAgentSessionList extends ConsumerWidget {
                   ),
                 )
               : RefreshIndicator(
-                  onRefresh: () => ref.read(remoteAgentCatalogProvider.notifier).refresh(),
+                  onRefresh: () => reconnectRemoteHost(ref),
                   child: ListView.builder(
                     padding: const EdgeInsets.fromLTRB(10, 2, 10, 16),
                     itemCount: conversations.length + (hiddenCount > 0 ? 1 : 0),
@@ -533,48 +541,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  static Future<String?> _pickWorkspace(
-    BuildContext context,
-    RemoteAgentKind backend,
-    List<RemoteAgentWorkspace> workspaces,
-  ) {
-    return showAppSheet<String>(
-      context,
-      glass: true,
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(kSheetGutter, 4, kSheetGutter, 12),
-              child: Text(
-                '选择 ${backend.label} 工作区',
-                style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-              ),
-            ),
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: workspaces.length,
-                itemBuilder: (ctx, i) {
-                  final ws = workspaces[i];
-                  return ListTile(
-                    leading: const Icon(Icons.folder_outlined),
-                    title: Text(ws.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    subtitle: Text(ws.path, maxLines: 1, overflow: TextOverflow.ellipsis),
-                    onTap: () => Navigator.of(ctx).pop(ws.path),
-                  );
-                },
-              ),
-            ),
-          ],
         ),
       ),
     );

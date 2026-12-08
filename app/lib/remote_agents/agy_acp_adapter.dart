@@ -751,6 +751,28 @@ class AgyAcpAdapter {
     return (currentModeId: _str(raw['currentModeId']), availableModes: modes);
   }
 
+  /// Reads live 5-hour and weekly Antigravity quotas via `dsh/quotaStatus`.
+  /// Degrades gracefully if the host has not enabled the quota RPC extension.
+  Future<RemoteQuotaSnapshot> readQuota({bool refresh = false}) async {
+    try {
+      final res = await call(
+        'dsh/quotaStatus',
+        {'backend': backend, if (refresh) 'refresh': true},
+        timeout: const Duration(seconds: 25),
+      );
+      return RemoteQuotaSnapshot.fromAgyJson(res);
+    } on RemoteRpcException catch (e) {
+      if (e.code == 'METHOD_NOT_ALLOWED') {
+        return RemoteQuotaSnapshot(
+          kind: RemoteAgentKind.antigravity,
+          fetchedAt: DateTime.now(),
+          unsupported: true,
+        );
+      }
+      rethrow;
+    }
+  }
+
   static String? _str(Object? v) => v is String ? v : null;
 
   static int _ts(Object? v) {

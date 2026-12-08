@@ -58,6 +58,7 @@ import 'system_entry_host.dart';
 // [custom:remote-agents]
 import '../../remote_agents/remote_agent_state.dart';
 import '../../remote_agents/ui/remote_agent_chat_screen.dart';
+import '../../remote_agents/ui/remote_agent_quick_panel.dart';
 
 /// Home: the chat screen, with the sessions drawer pulled over it from the left.
 ///
@@ -143,11 +144,15 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
   );
 
   /// [QuickPanel.width], plus what it covers on a phone on its side.
-  double _quickPanelWidth(BuildContext context) => math.min(
-    (ref.read(currentSessionProvider) == null ? QuickPanel.width : QuickPanel.conversationWidth) +
-        MediaQuery.paddingOf(context).right,
-    MediaQuery.sizeOf(context).width - 56,
-  );
+  double _quickPanelWidth(BuildContext context) {
+    // [custom:remote-agents]
+    final wideForCustom = ref.read(isCustomRemoteAgentActiveProvider);
+    return math.min(
+      (wideForCustom || ref.read(currentSessionProvider) != null ? QuickPanel.conversationWidth : QuickPanel.width) +
+          MediaQuery.paddingOf(context).right,
+      MediaQuery.sizeOf(context).width - 56,
+    );
+  }
 
   void _slideOpen(AnimationController side) {
     FocusManager.instance.primaryFocus?.unfocus();
@@ -311,20 +316,26 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
     // No quick panel beside a sidebar (the swipes are off there), or once
     // it's turned off: one left open goes, at once, as the window changes.
     final sidebar = layout.left == LeftPane.sidebar;
+    // [custom:remote-agents]
+    final customRemoteAgent = ref.watch(isCustomRemoteAgentActiveProvider);
     // With a conversation open the panel has that to show, whatever shortcuts it lists.
     final quickPanelOn =
-        !sidebar && ref.watch(quickPanelProvider.select((p) => p.available || (p.swipe && sessionId != null)));
+        !sidebar &&
+        ref.watch(
+          quickPanelProvider.select((p) => p.available || (p.swipe && (sessionId != null || customRemoteAgent))),
+        );
     if (!quickPanelOn && _quickPanel.value > 0) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _quickPanel.value = 0;
       });
     }
-    // [custom:remote-agents]
-    final customRemoteAgent = ref.watch(isCustomRemoteAgentActiveProvider);
     final chat =
         widget.chatBuilder?.call(_onMenu) ??
         (customRemoteAgent
-            ? RemoteAgentChatScreen(onOpenDrawer: _onMenu)
+            ? RemoteAgentChatScreen(
+                onOpenDrawer: _onMenu,
+                onOpenQuickPanel: quickPanelOn ? () => _slideOpen(_quickPanel) : null,
+              )
             : ChatScreen(onOpenDrawer: _onMenu, backdrop: false));
     // The floating pet outside the app hears every pet state.
     ref.listen<void>(petOverlayBridgeProvider, (_, _) {});
@@ -459,12 +470,18 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
                             animation: _quickPanel,
                             width: _quickPanelWidth(context),
                             fromRight: true,
-                            drawer: QuickPanel(
-                              motion: _quickPanel,
-                              onOpen: _openDestination,
-                              onClose: _closeQuickPanel,
-                              sessionId: _quickPanelOpen ? sessionId : null,
-                            ),
+                            drawer: customRemoteAgent
+                                ? RemoteAgentQuickPanel(
+                                    motion: _quickPanel,
+                                    onOpen: _openDestination,
+                                    onClose: _closeQuickPanel,
+                                  )
+                                : QuickPanel(
+                                    motion: _quickPanel,
+                                    onOpen: _openDestination,
+                                    onClose: _closeQuickPanel,
+                                    sessionId: _quickPanelOpen ? sessionId : null,
+                                  ),
                             onClose: _closeQuickPanel,
                           ),
                         ),

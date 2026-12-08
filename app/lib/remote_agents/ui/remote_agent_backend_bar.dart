@@ -2,47 +2,143 @@
 // Segmented backend switcher bar shown in SessionsDrawer when the connected
 // ds-harness-remote host exposes Codex and/or Antigravity (ACP).
 
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../remote/link_status.dart' show HostLinkPhase;
+import '../../state/hosts_state.dart' show HostKind, activeHostProvider;
 import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
 
-/// Compact glass pill switcher (`DSH` | `Codex` | `Antigravity`).
-/// Renders nothing when connected to local engine, SSH, or a host with DSH only.
+/// Compact glass pill switcher (`DSH` | `Codex` | `Antigravity`) with a 1-tap host
+/// reconnect / refresh key on remote relay hosts.
 class RemoteAgentBackendBar extends ConsumerWidget {
   const RemoteAgentBackendBar({super.key});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final host = ref.watch(activeHostProvider);
     final caps = ref.watch(remoteAgentCapabilitiesProvider);
-    if (!caps.hasAnyExtraAgent) return const SizedBox.shrink();
-
     final selected = ref.watch(remoteAgentBackendProvider);
-    final kinds = caps.availableKinds;
+    final connected = ref.watch(remoteAgentRpcProvider) != null;
+    final linkStatus = ref.watch(remoteHostLinkStatusProvider);
+    final isRelay = host.kind == HostKind.relay;
+
+    if (!caps.hasAnyExtraAgent && !isRelay) return const SizedBox.shrink();
+
+    final kinds = caps.hasAnyExtraAgent
+        ? caps.availableKinds
+        : <RemoteAgentKind>[
+            RemoteAgentKind.dsh,
+            if (selected != RemoteAgentKind.dsh) selected,
+          ];
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final reconnecting =
+        linkStatus.phase == HostLinkPhase.connecting || linkStatus.phase == HostLinkPhase.reconnecting;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-      child: GlassSurface(
-        tier: GlassTier.pill,
-        stadium: true,
-        padding: const EdgeInsets.all(3),
-        child: Row(
-          children: [
-            for (final kind in kinds)
-              Expanded(
-                child: _BackendPill(
-                  label: kind.label,
-                  selected: kind == selected,
-                  accentColor: _accentFor(kind, scheme),
-                  onTap: () => ref.read(remoteAgentBackendProvider.notifier).select(kind),
+      child: Row(
+        children: [
+          if (kinds.length > 1)
+            Expanded(
+              child: GlassSurface(
+                tier: GlassTier.pill,
+                stadium: true,
+                padding: const EdgeInsets.all(3),
+                child: Row(
+                  children: [
+                    for (final kind in kinds)
+                      Expanded(
+                        child: _BackendPill(
+                          label: kind.label,
+                          selected: kind == selected,
+                          accentColor: _accentFor(kind, scheme),
+                          onTap: () => ref.read(remoteAgentBackendProvider.notifier).select(kind),
+                        ),
+                      ),
+                  ],
                 ),
               ),
+            )
+          else
+            Expanded(
+              child: GlassSurface(
+                tier: GlassTier.pill,
+                stadium: true,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                onTap: () => unawaited(reconnectRemoteHost(ref)),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      connected ? Icons.cloud_done_outlined : Icons.cloud_off_rounded,
+                      size: 15,
+                      color: connected ? scheme.primary : scheme.error,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        connected
+                            ? '远程主机已连接'
+                            : (reconnecting ? '正在重连远程主机…' : '主机连接已断开，点击重连'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: connected ? scheme.onSurfaceVariant : scheme.error,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          if (isRelay) ...[
+            const SizedBox(width: 6),
+            Tooltip(
+              message: connected ? '刷新远程主机连接与数据（长按强制重连）' : '重连远程主机',
+              child: GestureDetector(
+                onLongPress: () {
+                  unawaited(reconnectRemoteHost(ref, forceReconnect: true));
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('正在强制重新连接主机…')),
+                  );
+                },
+                child: SizedBox.square(
+                  dimension: 34,
+                  child: GlassSurface(
+                    tier: GlassTier.pill,
+                    circle: true,
+                    onTap: () {
+                      unawaited(reconnectRemoteHost(ref));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(content: Text(connected ? '正在刷新主机列表与额度…' : '正在重连远程主机…')),
+                      );
+                    },
+                    child: Center(
+                      child: reconnecting
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 1.8),
+                            )
+                          : Icon(
+                              connected ? Icons.refresh_rounded : Icons.sync_problem_rounded,
+                              size: 17,
+                              color: connected ? scheme.onSurfaceVariant : scheme.error,
+                            ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ],
-        ),
+        ],
       ),
     );
   }

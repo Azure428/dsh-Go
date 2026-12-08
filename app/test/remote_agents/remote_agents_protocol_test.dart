@@ -978,4 +978,116 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect(aborted, isTrue);
     });
   });
+
+  group('Compact model naming, draft isolation, and 5h/weekly quotas', () {
+    test('formatRemoteShortModelName strips vendor prefixes and trailing tags cleanly', () {
+      expect(formatRemoteShortModelName('Gemini 4 Carbon (Medium)'), '4 Carbon');
+      expect(formatRemoteShortModelName('GPT-6.2 Astra'), '6.2 Astra');
+      expect(formatRemoteShortModelName('GPT-5.3-Codex'), '5.3 Codex');
+      expect(formatRemoteShortModelName('Claude Opus 5.5'), 'Opus 5.5');
+      expect(formatRemoteShortModelName('DeepSeek-V4-Pro'), 'V4 Pro');
+      expect(formatRemoteShortModelName('host-settings'), '默认模型');
+    });
+
+    test('remoteAgentDraftKey isolates Codex, Antigravity backends, and new vs existing chats', () {
+      expect(remoteAgentDraftKey(kind: RemoteAgentKind.codex), 'codex:new');
+      expect(remoteAgentDraftKey(kind: RemoteAgentKind.codex, conversationId: 't-1'), 'codex:t-1');
+      expect(
+        remoteAgentDraftKey(kind: RemoteAgentKind.antigravity, agyBackendId: 'antigravity'),
+        'agy:antigravity:new',
+      );
+      expect(
+        remoteAgentDraftKey(kind: RemoteAgentKind.antigravity, agyBackendId: 'agy-cli', conversationId: 'c-9'),
+        'agy:agy-cli:c-9',
+      );
+    });
+
+    test('CodexRemoteAdapter.readRateLimits parses 5h and 7d remaining percent and degrades gracefully', () async {
+      final rpcOk = _FakeRemoteRpcClient((method, params) {
+        expect(method, 'codex.app.call');
+        final env = params! as Map<String, Object?>;
+        expect(env['method'], 'account/rateLimits/read');
+        return {
+          'fetchedAt': 1796700000000,
+          'rateLimits': {
+            'limitId': 'codex',
+            'planType': 'plus',
+            'primary': {'usedPercent': 18, 'windowDurationMins': 300, 'resetsAt': 1796713383},
+            'secondary': {'usedPercent': 50, 'windowDurationMins': 10080, 'resetsAt': 1796891035},
+          },
+        };
+      });
+
+      final snap = await CodexRemoteAdapter(rpcOk).readRateLimits();
+      expect(snap.unsupported, isFalse);
+      expect(snap.planType, 'plus');
+      expect(snap.groups, hasLength(1));
+      expect(snap.groups.first.fiveHour?.remainingPercent, 82);
+      expect(snap.groups.first.weekly?.remainingPercent, 50);
+
+      final rpcFallback = _FakeRemoteRpcClient((method, params) {
+        final env = params! as Map<String, Object?>;
+        if (env['method'] == 'account/rateLimits/read') {
+          throw const RemoteRpcException('METHOD_NOT_ALLOWED', 'not allowed');
+        }
+        if (env['method'] == 'account/read') {
+          return {
+            'authenticated': true,
+            'account': {'planType': 'pro'},
+          };
+        }
+        fail('Unexpected call: $env');
+      });
+      final degraded = await CodexRemoteAdapter(rpcFallback).readRateLimits();
+      expect(degraded.unsupported, isTrue);
+      expect(degraded.planType, 'pro');
+    });
+
+    test('AgyAcpAdapter.readQuota parses Gemini and Claude/GPT groups and picks active group by model', () async {
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        expect(method, 'agent.acp.call');
+        final env = params! as Map<String, Object?>;
+        expect(env['method'], 'dsh/quotaStatus');
+        return {
+          'fetchedAt': 1796700000000,
+          'groups': [
+            {
+              'name': 'Gemini Models',
+              'buckets': [
+                {'id': 'gemini-weekly', 'window': 'weekly', 'remainingFraction': 0.659, 'resetTime': '2026-12-13T02:08:47Z'},
+                {'id': 'gemini-5h', 'window': '5h', 'remainingFraction': 0.776, 'resetTime': '2026-12-08T05:09:59Z'},
+              ],
+            },
+            {
+              'name': 'Claude and GPT models',
+              'buckets': [
+                {'id': '3p-weekly', 'window': 'weekly', 'remainingFraction': 0.0, 'resetTime': '2026-12-10T12:40:08Z'},
+                {'id': '3p-5h', 'window': '5h', 'disabled': true, 'remainingFraction': 1.0},
+              ],
+            },
+          ],
+        };
+      });
+
+      final snap = await AgyAcpAdapter(rpc, backend: 'antigravity').readQuota(refresh: true);
+      expect(snap.unsupported, isFalse);
+      expect(snap.groups, hasLength(2));
+      final gemini = snap.primaryGroupForModel('Gemini 4 Carbon (Medium)');
+      expect(gemini?.name, 'Gemini Models');
+      expect(gemini?.fiveHour?.remainingPercent, 78);
+      expect(gemini?.weekly?.remainingPercent, 66);
+
+      final claude = snap.primaryGroupForModel('Claude Opus 5.5');
+      expect(claude?.name, 'Claude and GPT models');
+      expect(claude?.weekly?.remainingPercent, 0);
+      expect(claude?.fiveHour?.disabled, isTrue);
+    });
+
+    test('formatQuotaResetCountdown produces concise Chinese reset strings', () {
+      final base = DateTime.utc(2026, 12, 8, 2, 0, 0);
+      expect(formatQuotaResetCountdown(base.add(const Duration(hours: 3, minutes: 5)), now: base), '3小时5分后重置');
+      expect(formatQuotaResetCountdown(base.add(const Duration(days: 5, hours: 2)), now: base), '5天2小时后重置');
+      expect(formatQuotaResetCountdown(base.subtract(const Duration(minutes: 1)), now: base), '即将重置');
+    });
+  });
 }

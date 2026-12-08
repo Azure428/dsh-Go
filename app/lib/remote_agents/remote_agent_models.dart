@@ -327,6 +327,9 @@ class RemoteModelSelection {
 
   String get displayName => (modelName != null && modelName!.isNotEmpty) ? modelName! : modelId;
 
+  /// Compact display name for header / composer capsules (e.g. `4 Carbon`, `6.2 Astra`).
+  String get shortDisplayName => formatRemoteShortModelName(displayName);
+
   RemoteModelSelection copyWith({
     String? modelId,
     String? modelName,
@@ -721,4 +724,358 @@ List<String> extractRemoteFilePaths(String text, {int maxPaths = 8}) {
     addCandidate(m.group(1) ?? '');
   }
   return found;
+}
+
+/// Formats a model name into a compact capsule label matching native DSH's `shortModelName`
+/// while preserving full names inside model selection lists.
+///
+/// Examples:
+/// - `Gemini 4 Carbon (Medium)` -> `4 Carbon`
+/// - `GPT-6.2 Astra` -> `6.2 Astra`
+/// - `GPT-5.3-Codex` -> `5.3 Codex`
+/// - `Claude Opus 5.5` -> `Opus 5.5`
+/// - `DeepSeek-V4-Pro` -> `V4 Pro`
+/// - `host-settings` -> `默认模型`
+String formatRemoteShortModelName(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return raw;
+  final lower = trimmed.toLowerCase();
+  if (lower == 'host-settings' || lower == 'default') return '默认模型';
+
+  // Strip trailing effort/tag parentheses like `(Medium)`, `(High)`, `(Thinking)`, `(Preview)`.
+  var cleaned = trimmed.replaceFirst(
+    RegExp(r'\s*\((?:none|off|minimal|low|medium|high|xhigh|max|ultra|thinking|preview|latest|default)\)\s*$', caseSensitive: false),
+    '',
+  );
+  // Flatten remaining parentheses like `Orchestrator (Carbon)` -> `Orchestrator Carbon`.
+  cleaned = cleaned.replaceAll(RegExp(r'[()]'), ' ').trim();
+
+  // Strip leading vendor/family prefix when followed by a meaningful version/codename.
+  final stripped = cleaned.replaceFirst(
+    RegExp(
+      r'^(?:(?:openai|anthropic|google)\s+)?(?:deepseek|gemini|gpt|claude)[-_ ]+',
+      caseSensitive: false,
+    ),
+    '',
+  );
+  final candidate = stripped.trim();
+  // Avoid reducing names like `GPT-4` to a bare single digit `4`.
+  final useStripped = candidate.isNotEmpty && RegExp(r'[a-zA-Z\u4e00-\u9fff]').hasMatch(candidate);
+  final base = useStripped ? candidate : cleaned;
+
+  final words = base
+      .split(RegExp(r'[-_\s]+'))
+      .where((w) => w.isNotEmpty)
+      .map((w) {
+        if (w.length == 1) return w.toUpperCase();
+        // Keep acronyms (e.g. `GPT`, `PRO` -> `Pro`, `V4` -> `V4`).
+        if (RegExp(r'^[A-Z0-9.]+$').hasMatch(w) && w.length <= 4) return w;
+        return w[0].toUpperCase() + w.substring(1);
+      })
+      .join(' ');
+  return words.isEmpty ? trimmed : words;
+}
+
+/// Builds a namespaced key for native [DraftStore] so unsent text and attachments
+/// are isolated per backend, Antigravity account profile, and conversation.
+String remoteAgentDraftKey({
+  required RemoteAgentKind kind,
+  String? agyBackendId,
+  String? conversationId,
+}) {
+  final suffix = (conversationId != null && conversationId.isNotEmpty) ? conversationId : 'new';
+  return switch (kind) {
+    RemoteAgentKind.dsh => suffix,
+    RemoteAgentKind.codex => 'codex:$suffix',
+    RemoteAgentKind.antigravity => 'agy:${(agyBackendId != null && agyBackendId.isNotEmpty) ? agyBackendId : 'antigravity'}:$suffix',
+  };
+}
+
+/// A single rate-limit / quota window (e.g. 5-hour rolling window or 7-day weekly window).
+@immutable
+class RemoteQuotaWindow {
+  const RemoteQuotaWindow({
+    required this.id,
+    required this.label,
+    required this.windowType,
+    this.remainingPercent,
+    this.resetsAt,
+    this.disabled = false,
+    this.description,
+  });
+
+  final String id;
+  final String label;
+
+  /// Canonical window tag: `'5h'`, `'weekly'`, or custom.
+  final String windowType;
+
+  /// Remaining quota percentage in `0..100` (null when unavailable/disabled).
+  final int? remainingPercent;
+  final DateTime? resetsAt;
+  final bool disabled;
+  final String? description;
+
+  bool get isLow => !disabled && remainingPercent != null && remainingPercent! <= 20;
+  bool get isExhausted => !disabled && remainingPercent != null && remainingPercent! <= 0;
+
+  @override
+  bool operator ==(Object other) =>
+      other is RemoteQuotaWindow &&
+      other.id == id &&
+      other.label == label &&
+      other.windowType == windowType &&
+      other.remainingPercent == remainingPercent &&
+      other.resetsAt == resetsAt &&
+      other.disabled == disabled &&
+      other.description == description;
+
+  @override
+  int get hashCode => Object.hash(id, label, windowType, remainingPercent, resetsAt, disabled, description);
+}
+
+/// A model group sharing a 5-hour and weekly quota (e.g. `Codex`, `Gemini Models`, `Claude and GPT models`).
+@immutable
+class RemoteQuotaGroup {
+  const RemoteQuotaGroup({
+    required this.name,
+    this.description,
+    this.fiveHour,
+    this.weekly,
+  });
+
+  final String name;
+  final String? description;
+  final RemoteQuotaWindow? fiveHour;
+  final RemoteQuotaWindow? weekly;
+
+  bool get hasAnyWindow => fiveHour != null || weekly != null;
+
+  @override
+  bool operator ==(Object other) =>
+      other is RemoteQuotaGroup &&
+      other.name == name &&
+      other.description == description &&
+      other.fiveHour == fiveHour &&
+      other.weekly == weekly;
+
+  @override
+  int get hashCode => Object.hash(name, description, fiveHour, weekly);
+}
+
+/// Normalized live quota snapshot for Codex or Antigravity.
+@immutable
+class RemoteQuotaSnapshot {
+  const RemoteQuotaSnapshot({
+    required this.kind,
+    this.groups = const [],
+    this.planType,
+    this.description,
+    this.fetchedAt,
+    this.unsupported = false,
+  });
+
+  final RemoteAgentKind kind;
+  final List<RemoteQuotaGroup> groups;
+  final String? planType;
+  final String? description;
+  final DateTime? fetchedAt;
+
+  /// True when the connected host does not yet expose the quota RPC (`METHOD_NOT_ALLOWED`).
+  final bool unsupported;
+
+  bool get hasQuota => groups.any((g) => g.hasAnyWindow);
+
+  /// Picks the quota group most relevant to [selectedModelName] (for Antigravity where
+  /// Gemini Models and Claude/GPT models have separate buckets).
+  RemoteQuotaGroup? primaryGroupForModel(String? selectedModelName) {
+    if (groups.isEmpty) return null;
+    if (selectedModelName != null && selectedModelName.isNotEmpty) {
+      final lower = selectedModelName.toLowerCase();
+      final wantsThirdParty = lower.contains('claude') ||
+          lower.contains('opus') ||
+          lower.contains('sonnet') ||
+          lower.contains('haiku') ||
+          lower.contains('gpt');
+      if (wantsThirdParty) {
+        for (final g in groups) {
+          final gl = g.name.toLowerCase();
+          if (gl.contains('claude') || gl.contains('gpt') || gl.contains('3p')) return g;
+        }
+      } else if (lower.contains('gemini') ||
+          lower.contains('carbon') ||
+          lower.contains('neon') ||
+          lower.contains('hydrogen') ||
+          lower.contains('argon') ||
+          lower.contains('orchestrator')) {
+        for (final g in groups) {
+          if (g.name.toLowerCase().contains('gemini')) return g;
+        }
+      }
+    }
+    return groups.first;
+  }
+
+  /// Parses `codex.app.call("account/rateLimits/read")` output.
+  static RemoteQuotaSnapshot fromCodexJson(Object? raw) {
+    final now = DateTime.now();
+    if (raw is! Map) {
+      return RemoteQuotaSnapshot(kind: RemoteAgentKind.codex, fetchedAt: now);
+    }
+    final fetchedMs = (raw['fetchedAt'] as num?)?.toInt();
+    final fetchedAt = fetchedMs != null && fetchedMs > 0 ? DateTime.fromMillisecondsSinceEpoch(fetchedMs) : now;
+
+    RemoteQuotaWindow? parseWindow(Object? w, {required String id, required String fallbackType, required String label}) {
+      if (w is! Map) return null;
+      final used = (w['usedPercent'] as num?)?.toDouble();
+      final remaining = used == null ? null : (100 - used).round().clamp(0, 100);
+      final mins = (w['windowDurationMins'] as num?)?.toInt();
+      final type = mins != null
+          ? (mins <= 600 ? '5h' : 'weekly')
+          : fallbackType;
+      final resetsAtSec = (w['resetsAt'] as num?)?.toInt();
+      final resetsAt = resetsAtSec != null && resetsAtSec > 0
+          ? DateTime.fromMillisecondsSinceEpoch(resetsAtSec < 100000000000 ? resetsAtSec * 1000 : resetsAtSec)
+          : null;
+      return RemoteQuotaWindow(
+        id: id,
+        label: label,
+        windowType: type,
+        remainingPercent: remaining,
+        resetsAt: resetsAt,
+      );
+    }
+
+    RemoteQuotaGroup? parseEntry(Map entry, String fallbackName) {
+      final primary = parseWindow(entry['primary'], id: 'codex-5h', fallbackType: '5h', label: '5 小时额度');
+      final secondary = parseWindow(entry['secondary'], id: 'codex-weekly', fallbackType: 'weekly', label: '周额度');
+      if (primary == null && secondary == null) return null;
+      RemoteQuotaWindow? fiveHour;
+      RemoteQuotaWindow? weekly;
+      for (final w in [?primary, ?secondary]) {
+        if (w.windowType == '5h') {
+          fiveHour ??= w;
+        } else {
+          weekly ??= w;
+        }
+      }
+      final name = (entry['limitName'] as String?)?.trim();
+      return RemoteQuotaGroup(
+        name: (name != null && name.isNotEmpty) ? name : fallbackName,
+        fiveHour: fiveHour,
+        weekly: weekly,
+      );
+    }
+
+    final groups = <RemoteQuotaGroup>[];
+    String? planType;
+    final mainEntry = raw['rateLimits'];
+    if (mainEntry is Map) {
+      planType = mainEntry['planType'] as String?;
+      final g = parseEntry(mainEntry, 'Codex');
+      if (g != null) groups.add(g);
+    }
+    final byId = raw['rateLimitsByLimitId'];
+    if (groups.isEmpty && byId is Map) {
+      for (final entry in byId.entries) {
+        if (entry.value is! Map) continue;
+        final map = entry.value as Map;
+        planType ??= map['planType'] as String?;
+        final g = parseEntry(map, entry.key.toString());
+        if (g != null) groups.add(g);
+      }
+    }
+
+    return RemoteQuotaSnapshot(
+      kind: RemoteAgentKind.codex,
+      groups: groups,
+      planType: planType,
+      fetchedAt: fetchedAt,
+    );
+  }
+
+  /// Parses `agent.acp.call("dsh/quotaStatus")` output (backed by `agy usage --json`).
+  static RemoteQuotaSnapshot fromAgyJson(Object? raw) {
+    final now = DateTime.now();
+    if (raw is! Map) {
+      return RemoteQuotaSnapshot(kind: RemoteAgentKind.antigravity, fetchedAt: now);
+    }
+    final fetchedMs = (raw['fetchedAt'] as num?)?.toInt();
+    final fetchedAt = fetchedMs != null && fetchedMs > 0 ? DateTime.fromMillisecondsSinceEpoch(fetchedMs) : now;
+    final desc = raw['description'] as String?;
+    final rawGroups = raw['groups'];
+    final groups = <RemoteQuotaGroup>[];
+    if (rawGroups is List) {
+      for (final g in rawGroups) {
+        if (g is! Map) continue;
+        final name = (g['name'] as String?)?.trim() ?? '';
+        final gDesc = g['description'] as String?;
+        RemoteQuotaWindow? fiveHour;
+        RemoteQuotaWindow? weekly;
+        final buckets = g['buckets'];
+        if (buckets is List) {
+          for (final b in buckets) {
+            if (b is! Map) continue;
+            final windowStr = ((b['window'] as String?) ?? '').toLowerCase();
+            final id = (b['id'] as String?) ?? '';
+            final disabled = b['disabled'] == true;
+            final frac = (b['remainingFraction'] ?? b['remaining_fraction']) as num?;
+            final remaining = disabled ? null : (frac != null ? (frac.toDouble() * 100).round().clamp(0, 100) : null);
+            final resetRaw = (b['resetTime'] ?? b['reset_time']) as String?;
+            final resetsAt = resetRaw != null && resetRaw.isNotEmpty ? DateTime.tryParse(resetRaw)?.toLocal() : null;
+            final isFiveHour = windowStr == '5h' || id.contains('5h');
+            final win = RemoteQuotaWindow(
+              id: id.isNotEmpty ? id : (isFiveHour ? 'agy-5h' : 'agy-weekly'),
+              label: isFiveHour ? '5 小时额度' : '周额度',
+              windowType: isFiveHour ? '5h' : 'weekly',
+              remainingPercent: remaining,
+              resetsAt: resetsAt,
+              disabled: disabled,
+              description: b['description'] as String?,
+            );
+            if (isFiveHour) {
+              fiveHour ??= win;
+            } else {
+              weekly ??= win;
+            }
+          }
+        }
+        if (fiveHour != null || weekly != null) {
+          groups.add(
+            RemoteQuotaGroup(
+              name: name.isNotEmpty ? name : 'Antigravity',
+              description: gDesc,
+              fiveHour: fiveHour,
+              weekly: weekly,
+            ),
+          );
+        }
+      }
+    }
+    return RemoteQuotaSnapshot(
+      kind: RemoteAgentKind.antigravity,
+      groups: groups,
+      description: desc,
+      fetchedAt: fetchedAt,
+    );
+  }
+}
+
+/// Formats a quota reset timestamp into a concise Chinese countdown string.
+String formatQuotaResetCountdown(DateTime? resetsAt, {DateTime? now}) {
+  if (resetsAt == null) return '';
+  final refNow = now ?? DateTime.now();
+  final diff = resetsAt.difference(refNow);
+  if (diff.isNegative || diff.inMinutes < 1) return '即将重置';
+  if (diff.inDays >= 1) {
+    final days = diff.inDays;
+    final hours = diff.inHours % 24;
+    return hours > 0 ? '$days天$hours小时后重置' : '$days天后重置';
+  }
+  final hours = diff.inHours;
+  final mins = diff.inMinutes % 60;
+  if (hours > 0) {
+    return mins > 0 ? '$hours小时$mins分后重置' : '$hours小时后重置';
+  }
+  return '$mins分钟后重置';
 }

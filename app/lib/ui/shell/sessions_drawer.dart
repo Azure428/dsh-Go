@@ -125,7 +125,7 @@ class SessionsDrawer extends ConsumerWidget {
 
     void newChat() {
       if (customRemoteAgent) {
-        ref.read(remoteAgentChatProvider.notifier).clearSelection();
+        ref.read(remoteAgentChatProvider.notifier).startNewChat();
         onClose();
         return;
       }

@@ -992,6 +992,32 @@ class CodexRemoteAdapter {
     return '';
   }
 
+  /// Reads live 5-hour and weekly rate limits via `account/rateLimits/read`,
+  /// degrading gracefully to `account/read` (planType only) on unpatched hosts.
+  Future<RemoteQuotaSnapshot> readRateLimits() async {
+    try {
+      final res = await call('account/rateLimits/read', const {}, timeout: const Duration(seconds: 15));
+      return RemoteQuotaSnapshot.fromCodexJson(res);
+    } on RemoteRpcException catch (e) {
+      if (e.code == 'METHOD_NOT_ALLOWED' || e.code == 'CODEX_METHOD_NOT_FOUND') {
+        String? planType;
+        try {
+          final acct = await call('account/read', const {'refreshToken': false}, timeout: const Duration(seconds: 10));
+          if (acct is Map && acct['account'] is Map) {
+            planType = _str((acct['account'] as Map)['planType']);
+          }
+        } catch (_) {}
+        return RemoteQuotaSnapshot(
+          kind: RemoteAgentKind.codex,
+          planType: planType,
+          fetchedAt: DateTime.now(),
+          unsupported: true,
+        );
+      }
+      rethrow;
+    }
+  }
+
   static String? _str(Object? v) => v is String ? v : null;
 
   static int _ts(Object? v) {
