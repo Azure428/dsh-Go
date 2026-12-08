@@ -206,7 +206,7 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
               style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: colors.onSurface),
             ),
             const SizedBox(height: 8),
-            if (status.deviceCode != null && status.deviceCode!.isNotEmpty)
+            if (status.deviceCode != null && status.deviceCode!.isNotEmpty) ...[
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 decoration: BoxDecoration(
@@ -236,8 +236,13 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                     ),
                   ],
                 ),
-              )
-            else
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '点下方按钮打开浏览器；如提示“会话已结束”，先点“登录”完成 ChatGPT 账号登录，再粘贴上方设备码即可。',
+                style: TextStyle(fontSize: 11.5, color: dsh.textTertiary, height: 1.4),
+              ),
+            ] else
               const Padding(
                 padding: EdgeInsets.symmetric(vertical: 8),
                 child: Row(
@@ -251,7 +256,10 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
             const SizedBox(height: 10),
             Row(
               children: [
-                if (status.deviceUrl != null && status.deviceUrl!.isNotEmpty)
+                if (status.deviceUrl != null &&
+                    status.deviceUrl!.isNotEmpty &&
+                    status.deviceCode != null &&
+                    status.deviceCode!.isNotEmpty) ...[
                   Expanded(
                     child: FilledButton.icon(
                       onPressed: () => unawaited(_openDeviceUrl(status.deviceUrl!, status.deviceCode)),
@@ -259,7 +267,8 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                       label: const Text('复制并打开登录页'),
                     ),
                   ),
-                if (status.deviceUrl != null && status.deviceUrl!.isNotEmpty) const SizedBox(width: 8),
+                  const SizedBox(width: 8),
+                ],
                 OutlinedButton(
                   onPressed: () => unawaited(ref.read(localCodexProvider.notifier).cancelDeviceLogin()),
                   child: const Text('取消'),
