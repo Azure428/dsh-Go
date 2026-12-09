@@ -8,7 +8,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../remote/link_status.dart' show HostLinkPhase;
 import '../../state/connection_state.dart';
@@ -95,7 +94,6 @@ class _RemoteAgentQuickPanelState extends ConsumerState<RemoteAgentQuickPanel> {
                       color: connected ? colors.onSurfaceVariant : colors.error,
                     ),
                     onPressed: () {
-                      Feel.tick();
                       unawaited(reconnectRemoteHost(ref));
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(content: Text(connected ? '正在刷新主机数据与额度…' : '正在重新连接主机…')),
@@ -300,7 +298,6 @@ class _RemoteInfoPane extends ConsumerWidget {
           clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: () {
-              Feel.tick();
               if (isLocalCodex) {
                 unawaited(showLocalCodexSetupSheet(context, ref));
               } else {
@@ -335,7 +332,6 @@ class _RemoteInfoPane extends ConsumerWidget {
                   if (isLocalCodex)
                     TextButton(
                       onPressed: () {
-                        Feel.tick();
                         unawaited(showLocalCodexSetupSheet(context, ref));
                       },
                       child: const Text('管理'),
@@ -343,7 +339,6 @@ class _RemoteInfoPane extends ConsumerWidget {
                   else ...[
                     TextButton(
                       onPressed: () {
-                        Feel.tick();
                         unawaited(reconnectRemoteHost(ref, forceReconnect: !connected));
                       },
                       child: Text(connected ? '刷新' : '重连'),
@@ -354,7 +349,6 @@ class _RemoteInfoPane extends ConsumerWidget {
                         visualDensity: VisualDensity.compact,
                         iconSize: 18,
                         onPressed: () {
-                          Feel.press();
                           unawaited(reconnectRemoteHost(ref, forceReconnect: true));
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(content: Text('正在重新建立远程主机连接…')),

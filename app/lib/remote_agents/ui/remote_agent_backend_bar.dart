@@ -72,7 +72,6 @@ class RemoteAgentBackendBar extends ConsumerWidget {
                 stadium: true,
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
                 onTap: () {
-                  Feel.tick();
                   unawaited(reconnectRemoteHost(ref));
                 },
                 child: Row(
@@ -119,7 +118,6 @@ class RemoteAgentBackendBar extends ConsumerWidget {
                     tier: GlassTier.pill,
                     circle: true,
                     onTap: () {
-                      Feel.tick();
                       unawaited(reconnectRemoteHost(ref));
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(content: Text(connected ? '正在刷新主机列表与额度…' : '正在重连远程主机…')),
@@ -148,7 +146,6 @@ class RemoteAgentBackendBar extends ConsumerWidget {
                   tier: GlassTier.pill,
                   circle: true,
                   onTap: () {
-                    Feel.tick();
                     unawaited(showLocalCodexSetupSheet(context, ref));
                   },
                   child: Center(

@@ -280,23 +280,35 @@ class AgyAcpAdapter {
   }
 
   /// Loads paginated history for an Antigravity ACP session via 1-RTT direct `agent.acp.call`
-  /// (automatically falling back to UUID chunked transfer only on `RESPONSE_TOO_LARGE`).
+  /// (automatically falling back to UUID chunked transfer only on `RESPONSE_TOO_LARGE`,
+  /// and backing off cleanly if a previous chat's history read is still finishing on the host).
   Future<AgyHistoryResult> loadHistory(
     String sessionId, {
     int? beforeSeq,
     int maxMessages = 30,
   }) async {
-    final result = await call(
-      'dsh/sessionHistory',
-      {
-        'sessionId': sessionId,
-        'backend': backend,
-        'maxMessages': maxMessages,
-        'beforeSeq': ?beforeSeq,
-      },
-      useTransfer: false,
-      timeout: const Duration(seconds: 90),
-    );
+    Object? result;
+    const retryDelaysMs = [700, 1200, 1800, 2500];
+    for (var attempt = 0; ; attempt++) {
+      try {
+        result = await call(
+          'dsh/sessionHistory',
+          {
+            'sessionId': sessionId,
+            'backend': backend,
+            'maxMessages': maxMessages,
+            'beforeSeq': ?beforeSeq,
+          },
+          useTransfer: false,
+          timeout: const Duration(seconds: 90),
+        );
+        break;
+      } on RemoteRpcException catch (e) {
+        final busy = e.code == 'ACP_PROCESS_LIMIT' || e.code == 'OPENCODE_HISTORY_BUSY';
+        if (!busy || attempt >= retryDelaysMs.length || rpc.isClosed) rethrow;
+        await Future<void>.delayed(Duration(milliseconds: retryDelaysMs[attempt]));
+      }
+    }
     if (result is! Map) {
       return const AgyHistoryResult();
     }

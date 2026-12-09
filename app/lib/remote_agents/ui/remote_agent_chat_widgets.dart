@@ -17,15 +17,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../speech/read_aloud.dart';
+import '../../state/android_features.dart' show operatingSystemProvider;
 import '../../ui/chat/render/code_block.dart';
 import '../../ui/chat/render/markdown_body.dart';
+import '../../ui/chat/run_info.dart' show RunActivity;
+import '../../ui/chat/widgets/activity_strip.dart' show ActivityStrip;
 import '../../ui/chat/widgets/chat_card.dart';
-import '../../ui/chat/widgets/live_clock.dart';
 import '../../ui/chat/widgets/message_actions.dart' show ReplyActionRow;
 import '../../ui/chat/widgets/message_selection.dart' show MessageSelection;
 import '../../ui/chat/widgets/stream_row.dart';
 import '../../ui/chat/widgets/thinking_pill.dart';
-import '../../ui/chat/widgets/whale_tail.dart';
 import '../../ui/common/expand_reveal.dart';
 import '../../ui/common/fluid_bits.dart';
 import '../../ui/common/smooth_size.dart';
@@ -184,10 +185,7 @@ class RemoteJumpToBottom extends StatelessWidget {
       tier: GlassTier.chrome,
       blur: false,
       stadium: true,
-      onTap: () {
-        Feel.tick();
-        onTap();
-      },
+      onTap: onTap,
       child: SizedBox(
         height: _size,
         child: Padding(
@@ -217,10 +215,7 @@ class RemoteJumpToBottom extends StatelessWidget {
               tier: GlassTier.chrome,
               blur: false,
               circle: true,
-              onTap: () {
-                Feel.tick();
-                onTap();
-              },
+              onTap: onTap,
               child: Center(child: Icon(AppIcons.scrollToBottom, size: 22, color: colors.onSurface)),
             ),
           ),
@@ -399,46 +394,42 @@ class _RemoteApprovalCardState extends State<RemoteApprovalCard> {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Native Live Activity Strip above Composer (WhaleTail + LiveElapsed)
+// 5. Native Live Activity Strip above Composer (direct DSH ActivityStrip reuse)
 // ---------------------------------------------------------------------------
 
-class RemoteActivityStripSlot extends StatelessWidget {
+class RemoteActivityStripSlot extends ConsumerStatefulWidget {
   const RemoteActivityStripSlot({
     super.key,
-    required this.visible,
-    required this.title,
-    required this.detail,
-    required this.waiting,
-    required this.speedLevel,
-    required this.since,
+    required this.activity,
+    this.speedLevel = 1,
     this.trailing,
   });
 
-  final bool visible;
-  final String title;
-  final String detail;
-  final bool waiting;
+  final RunActivity? activity;
   final int speedLevel;
-  final DateTime? since;
   final Widget? trailing;
 
-  static String _formatElapsed(Duration? elapsed) {
-    if (elapsed == null) return '';
-    final totalSec = elapsed.inSeconds;
-    final m = totalSec ~/ 60;
-    final s = totalSec % 60;
-    return '$m:${s.toString().padLeft(2, '0')}';
-  }
+  @override
+  ConsumerState<RemoteActivityStripSlot> createState() => _RemoteActivityStripSlotState();
+}
+
+class _RemoteActivityStripSlotState extends ConsumerState<RemoteActivityStripSlot> {
+  RunActivity? _last;
+  int _lastLevel = 1;
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final dsh = DshColors.of(context);
-    final whale = waiting ? dsh.warning : whaleColorFor(theme.brightness);
+    final current = widget.activity;
+    if (current != null) {
+      _last = current;
+      _lastLevel = current.waiting ? 0 : widget.speedLevel;
+    }
+    final shown = current ?? _last;
+    if (shown == null) return const SizedBox.shrink();
+    final operatingSystem = ref.watch(operatingSystemProvider);
 
     return ExpandReveal(
-      open: visible,
+      open: current != null,
       duration: AppMotion.standard,
       curve: AppMotion.std,
       child: Padding(
@@ -446,65 +437,16 @@ class RemoteActivityStripSlot extends StatelessWidget {
         child: Row(
           children: [
             Expanded(
-              child: GlassSurface(
-                tier: GlassTier.chrome,
-                stadium: true,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 36),
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(9, 6, 14, 6),
-                    child: Row(
-                      children: [
-                        WhaleTail(level: waiting ? 0 : speedLevel, color: whale, height: 18),
-                        const SizedBox(width: 8),
-                        Text(
-                          title,
-                          maxLines: 1,
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: waiting ? dsh.warning : colors.onSurface,
-                          ),
-                        ),
-                        if (detail.isNotEmpty) ...[
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              detail,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.bodySmall?.copyWith(
-                                fontSize: 12.5,
-                                color: dsh.textTertiary,
-                              ),
-                            ),
-                          ),
-                        ] else
-                          const Spacer(),
-                        if (since != null) ...[
-                          const SizedBox(width: 8),
-                          LiveElapsed(
-                            since: since,
-                            builder: (context, elapsed) => Text(
-                              _formatElapsed(elapsed),
-                              style: AppType.tabular(
-                                theme.textTheme.labelSmall!.copyWith(
-                                  fontSize: 12,
-                                  color: dsh.textTertiary,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
+              child: ActivityStrip(
+                activity: shown,
+                speedLevel: _lastLevel,
+                todoProgress: false,
+                operatingSystem: operatingSystem,
               ),
             ),
-            if (trailing != null) ...[
+            if (widget.trailing != null) ...[
               const SizedBox(width: 8),
-              trailing!,
+              widget.trailing!,
             ],
           ],
         ),
@@ -976,10 +918,7 @@ class _RemoteTurnProcessState extends State<RemoteTurnProcess> {
             ),
           if (foldOlder) ...[
             StreamRowFrame(
-              onTap: () {
-                Feel.tick();
-                setState(() => _liveGroupExpanded = !_liveGroupExpanded);
-              },
+              onTap: () => setState(() => _liveGroupExpanded = !_liveGroupExpanded),
               child: Row(
                 children: [
                   const StreamLead(child: ToolGlyph(name: 'tool')),
@@ -1044,10 +983,7 @@ class _RemoteTurnProcessState extends State<RemoteTurnProcess> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         StreamRowFrame(
-          onTap: () {
-            Feel.tick();
-            setState(() => _expanded = !_expanded);
-          },
+          onTap: () => setState(() => _expanded = !_expanded),
           child: Row(
             children: [
               StreamLead(
@@ -1184,12 +1120,7 @@ class _RemoteStreamToolRowState extends State<RemoteStreamToolRow> {
       mainAxisSize: MainAxisSize.min,
       children: [
         StreamRowFrame(
-          onTap: _hasDetail
-              ? () {
-                  Feel.tick();
-                  setState(() => _expanded = !_expanded);
-                }
-              : null,
+          onTap: _hasDetail ? () => setState(() => _expanded = !_expanded) : null,
           child: Row(
             children: [
               ToolGlyph(name: glyphName, size: StreamRow.lead),
@@ -1296,10 +1227,7 @@ class RemoteFilePathChips extends StatelessWidget {
             shape: AppShape.outlined(scheme.outlineVariant.withValues(alpha: 0.45), radius: AppShape.sm),
             child: InkWell(
               borderRadius: AppShape.radiusSm,
-              onTap: () {
-                Feel.tick();
-                onTap(path);
-              },
+              onTap: () => onTap(path),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(6, 5, 10, 5),
                 child: Row(

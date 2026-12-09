@@ -110,7 +110,6 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
   }
 
   Future<void> _showDiagnosticsSheet() async {
-    Feel.tick();
     final logs = await ref.read(localCodexProvider.notifier).fetchDiagnostics();
     if (!mounted) return;
     final text = logs.isEmpty ? '暂无运行日志（本机 Codex 尚未输出 stderr 或事件）' : logs.join('\n');
@@ -477,7 +476,6 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                       onPressed: status.starting
                           ? null
                           : () {
-                              Feel.tick();
                               unawaited(ref.read(localCodexProvider.notifier).start());
                             },
                       icon: const Icon(Icons.play_arrow_rounded, size: 18),
@@ -488,7 +486,6 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                   Expanded(
                     child: OutlinedButton.icon(
                       onPressed: () {
-                        Feel.tick();
                         unawaited(ref.read(localCodexProvider.notifier).stop());
                       },
                       icon: const Icon(Icons.stop_rounded, size: 18),
@@ -498,7 +495,6 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                 const SizedBox(width: 8),
                 OutlinedButton(
                   onPressed: () {
-                    Feel.tick();
                     setState(() => _showApiKeyForm = true);
                   },
                   child: const Text('换 Key'),
@@ -510,7 +506,6 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
               children: [
                 TextButton.icon(
                   onPressed: () {
-                    Feel.tick();
                     unawaited(ref.read(localCodexProvider.notifier).install());
                   },
                   icon: const Icon(Icons.system_update_alt_rounded, size: 16),
@@ -524,7 +519,7 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                 const Spacer(),
                 TextButton.icon(
                   onPressed: () {
-                    Feel.tick();
+                    Feel.thud();
                     unawaited(ref.read(localCodexProvider.notifier).logout());
                   },
                   icon: Icon(Icons.logout_rounded, size: 16, color: colors.error),

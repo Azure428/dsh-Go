@@ -37,9 +37,11 @@ import '../../state/composer_quote.dart' show composerQuoteProvider, withQuote;
 import '../../state/connection_state.dart';
 import '../../state/draft_store.dart' show ChatDraft, DraftStore, draftStoreProvider;
 import '../../state/settings_state.dart' show settingsProvider;
+import '../../ui/chat/activity_copy.dart' show extractNarration;
 import '../../ui/chat/chat_header.dart';
 import '../../ui/chat/composer.dart';
 import '../../ui/chat/empty_state.dart';
+import '../../ui/chat/run_info.dart' show ActivityKind, AfterTool, RunActivity;
 import '../../ui/chat/widgets/attachments.dart' show AttachButton, AttachSource, ComposerTray;
 import '../../ui/chat/widgets/message_actions.dart'
     show MessageAction, copyMessage, showMessageMenu, showSelectTextSheet;
@@ -112,7 +114,10 @@ class RemoteAgentChatScreen extends ConsumerStatefulWidget {
 class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> with WidgetsBindingObserver {
   final _inputController = TextEditingController();
   final _focusNode = FocusNode();
-  final _scrollController = ScrollController();
+  late final _scrollController = _RemoteTopBoundedScrollController(_leadingBoundary);
+  final _centerKey = GlobalKey();
+  final _beforeKey = GlobalKey();
+  final _historyKey = GlobalKey();
   final _scrolledUnder = ValueNotifier<double>(0);
   final _showJumpToBottom = ValueNotifier<bool>(false);
   final _hasNew = ValueNotifier<bool>(false);
@@ -129,12 +134,64 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   String? _branchingEntryId;
   bool _regenerating = false;
 
+  // Center-anchored two-sliver split state (mirrors native DSH ChatList).
+  // Entries [0 .. _split - 1] live in `_beforeKey` growing upward from `_centerKey`,
+  // so prepending older history pages never moves the viewport or cascades.
+  // Entries [_split .. length - 1] live in `_centerKey` growing downward.
+  int _split = 0;
+  String? _lastSplitConvId;
+  int _lastHistoryVersion = -1;
+  int _lastEntryCount = 0;
+  String? _lastFirstEntryId;
+  double _anchorPixels = 0;
+  double _lastHeaderHeight = 0;
+
   // Finger-respecting auto-follow state (mirrors native ChatList).
   bool _pinned = true;
   int _fingers = 0;
   bool _followScheduled = false;
   bool _userStopped = false;
   int? _lastTurnStartMs;
+
+  double? _leadingBoundary() {
+    final before = _beforeKey.currentContext?.findRenderObject();
+    final header = _historyKey.currentContext?.findRenderObject();
+    if (before is! RenderSliver || header is! RenderSliver) return null;
+    final rows = before.geometry?.scrollExtent;
+    final history = header.geometry?.scrollExtent;
+    if (rows == null || history == null) return null;
+    return _anchorPixels - rows - history - _lastHeaderHeight - AppSpace.sm;
+  }
+
+  void _syncSplitFor(RemoteAgentChatState chat) {
+    final convId = chat.conversation?.id;
+    final version = chat.historyVersion;
+    final count = chat.entries.length;
+    final firstId = count > 0 ? chat.entries.first.id : null;
+
+    if (convId != _lastSplitConvId || version != _lastHistoryVersion) {
+      _lastSplitConvId = convId;
+      _lastHistoryVersion = version;
+      _lastEntryCount = count;
+      _lastFirstEntryId = firstId;
+      // Put authoritative loaded history into the upward-growing reverse segment so
+      // `pixels == 0` lands with the latest message right above the composer (0px jump).
+      _split = count;
+      return;
+    }
+
+    // Older history page prepended at index 0: advance `_split` by the prepended count
+    // so every existing row in `_beforeKey` keeps its exact offset above `_centerKey`.
+    if (count > _lastEntryCount && firstId != null && _lastFirstEntryId != null && firstId != _lastFirstEntryId) {
+      final delta = count - _lastEntryCount;
+      _split = (_split + delta).clamp(0, count);
+    } else if (_split > count) {
+      _split = count;
+    }
+
+    _lastEntryCount = count;
+    _lastFirstEntryId = firstId;
+  }
 
   @override
   void initState() {
@@ -154,7 +211,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
-      unawaited(ref.read(remoteAgentChatProvider.notifier).resumeActiveConversation());
+      unawaited(ref.read(remoteAgentChatProvider.notifier).resumeActiveConversation(forceResubscribe: true));
     }
   }
 
@@ -211,7 +268,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   bool _onScrollNotification(ScrollNotification n) {
     if (n.depth != 0) return false;
     final metrics = n.metrics;
-    final v = (metrics.pixels / 24.0).clamp(0.0, 1.0);
+    final v = ((metrics.pixels - metrics.minScrollExtent) / 24.0).clamp(0.0, 1.0);
     if ((v - _scrolledUnder.value).abs() > 0.02) {
       _scrolledUnder.value = v;
     }
@@ -240,9 +297,15 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
     }
 
     // Automatic seamless older-history pagination when nearing top (matches native ChatList <= 800dp).
-    if (metrics.pixels - metrics.minScrollExtent <= 800) {
+    // Never fire while pinned at the bottom of a scrollable chat so idle frames never jump history.
+    final isIdleAtBottom = _pinned && metrics.maxScrollExtent > metrics.minScrollExtent;
+    if (!isIdleAtBottom && metrics.pixels - metrics.minScrollExtent <= 800) {
       final chat = ref.read(remoteAgentChatProvider);
-      if (chat.hasMoreHistory && !chat.loadingOlder && !chat.loading) {
+      if (chat.hasMoreHistory &&
+          !chat.loadingOlder &&
+          !chat.loading &&
+          !chat.syncing &&
+          chat.entries.isNotEmpty) {
         unawaited(ref.read(remoteAgentChatProvider.notifier).loadOlderHistory());
       }
     }
@@ -362,7 +425,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   void _quoteMessage(String passage) {
     final clean = passage.trim();
     if (clean.isEmpty) return;
-    Feel.tick();
     ref.read(composerQuoteProvider.notifier).set(_activeDraftKey, clean);
     _focusNode.requestFocus();
   }
@@ -370,7 +432,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   void _editPrompt(String text) {
     final clean = text.trim();
     if (clean.isEmpty) return;
-    Feel.tick();
     _inputController.value = TextEditingValue(
       text: clean,
       selection: TextSelection.collapsed(offset: clean.length),
@@ -382,7 +443,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
 
   Future<void> _branchFromEntry(RemoteChatEntry entry) async {
     if (_branchingEntryId != null) return;
-    Feel.tick();
     setState(() => _branchingEntryId = entry.id);
     try {
       final forked = await ref.read(remoteAgentChatProvider.notifier).forkConversation();
@@ -396,7 +456,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
 
   Future<void> _regenerateLast() async {
     if (_regenerating) return;
-    Feel.tick();
     setState(() => _regenerating = true);
     try {
       await ref.read(remoteAgentChatProvider.notifier).regenerateLastReply();
@@ -441,7 +500,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   }
 
   Future<void> _pickNewChatWorkspace() async {
-    Feel.tick();
     final catalog = ref.read(remoteAgentCatalogProvider);
     final workspaces = catalog.workspaces;
     if (workspaces.isEmpty) {
@@ -478,7 +536,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                               ? Icon(AppIcons.done, size: 18, color: Theme.of(sheetCtx).colorScheme.primary)
                               : null,
                           onTap: () {
-                            Feel.tick();
                             Navigator.of(sheetCtx).pop(ws.path);
                           },
                         ),
@@ -573,7 +630,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   }
 
   Future<void> _openPlusSheet() async {
-    Feel.tick();
     _focusNode.unfocus();
     final chat = ref.read(remoteAgentChatProvider);
     final scheme = Theme.of(context).colorScheme;
@@ -605,7 +661,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
             child: InkWell(
               borderRadius: AppShape.radiusMd,
               onTap: () {
-                Feel.tick();
                 Navigator.of(sheetCtx).pop(value);
               },
               child: Padding(
@@ -686,7 +741,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                           ],
                         ),
                         onTap: () {
-                          Feel.tick();
                           Navigator.of(sheetCtx).pop('model');
                         },
                       ),
@@ -714,7 +768,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                           ],
                         ),
                         onTap: () {
-                          Feel.tick();
                           Navigator.of(sheetCtx).pop('permission');
                         },
                       ),
@@ -750,7 +803,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
   }
 
   void _onSuggestion(ChatSuggestion suggestion) {
-    Feel.tick();
     _inputController.value = TextEditingValue(
       text: suggestion.prompt,
       selection: TextSelection.collapsed(offset: suggestion.prompt.length),
@@ -760,28 +812,108 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
     _focusNode.requestFocus();
   }
 
-  ({String title, String detail, bool waiting, int speedLevel}) _activityInfo(RemoteAgentChatState chat) {
+  ({RunActivity activity, int speedLevel}) _activityInfo(RemoteAgentChatState chat) {
+    final turnStart = chat.turnStartedAtMs != null
+        ? DateTime.fromMillisecondsSinceEpoch(chat.turnStartedAtMs!)
+        : null;
+    final last = chat.entries.lastOrNull;
+    final tools = (last != null && last.role == RemoteMessageRole.assistant && last.streaming)
+        ? last.tools
+        : const <RemoteToolStep>[];
+    final completedTools = [for (final t in tools) if (!t.isRunning) t];
+    final lastDone = completedTools.lastOrNull;
+    final AfterTool? afterTool = lastDone == null
+        ? null
+        : (name: lastDone.name, command: lastDone.inputSummary, failed: lastDone.isFailed);
+
     if (chat.pendingApprovals.isNotEmpty) {
-      return (title: '等待确认', detail: chat.pendingApprovals.first.toolName, waiting: true, speedLevel: 0);
+      final req = chat.pendingApprovals.first;
+      return (
+        activity: RunActivity(
+          kind: ActivityKind.approval,
+          title: '等待确认',
+          detail: req.toolName,
+          since: turnStart,
+          turnStart: turnStart,
+          toolsDone: completedTools.length,
+        ),
+        speedLevel: 0,
+      );
     }
     if (chat.uploading) {
-      return (title: '上传中', detail: chat.uploadStatus ?? '', waiting: false, speedLevel: 1);
+      return (
+        activity: RunActivity(
+          kind: ActivityKind.tool,
+          title: '上传中',
+          detail: chat.uploadStatus ?? '',
+          since: turnStart,
+          turnStart: turnStart,
+        ),
+        speedLevel: 1,
+      );
     }
-    final last = chat.entries.lastOrNull;
     if (last != null && last.role == RemoteMessageRole.assistant && last.streaming) {
-      final runningTool = last.tools.where((t) => t.isRunning).lastOrNull;
+      final runningTool = tools.where((t) => t.isRunning).lastOrNull;
       if (runningTool != null) {
-        final (:verb, :summary, isCode: _) = splitRemoteToolLabel(runningTool.name);
-        return (title: verb, detail: summary, waiting: false, speedLevel: 1);
+        final (:verb, :summary, :isCode) = splitRemoteToolLabel(runningTool.name);
+        return (
+          activity: RunActivity(
+            kind: ActivityKind.tool,
+            title: verb,
+            detail: summary,
+            detailIsCode: isCode,
+            toolName: runningTool.name,
+            since: turnStart,
+            turnStart: turnStart,
+            toolsDone: completedTools.length,
+          ),
+          speedLevel: 1,
+        );
       }
+      final narration = extractNarration(last.text);
       if (last.text.trim().isNotEmpty) {
-        return (title: '生成中', detail: '', waiting: false, speedLevel: 3);
+        return (
+          activity: RunActivity(
+            kind: ActivityKind.writing,
+            title: '回复中',
+            since: turnStart,
+            turnStart: turnStart,
+            narration: narration,
+            firstStep: completedTools.isEmpty,
+            after: afterTool,
+            toolsDone: completedTools.length,
+          ),
+          speedLevel: 3,
+        );
       }
       if (last.reasoning.trim().isNotEmpty) {
-        return (title: '思考中', detail: '', waiting: false, speedLevel: 2);
+        return (
+          activity: RunActivity(
+            kind: ActivityKind.thinking,
+            title: '思考中',
+            since: turnStart,
+            turnStart: turnStart,
+            narration: narration,
+            firstStep: completedTools.isEmpty,
+            after: afterTool,
+            toolsDone: completedTools.length,
+          ),
+          speedLevel: 2,
+        );
       }
     }
-    return (title: '连接中', detail: '', waiting: false, speedLevel: 1);
+    return (
+      activity: RunActivity(
+        kind: ActivityKind.waiting,
+        title: '等待中',
+        since: turnStart,
+        turnStart: turnStart,
+        firstStep: completedTools.isEmpty,
+        after: afterTool,
+        toolsDone: completedTools.length,
+      ),
+      speedLevel: 1,
+    );
   }
 
   @override
@@ -891,11 +1023,11 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
     }
     final quote = ref.watch(composerQuoteProvider.select((m) => m[nextDraftKey]));
 
-    // Conversation switch / entry arrival scrolling (respecting user scroll position).
-    ref.listen<(String?, int, bool)>(
-      remoteAgentChatProvider.select((s) => (s.conversation?.id, s.entries.length, s.loadingOlder)),
+    // Conversation switch / authoritative history reload / entry arrival scrolling.
+    ref.listen<(String?, int, int, bool)>(
+      remoteAgentChatProvider.select((s) => (s.conversation?.id, s.historyVersion, s.entries.length, s.loadingOlder)),
       (prev, next) {
-        if (prev?.$1 != next.$1) {
+        if (prev?.$1 != next.$1 || prev?.$2 != next.$2) {
           _scrolledUnder.value = 0;
           _showJumpToBottom.value = false;
           _hasNew.value = false;
@@ -903,9 +1035,9 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
           _followBottom(animate: false, force: true);
           return;
         }
-        final prevCount = prev?.$2 ?? 0;
-        final wasLoadingOlder = prev?.$3 ?? false;
-        if (!wasLoadingOlder && !next.$3 && next.$2 > prevCount) {
+        final prevCount = prev?.$3 ?? 0;
+        final wasLoadingOlder = prev?.$4 ?? false;
+        if (!wasLoadingOlder && !next.$4 && next.$3 > prevCount) {
           if (_pinned && _fingers == 0) {
             _followBottom(animate: true);
           } else {
@@ -970,7 +1102,53 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
       }
     }
 
+    _lastHeaderHeight = headerHeight;
+    _syncSplitFor(chat);
+
+    Widget buildEntryRow(int index) {
+      final entry = chat.entries[index];
+      final prevRole = index > 0 ? chat.entries[index - 1].role : null;
+      final topGap = index == 0 ? 0.0 : (prevRole != entry.role ? shapes.turnGap : shapes.inTurnGap);
+      final isLastAssistant = index == lastAssistantIdx;
+      return Center(
+        key: ValueKey(entry.id),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: AppSpace.readingWidth),
+          child: Container(
+            width: double.infinity,
+            padding: EdgeInsets.fromLTRB(shapes.gutter, topGap, shapes.gutter, 0),
+            child: _UnifiedChatEntry(
+              entry: entry,
+              isLastAssistant: isLastAssistant,
+              canBranch: connected && chat.conversation != null && !chat.streaming,
+              branching: _branchingEntryId == entry.id,
+              regenerating: isLastAssistant && _regenerating,
+              onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
+              onExpandDetail: (toolId, detailId) => unawaited(
+                ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
+              ),
+              onMore: () => unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
+              onQuoteSelection: _quoteMessage,
+              onBranch: () => unawaited(_branchFromEntry(entry)),
+              onRegenerate: isLastAssistant && connected && !chat.streaming
+                  ? () => unawaited(_regenerateLast())
+                  : null,
+            ),
+          ),
+        ),
+      );
+    }
+
     Widget buildBody() {
+      if (showInitialHistoryHeader) {
+        return Align(
+          alignment: Alignment.topCenter,
+          child: Padding(
+            padding: EdgeInsets.only(top: headerHeight + AppSpace.sm),
+            child: const RemoteHistoryHeader(loading: true, hasMore: false),
+          ),
+        );
+      }
       if (showEmpty) {
         if (isLocalCodex && !connected) {
           return Padding(
@@ -1017,93 +1195,76 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
         );
       }
 
-      // Conversation message stream (or initial top 48dp 16dp QuietArc load header).
-      // LayoutBuilder MUST wrap Stack (never return Positioned from inside LayoutBuilder
-      // as a Stack child, which violates ParentDataWidget and renders a gray ErrorWidget
-      // box in release builds).
+      // Center-anchored two-sliver conversation stream (1:1 mirror of native DSH ChatList):
+      // prepending older history into `_beforeKey` grows upward with 0px viewport jump,
+      // while live streaming appends downward into `_centerKey`.
+      final split = _split.clamp(0, chat.entries.length);
       final list = LayoutBuilder(
-        builder: (context, constraints) => Stack(
-          children: [
-            Listener(
-              onPointerDown: (_) => _fingers++,
-              onPointerUp: (_) {
-                if (_fingers > 0) _fingers--;
-              },
-              onPointerCancel: (_) {
-                if (_fingers > 0) _fingers--;
-              },
-              child: NotificationListener<ScrollNotification>(
-                onNotification: _onScrollNotification,
-                child: CustomScrollView(
-                  controller: _scrollController,
-                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
-                  slivers: [
-                    SliverToBoxAdapter(child: SizedBox(height: headerHeight + AppSpace.sm)),
-                    SliverToBoxAdapter(
-                      child: RemoteHistoryHeader(
-                        loading: chat.loadingOlder || showInitialHistoryHeader,
-                        hasMore: chat.hasMoreHistory,
+        builder: (context, constraints) {
+          final viewport = constraints.maxHeight;
+          const bottomPad = _RemoteChatLayout.overlap + AppSpace.sm + 8;
+          final anchor = viewport <= 0 ? 1.0 : ((viewport - bottomPad) / viewport).clamp(0.0, 1.0);
+          _anchorPixels = viewport * anchor;
+
+          return Stack(
+            children: [
+              Listener(
+                onPointerDown: (_) => _fingers++,
+                onPointerUp: (_) {
+                  if (_fingers > 0) _fingers--;
+                },
+                onPointerCancel: (_) {
+                  if (_fingers > 0) _fingers--;
+                },
+                child: NotificationListener<ScrollNotification>(
+                  onNotification: _onScrollNotification,
+                  child: CustomScrollView(
+                    controller: _scrollController,
+                    scrollBehavior: ScrollConfiguration.of(context).copyWith(overscroll: false),
+                    center: _centerKey,
+                    anchor: anchor,
+                    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                    slivers: [
+                      SliverToBoxAdapter(child: SizedBox(height: headerHeight + AppSpace.sm)),
+                      SliverToBoxAdapter(
+                        key: _historyKey,
+                        child: RemoteHistoryHeader(
+                          loading: chat.loadingOlder,
+                          hasMore: chat.hasMoreHistory,
+                        ),
                       ),
-                    ),
-                    SliverList(
-                      delegate: SliverChildBuilderDelegate(
-                        (context, index) {
-                          final entry = chat.entries[index];
-                          final prevRole = index > 0 ? chat.entries[index - 1].role : null;
-                          final topGap = index == 0
-                              ? 0.0
-                              : (prevRole != entry.role ? shapes.turnGap : shapes.inTurnGap);
-                          final isLastAssistant = index == lastAssistantIdx;
-                          return Center(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: AppSpace.readingWidth),
-                              child: Container(
-                                width: double.infinity,
-                                padding: EdgeInsets.fromLTRB(shapes.gutter, topGap, shapes.gutter, 0),
-                                child: _UnifiedChatEntry(
-                                  entry: entry,
-                                  isLastAssistant: isLastAssistant,
-                                  canBranch: connected && chat.conversation != null && !chat.streaming,
-                                  branching: _branchingEntryId == entry.id,
-                                  regenerating: isLastAssistant && _regenerating,
-                                  onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
-                                  onExpandDetail: (toolId, detailId) => unawaited(
-                                    ref
-                                        .read(remoteAgentChatProvider.notifier)
-                                        .expandToolDetail(entry.id, toolId, detailId),
-                                  ),
-                                  onMore: () =>
-                                      unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
-                                  onQuoteSelection: _quoteMessage,
-                                  onBranch: () => unawaited(_branchFromEntry(entry)),
-                                  onRegenerate: isLastAssistant && connected && !chat.streaming
-                                      ? () => unawaited(_regenerateLast())
-                                      : null,
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                        childCount: chat.entries.length,
+                      SliverList(
+                        key: _beforeKey,
+                        delegate: SliverChildBuilderDelegate(
+                          (context, i) => buildEntryRow(split - 1 - i),
+                          childCount: split,
+                        ),
                       ),
-                    ),
-                    const SliverToBoxAdapter(child: SizedBox(height: _RemoteChatLayout.overlap + AppSpace.sm + 8)),
-                  ],
+                      SliverList(
+                        key: _centerKey,
+                        delegate: SliverChildBuilderDelegate(
+                          (context, i) => buildEntryRow(split + i),
+                          childCount: chat.entries.length - split,
+                        ),
+                      ),
+                      const SliverToBoxAdapter(child: SizedBox(height: bottomPad)),
+                    ],
+                  ),
                 ),
               ),
-            ),
-            Positioned(
-              right: math.max(0.0, (constraints.maxWidth - AppSpace.readingWidth) / 2) + AppSpace.floatInset,
-              bottom: _RemoteChatLayout.overlap + 12,
-              child: RemoteJumpToBottom(
-                visible: _showJumpToBottom,
-                hasNew: _hasNew,
-                waiting: chat.pendingApprovals.length,
-                onTap: _jumpToBottom,
+              Positioned(
+                right: math.max(0.0, (constraints.maxWidth - AppSpace.readingWidth) / 2) + AppSpace.floatInset,
+                bottom: _RemoteChatLayout.overlap + 12,
+                child: RemoteJumpToBottom(
+                  visible: _showJumpToBottom,
+                  hasNew: _hasNew,
+                  waiting: chat.pendingApprovals.length,
+                  onTap: _jumpToBottom,
+                ),
               ),
-            ),
-          ],
-        ),
+            ],
+          );
+        },
       );
 
       final scaled = chatTextScale == 1.0
@@ -1136,7 +1297,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                     selection: chat.selectedModel,
                     loading: chat.loadingModels,
                     onTap: () {
-                      Feel.tick();
                       unawaited(showRemoteModelSheet(context, ref));
                     },
                   )
@@ -1213,26 +1373,22 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                         ),
                       ),
 
-                    // Native live activity strip while streaming (with StripRiskChip beside it when full-access)
-                    RemoteActivityStripSlot(
-                      visible: showActivity && activity != null,
-                      title: activity?.title ?? '',
-                      detail: activity?.detail ?? '',
-                      waiting: activity?.waiting ?? false,
-                      speedLevel: activity?.speedLevel ?? 1,
-                      since: chat.turnStartedAtMs != null
-                          ? DateTime.fromMillisecondsSinceEpoch(chat.turnStartedAtMs!)
-                          : null,
-                      trailing: isDangerPerm
-                          ? StripRiskChip.permission(
-                              context,
-                              preset: 'danger-full-access',
-                              onTap: () {
-                                Feel.tick();
-                                unawaited(showRemoteModeAndPermissionSheet(context, ref));
-                              },
-                            )
-                          : null,
+                    // Native live activity strip while streaming (direct DSH ActivityStrip with
+                    // rotating phrases, tips, easter eggs, narration, and long-press stats)
+                    BackdropGroup(
+                      child: RemoteActivityStripSlot(
+                        activity: showActivity ? activity?.activity : null,
+                        speedLevel: activity?.speedLevel ?? 1,
+                        trailing: isDangerPerm
+                            ? StripRiskChip.permission(
+                                context,
+                                preset: 'danger-full-access',
+                                onTap: () {
+                                  unawaited(showRemoteModeAndPermissionSheet(context, ref));
+                                },
+                              )
+                            : null,
+                      ),
                     ),
 
                     // Native PermissionPill when idle and in full-access
@@ -1244,7 +1400,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                           child: PermissionPill(
                             preset: 'danger-full-access',
                             onTap: () {
-                              Feel.tick();
                               unawaited(showRemoteModeAndPermissionSheet(context, ref));
                             },
                           ),
@@ -1258,6 +1413,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                       connected: connected,
                       running: chat.streaming,
                       busy: chat.uploading,
+                      sendSound: false,
                       onSend: _send,
                       onStop: () {
                         _userStopped = true;
@@ -1269,7 +1425,6 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                         selection: chat.selectedModel,
                         loading: chat.loadingModels,
                         onTap: () {
-                          Feel.tick();
                           Composer.prepareFooterAction(context);
                           unawaited(showRemoteModelSheet(context, ref));
                         },
@@ -1688,5 +1843,59 @@ class _RemoteInlineImageCardState extends ConsumerState<_RemoteInlineImageCard> 
               ),
             ),
     );
+  }
+}
+
+/// Center-anchored scroll controller mirroring native DSH `_TopBoundedScrollController`:
+/// removes the viewport's artificial leading gap on short chats while preserving 0px-jump
+/// upward history prepending on long chats.
+class _RemoteTopBoundedScrollController extends ScrollController {
+  _RemoteTopBoundedScrollController(this.leadingBoundary);
+
+  final double? Function() leadingBoundary;
+
+  @override
+  ScrollPosition createScrollPosition(ScrollPhysics physics, ScrollContext context, ScrollPosition? oldPosition) =>
+      _RemoteTopBoundedScrollPosition(
+        leadingBoundary: leadingBoundary,
+        physics: physics,
+        context: context,
+        initialPixels: initialScrollOffset,
+        keepScrollOffset: keepScrollOffset,
+        oldPosition: oldPosition,
+        debugLabel: debugLabel,
+      );
+}
+
+class _RemoteTopBoundedScrollPosition extends ScrollPositionWithSingleContext {
+  _RemoteTopBoundedScrollPosition({
+    required this.leadingBoundary,
+    required super.physics,
+    required super.context,
+    super.initialPixels,
+    super.keepScrollOffset,
+    super.oldPosition,
+    super.debugLabel,
+  });
+
+  final double? Function() leadingBoundary;
+
+  @override
+  bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
+    if (minScrollExtent == 0) {
+      final leading = leadingBoundary();
+      if (leading != null && leading.isFinite && leading > 0) {
+        minScrollExtent = leading;
+        maxScrollExtent = math.max(leading, maxScrollExtent);
+      }
+    }
+    if (!hasContentDimensions || minScrollExtent == maxScrollExtent) {
+      final initial = hasContentDimensions ? pixels.clamp(minScrollExtent, maxScrollExtent) : maxScrollExtent;
+      if (initial != pixels) {
+        correctPixels(initial);
+        return false;
+      }
+    }
+    return super.applyContentDimensions(minScrollExtent, maxScrollExtent);
   }
 }

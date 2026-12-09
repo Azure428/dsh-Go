@@ -8,7 +8,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../feel/feel.dart';
 import '../../state/attachments.dart' show attachmentPickerProvider;
 import '../../ui/chat/render/code_block.dart';
 import '../../ui/chat/render/markdown_body.dart';
@@ -239,7 +238,6 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
                       message: _error!,
                       actionLabel: '重试',
                       onAction: () {
-                        Feel.tick();
                         unawaited(_load(_currentPath));
                       },
                     ),
@@ -254,7 +252,6 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
                       onAction: _uploading
                           ? null
                           : () {
-                              Feel.tick();
                               unawaited(_uploadFiles());
                             },
                     ),

@@ -99,7 +99,6 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                     tooltip: '刷新模型列表',
                     iconSize: 19,
                     onPressed: () {
-                      Feel.tick();
                       unawaited(ref.read(remoteAgentChatProvider.notifier).refreshModelsAndModes());
                     },
                     icon: const Icon(Icons.refresh_rounded),
@@ -156,7 +155,6 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                     const SizedBox(height: 12),
                     FilledButton.tonal(
                       onPressed: () {
-                        Feel.tick();
                         unawaited(ref.read(remoteAgentChatProvider.notifier).refreshModelsAndModes());
                       },
                       child: const Text('重试加载'),
@@ -186,7 +184,20 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                         onTap: () async {
                           Feel.tick();
                           await _select(model.id, effort: model.defaultEffort);
-                          if (context.mounted && model.efforts.isEmpty) {
+                          if (!context.mounted) return;
+                          // ACP advertises reasoning efforts only AFTER a model becomes active;
+                          // check the refreshed model list so the sheet stays open when the newly
+                          // selected model exposes thinking-effort choices.
+                          final freshChat = ref.read(remoteAgentChatProvider);
+                          RemoteModelOption? refreshedModel;
+                          for (final m in freshChat.models) {
+                            if (m.id == model.id) {
+                              refreshedModel = m;
+                              break;
+                            }
+                          }
+                          final hasEfforts = (refreshedModel?.efforts.isNotEmpty ?? false) || model.efforts.isNotEmpty;
+                          if (!hasEfforts) {
                             Navigator.of(context).pop();
                           }
                         },

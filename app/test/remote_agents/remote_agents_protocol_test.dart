@@ -1033,6 +1033,199 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect(s.selectedModel?.modelId, 'gemini-4-carbon');
       expect(s.modelsError, isNull);
     });
+
+    test('switching away from a running Antigravity chat keeps its stream alive in background and resumes seamlessly', () async {
+      final openedStreams = <String, String>{};
+      final closedStreamIds = <String>[];
+      var historyCallsForA = 0;
+
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        final p = params is Map ? Map<String, Object?>.from(params) : const <String, Object?>{};
+        if (method == 'agent.acp.stream.open') {
+          final sid = p['sessionId'] as String;
+          final streamId = p['streamId'] as String;
+          openedStreams[sid] = streamId;
+          return {'opened': true, 'streamId': streamId};
+        }
+        if (method == 'agent.acp.stream.close') {
+          closedStreamIds.add(p['streamId'] as String);
+          return {'closed': true};
+        }
+        if (method == 'agent.acp.call') {
+          final inner = p['method'] as String;
+          final innerParams = p['params'] is Map ? p['params']! as Map : const <String, Object?>{};
+          if (inner == 'session/prompt') {
+            return {'accepted': true, 'stopReason': 'in_progress', 'turnId': 'turn-a1'};
+          }
+          if (inner == 'dsh/sessionHistory') {
+            if (innerParams['sessionId'] == 'agy-a') historyCallsForA++;
+            return {'events': <Object>[], 'running': false, 'hasMore': false};
+          }
+          if (inner == 'dsh/sessionModels') {
+            return {'routable': true, 'groups': <Object>[]};
+          }
+          if (inner == 'dsh/sessionModes') {
+            return {'currentModeId': 'agent', 'availableModes': <Object>[]};
+          }
+          if (inner == 'dsh/quotaStatus') {
+            return {'groups': <Object>[]};
+          }
+        }
+        return <String, Object?>{};
+      });
+
+      final container = makeContainer(rpc);
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      const convA = RemoteAgentConversation(
+        id: 'agy-a',
+        kind: RemoteAgentKind.antigravity,
+        backendId: 'antigravity',
+        title: 'Task A',
+        isBlank: true,
+      );
+      const convB = RemoteAgentConversation(
+        id: 'agy-b',
+        kind: RemoteAgentKind.antigravity,
+        backendId: 'antigravity',
+        title: 'Task B',
+        isBlank: true,
+      );
+
+      await chat.openConversation(convA);
+      final sent = await chat.sendMessage('run long build');
+      expect(sent, isTrue);
+      final streamIdA = openedStreams['agy-a']!;
+      expect(container.read(remoteAgentChatProvider).streaming, isTrue);
+
+      // Switch to convB while convA is still streaming: stream A must NOT be closed.
+      await chat.openConversation(convB);
+      expect(closedStreamIds, isNot(contains(streamIdA)));
+      expect(chat.backgroundStreamCount, 1);
+      expect(container.read(remoteAgentChatProvider).conversation?.id, 'agy-b');
+      expect(container.read(remoteAgentChatProvider).streaming, isFalse);
+
+      // Emit streaming chunk on convA while viewing convB.
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': streamIdA,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {'sessionUpdate': 'agent_message_chunk', 'text': 'Step 1 done. '},
+            },
+          },
+        }),
+      );
+      expect(container.read(remoteAgentChatProvider).entries, isEmpty);
+
+      // Switch back to convA: re-attaches live background stream at 0ms with no history refetch!
+      await chat.openConversation(convA.copyWith(isBlank: false));
+      expect(chat.backgroundStreamCount, 0);
+      expect(historyCallsForA, 0);
+      final resumedA = container.read(remoteAgentChatProvider);
+      expect(resumedA.conversation?.id, 'agy-a');
+      expect(resumedA.streaming, isTrue);
+      expect(resumedA.entries.last.text, 'Step 1 done. ');
+
+      // Switch to convB again, then finish convA in background.
+      await chat.openConversation(convB);
+      expect(chat.backgroundStreamCount, 1);
+
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': streamIdA,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {'sessionUpdate': 'agent_message_chunk', 'text': 'All finished!'},
+            },
+          },
+        }),
+      );
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': streamIdA,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {'sessionUpdate': 'prompt_completed'},
+            },
+          },
+        }),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(chat.backgroundStreamCount, 0);
+      expect(closedStreamIds, contains(streamIdA));
+      expect(container.read(remoteUnreadIdsProvider), contains('agy-a'));
+
+      // Opening convA now renders the complete reply immediately from RAM cache and clears unread.
+      await chat.openConversation(convA.copyWith(isBlank: false));
+      expect(container.read(remoteUnreadIdsProvider), isNot(contains('agy-a')));
+      expect(container.read(remoteAgentChatProvider).entries.last.text, 'Step 1 done. All finished!');
+      expect(container.read(remoteAgentChatProvider).streaming, isFalse);
+    });
+
+    test('switching DSH <-> Antigravity restores the last active conversation instead of resetting to New Chat', () async {
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'agent.acp.stream.open') return {'opened': true};
+        if (method == 'agent.acp.stream.close') return {'closed': true};
+        if (method == 'agent.acp.call') {
+          final inner = (params! as Map)['method'] as String;
+          if (inner == 'session/prompt') {
+            return {'accepted': true, 'stopReason': 'in_progress', 'turnId': 't-mem'};
+          }
+          if (inner == 'dsh/sessionHistory') {
+            return {'events': <Object>[], 'running': false, 'hasMore': false};
+          }
+          if (inner == 'dsh/sessionModels') return {'routable': true, 'groups': <Object>[]};
+          if (inner == 'dsh/sessionModes') return {'currentModeId': 'agent', 'availableModes': <Object>[]};
+        }
+        return <String, Object?>{};
+      });
+
+      final container = makeContainer(rpc);
+      addTearDown(container.dispose);
+      final backendCtrl = container.read(remoteAgentBackendProvider.notifier);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      backendCtrl.select(RemoteAgentKind.antigravity);
+      const conv = RemoteAgentConversation(
+        id: 'agy-remember',
+        kind: RemoteAgentKind.antigravity,
+        backendId: 'antigravity',
+        title: 'Remembered Chat',
+        isBlank: true,
+      );
+      await chat.openConversation(conv);
+      await chat.sendMessage('keep running while in DSH');
+      expect(container.read(remoteAgentChatProvider).conversation?.id, 'agy-remember');
+      expect(container.read(remoteAgentChatProvider).streaming, isTrue);
+
+      // Switch to DSH: Antigravity turn detaches into background stream pool.
+      backendCtrl.select(RemoteAgentKind.dsh);
+      expect(chat.backgroundStreamCount, 1);
+      expect(container.read(remoteAgentChatProvider).conversation, isNull);
+
+      // Switch back to Antigravity: restores 'agy-remember' immediately with live streaming intact!
+      backendCtrl.select(RemoteAgentKind.antigravity);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final restored = container.read(remoteAgentChatProvider);
+      expect(restored.conversation?.id, 'agy-remember');
+      expect(restored.streaming, isTrue);
+      expect(chat.backgroundStreamCount, 0);
+
+      // Explicit startNewChat clears memory for this backend so switching to DSH & back stays on New Chat.
+      chat.startNewChat();
+      expect(container.read(remoteAgentChatProvider).conversation, isNull);
+      backendCtrl.select(RemoteAgentKind.dsh);
+      backendCtrl.select(RemoteAgentKind.antigravity);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(container.read(remoteAgentChatProvider).conversation, isNull);
+    });
   });
 
   group('normalizeRemoteFilePath & uploadRemoteWorkspaceFile', () {
@@ -1431,6 +1624,117 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect(read.verb, '读取');
       expect(read.summary, 'lib/main.dart');
       expect(read.isCode, isTrue);
+    });
+
+    test('reconcileLatestPage avoids duplicating truncated Antigravity seq-renumbered history', () {
+      // Simulate prior truncated load (seq 1410..1441) vs fresh truncated load where
+      // host dropped older turns and re-numbered events as 1650..1688 with brand-new IDs.
+      const existing = [
+        RemoteChatEntry(id: 'agy:s:u:1410', role: RemoteMessageRole.user, seq: 1410, text: 'old pc msg'),
+        RemoteChatEntry(id: 'agy:s:a:1411', role: RemoteMessageRole.assistant, seq: 1411, text: 'old pc reply'),
+        RemoteChatEntry(id: 'agy:s:u:1440', role: RemoteMessageRole.user, seq: 1440, text: 'recent msg'),
+        RemoteChatEntry(id: 'agy:s:a:1441', role: RemoteMessageRole.assistant, seq: 1441, text: 'recent reply'),
+      ];
+      const latest = [
+        RemoteChatEntry(id: 'agy:s:u:1650', role: RemoteMessageRole.user, seq: 1650, text: 'recent msg'),
+        RemoteChatEntry(id: 'agy:s:a:1651', role: RemoteMessageRole.assistant, seq: 1651, text: 'recent reply'),
+        RemoteChatEntry(id: 'agy:s:u:1680', role: RemoteMessageRole.user, seq: 1680, text: 'brand new msg'),
+        RemoteChatEntry(id: 'agy:s:a:1681', role: RemoteMessageRole.assistant, seq: 1681, text: 'brand new reply'),
+      ];
+
+      final res = RemoteAgentChatController.reconcileLatestPage(existing, latest, keepStreaming: false);
+      expect(res.replaced, isTrue);
+      expect(res.entries.map((e) => e.text).toList(), [
+        'recent msg',
+        'recent reply',
+        'brand new msg',
+        'brand new reply',
+      ]);
+    });
+
+    test('reconcileLatestPage preserves existing paginated list when tail content is unchanged', () {
+      const existing = [
+        RemoteChatEntry(id: 'agy:s:u:100', role: RemoteMessageRole.user, seq: 100, text: 'earlier loaded page'),
+        RemoteChatEntry(id: 'agy:s:u:1440', role: RemoteMessageRole.user, seq: 1440, text: 'latest u'),
+        RemoteChatEntry(id: 'agy:s:a:1441', role: RemoteMessageRole.assistant, seq: 1441, text: 'latest a'),
+      ];
+      // Same tail content even with re-numbered seqs/IDs -> keep existing pagination intact!
+      const latest = [
+        RemoteChatEntry(id: 'agy:s:u:1680', role: RemoteMessageRole.user, seq: 1680, text: 'latest u'),
+        RemoteChatEntry(id: 'agy:s:a:1681', role: RemoteMessageRole.assistant, seq: 1681, text: 'latest a'),
+      ];
+
+      final res = RemoteAgentChatController.reconcileLatestPage(existing, latest, keepStreaming: false);
+      expect(res.replaced, isFalse);
+      expect(res.entries.length, 3);
+    });
+
+    test('filterPrependedOlderEntries trims seq>=beforeSeq and content-overlapping suffix', () {
+      const current = [
+        RemoteChatEntry(id: 'agy:s:u:100', role: RemoteMessageRole.user, seq: 100, text: 'msg B'),
+        RemoteChatEntry(id: 'agy:s:a:101', role: RemoteMessageRole.assistant, seq: 101, text: 'reply B'),
+      ];
+      // Host re-numbered older page so msg B appears again with a new ID and seq=99 < 100.
+      const olderPage = [
+        RemoteChatEntry(id: 'agy:s:u:90', role: RemoteMessageRole.user, seq: 90, text: 'msg A'),
+        RemoteChatEntry(id: 'agy:s:a:91', role: RemoteMessageRole.assistant, seq: 91, text: 'reply A'),
+        RemoteChatEntry(id: 'agy:s:u:98', role: RemoteMessageRole.user, seq: 98, text: 'msg B'),
+        RemoteChatEntry(id: 'agy:s:a:99', role: RemoteMessageRole.assistant, seq: 99, text: 'reply B'),
+        RemoteChatEntry(id: 'agy:s:u:105', role: RemoteMessageRole.user, seq: 105, text: 'out of range'),
+      ];
+
+      final prepended = RemoteAgentChatController.filterPrependedOlderEntries(olderPage, current, beforeSeq: 100);
+      expect(prepended.map((e) => e.text).toList(), ['msg A', 'reply A']);
+    });
+
+    test('reconcileLatestPage preserves unpersisted local-u optimistic message at tail', () {
+      const existing = [
+        RemoteChatEntry(id: 'agy:s:u:1', role: RemoteMessageRole.user, seq: 1, text: 'earlier'),
+        RemoteChatEntry(id: 'local-u-123', role: RemoteMessageRole.user, text: 'just sent on phone'),
+        RemoteChatEntry(id: 'local-a-124', role: RemoteMessageRole.assistant, text: 'streamed reply'),
+      ];
+      const latest = [
+        RemoteChatEntry(id: 'agy:s:u:1', role: RemoteMessageRole.user, seq: 1, text: 'earlier'),
+        RemoteChatEntry(id: 'agy:s:a:2', role: RemoteMessageRole.assistant, seq: 2, text: 'older reply'),
+      ];
+
+      final res = RemoteAgentChatController.reconcileLatestPage(existing, latest, keepStreaming: false);
+      expect(res.replaced, isTrue);
+      expect(res.entries.map((e) => e.text).toList(), [
+        'earlier',
+        'older reply',
+        'just sent on phone',
+        'streamed reply',
+      ]);
+    });
+
+    test('AgyAcpAdapter.loadHistory retries cleanly when host returns ACP_PROCESS_LIMIT', () async {
+      var attempts = 0;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        expect(method, 'agent.acp.call');
+        attempts++;
+        if (attempts == 1) {
+          throw const RemoteRpcException('ACP_PROCESS_LIMIT', 'A Antigravity history read is already in progress.');
+        }
+        return {
+          'running': false,
+          'hasMore': false,
+          'events': [
+            {
+              'type': 'event',
+              'event': {
+                'type': 'user/message',
+                'seq': 1,
+                'data': {'id': 'u1', 'role': 'user', 'content': [{'type': 'text', 'text': 'recovered'}]},
+              },
+            },
+          ],
+        };
+      });
+
+      final history = await AgyAcpAdapter(rpc).loadHistory('s-busy');
+      expect(attempts, 2);
+      expect(history.entries.single.text, 'recovered');
     });
   });
 }

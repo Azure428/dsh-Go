@@ -7,7 +7,6 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../feel/feel.dart';
 import '../../ui/common/app_sheet.dart';
 import '../../ui/common/fluid_bits.dart';
 import '../../ui/common/sheet_title_bar.dart';
@@ -81,7 +80,6 @@ class RemoteQuotaCapsule extends ConsumerWidget {
       stadium: true,
       grouped: true,
       onTap: () {
-        Feel.tick();
         unawaited(showRemoteQuotaSheet(context, ref));
       },
       child: ConstrainedBox(
@@ -165,7 +163,6 @@ class _RemoteQuotaSheetBody extends ConsumerWidget {
                 if (!connected)
                   TextButton.icon(
                     onPressed: () {
-                      Feel.tick();
                       Navigator.of(context).pop();
                       unawaited(reconnectRemoteHost(ref));
                     },
@@ -178,7 +175,6 @@ class _RemoteQuotaSheetBody extends ConsumerWidget {
                     onPressed: quotaState.loading
                         ? null
                         : () {
-                            Feel.tick();
                             unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
                           },
                     icon: quotaState.loading

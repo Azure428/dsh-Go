@@ -31,6 +31,9 @@ String _stableHostKey(HostRef host) => '${host.kind.name}:${host.id}';
 const String _kSelectedAgyBackendPref = 'remote_agents.selected_agy_backend';
 const String _kHiddenAgySessionsPref = 'remote_agents.hidden_agy_sessions';
 const int _kMaxCachedSessions = 20;
+const int _kMaxBackgroundStreams = 6; // Host AcpPeerBridge supports up to 16 concurrent streams.
+const Duration _kRemoteKeepaliveInterval = Duration(seconds: 20);
+const Duration _kRemoteKeepaliveIdleThreshold = Duration(seconds: 18);
 const int _kAcpMaxInlineImageBytes = 7500 * 1024; // Host ACP cap is 8 MiB per image.
 const int _kAcpMaxInlineImagesPerPrompt = 4;
 
@@ -372,8 +375,10 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
       return RemoteQuotaState(snapshot: cached);
     }
 
-    _pollTimer = Timer.periodic(const Duration(seconds: 60), (_) {
-      if (ref.mounted) {
+    // Poll quotas every 3 minutes when idle (turns still refresh immediately on completion),
+    // avoiding 7-second `dsh/quotaStatus` RPCs saturating the WebRTC channel every minute.
+    _pollTimer = Timer.periodic(const Duration(seconds: 180), (_) {
+      if (ref.mounted && !ref.read(remoteAgentChatProvider).streaming) {
         unawaited(refresh(force: false));
       }
     });
@@ -735,9 +740,7 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
       state = state.copyWith(hiddenSessionIds: _hiddenAgyIds);
       unawaited(_saveHiddenSessions());
     }
-    if (ref.read(remoteAgentChatProvider).conversation?.id == conv.id) {
-      ref.read(remoteAgentChatProvider.notifier).clearSelection();
-    }
+    ref.read(remoteAgentChatProvider.notifier).forgetConversation(conv);
   }
 
   void unhideAllAgyConversations() {
@@ -760,6 +763,41 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
         if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
         return b.updatedAtMs.compareTo(a.updatedAtMs);
       });
+    state = state.copyWith(conversations: next);
+    _updateCacheFromState();
+  }
+
+  /// Updates a conversation's live status (`running` / `pending` / `idle` / `error`) in both
+  /// the visible drawer list and cached catalogs (including when viewing another backend).
+  void updateConversationStatus(RemoteAgentConversation conv, String status, {int? updatedAtMs}) {
+    final hostRef = ref.read(activeHostProvider);
+    final String agyBackendId = conv.backendId ?? ref.read(remoteAgentAgyBackendProvider);
+    final key = _cacheKey(hostRef, conv.kind, agyBackendId);
+    final cached = _cache[key];
+    if (cached != null) {
+      final idx = cached.conversations.indexWhere((c) => c.id == conv.id);
+      if (idx >= 0) {
+        final updated = cached.conversations[idx].copyWith(
+          status: status,
+          updatedAtMs: updatedAtMs ?? cached.conversations[idx].updatedAtMs,
+        );
+        final nextList = [...cached.conversations]..[idx] = updated;
+        _cache[key] = _CachedCatalog(workspaces: cached.workspaces, conversations: nextList);
+      }
+    }
+    if (conv.kind != state.kind) return;
+    if (conv.kind == RemoteAgentKind.antigravity &&
+        conv.backendId != null &&
+        conv.backendId != state.agyBackendId) {
+      return;
+    }
+    final idx = state.conversations.indexWhere((c) => c.id == conv.id);
+    if (idx < 0) return;
+    final updated = state.conversations[idx].copyWith(
+      status: status,
+      updatedAtMs: updatedAtMs ?? state.conversations[idx].updatedAtMs,
+    );
+    final next = [...state.conversations]..[idx] = updated;
     state = state.copyWith(conversations: next);
     _updateCacheFromState();
   }
@@ -801,6 +839,10 @@ class _CachedChatSnapshot {
     required this.modes,
     required this.currentModeId,
     required this.permissionPreset,
+    this.pendingApprovals = const [],
+    this.streaming = false,
+    this.turnStartedAtMs,
+    this.activeTurnId,
   });
 
   final RemoteAgentConversation conversation;
@@ -812,6 +854,62 @@ class _CachedChatSnapshot {
   final List<RemoteModeOption> modes;
   final String? currentModeId;
   final String? permissionPreset;
+  final List<RemoteApprovalRequest> pendingApprovals;
+  final bool streaming;
+  final int? turnStartedAtMs;
+  final String? activeTurnId;
+}
+
+/// Live stream detached into the background when the user switches away from a running
+/// Codex/Antigravity conversation (to another conversation or back to DSH).
+class _BackgroundTurnStream {
+  _BackgroundTurnStream({
+    required this.key,
+    required this.conversation,
+    required this.rpc,
+    required this.streamToken,
+    this.codexStream,
+    this.agyStream,
+    required this.entries,
+    required this.pendingApprovals,
+    this.activeTurnId,
+    this.turnStartedAtMs,
+    this.hasMoreHistory = false,
+    this.oldestSeq,
+    this.models = const [],
+    this.selectedModel,
+    this.modes = const [],
+    this.currentModeId,
+    this.permissionPreset,
+  });
+
+  final String key;
+  RemoteAgentConversation conversation;
+  final RemoteRpcClient rpc;
+  final int streamToken;
+  CodexStreamHandle? codexStream;
+  AgyStreamHandle? agyStream;
+  List<RemoteChatEntry> entries;
+  List<RemoteApprovalRequest> pendingApprovals;
+  String? activeTurnId;
+  int? turnStartedAtMs;
+  bool hasMoreHistory;
+  int? oldestSeq;
+  List<RemoteModelOption> models;
+  RemoteModelSelection? selectedModel;
+  List<RemoteModeOption> modes;
+  String? currentModeId;
+  String? permissionPreset;
+  String? error;
+
+  Future<void> close() async {
+    final c = codexStream;
+    final a = agyStream;
+    codexStream = null;
+    agyStream = null;
+    if (c != null) await c.close().catchError((Object _) {});
+    if (a != null) await a.close().catchError((Object _) {});
+  }
 }
 
 @immutable
@@ -819,6 +917,7 @@ class RemoteAgentChatState {
   const RemoteAgentChatState({
     this.conversation,
     this.entries = const [],
+    this.historyVersion = 0,
     this.loading = false,
     this.syncing = false,
     this.loadingOlder = false,
@@ -842,6 +941,10 @@ class RemoteAgentChatState {
 
   final RemoteAgentConversation? conversation;
   final List<RemoteChatEntry> entries;
+
+  /// Monotonically incremented whenever [entries] is authoritatively replaced by a fresh
+  /// latest-page history load (as opposed to incremental live appends or older prepends).
+  final int historyVersion;
   final bool loading;
 
   /// True while silently syncing a cached conversation in the background.
@@ -876,6 +979,7 @@ class RemoteAgentChatState {
   RemoteAgentChatState copyWith({
     Object? conversation = _sentinel,
     List<RemoteChatEntry>? entries,
+    int? historyVersion,
     bool? loading,
     bool? syncing,
     bool? loadingOlder,
@@ -899,6 +1003,7 @@ class RemoteAgentChatState {
     return RemoteAgentChatState(
       conversation: identical(conversation, _sentinel) ? this.conversation : conversation as RemoteAgentConversation?,
       entries: entries ?? this.entries,
+      historyVersion: historyVersion ?? this.historyVersion,
       loading: loading ?? this.loading,
       syncing: syncing ?? this.syncing,
       loadingOlder: loadingOlder ?? this.loadingOlder,
@@ -925,20 +1030,59 @@ class RemoteAgentChatState {
 class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   CodexStreamHandle? _codexStream;
   AgyStreamHandle? _agyStream;
+  RemoteRpcClient? _streamRpc;
   int _openSeq = 0;
+  int _streamTokenSeq = 0;
+  int? _activeStreamToken;
+
+  // Guards against parallel `stream.open` replay frames mutating state before
+  // `dsh/sessionHistory` finishes, against stale `dsh/sessionHistory` calls started
+  // before `sendMessage` overwriting a newly sent turn, and against stale
+  // `loadOlderHistory` responses landing after a fresh history epoch replaced `entries`.
+  int _historyEpoch = 0;
+  int _syncSeq = 0;
+  bool _historySyncInFlight = false;
+  final List<Map<String, Object?>> _deferredCodexFrames = [];
+  final List<Map<String, Object?>> _deferredAgyFrames = [];
 
   // LRU cache of recently viewed conversations for 0ms instant switching (mirrors DSH keepAlive).
   final LinkedHashMap<String, _CachedChatSnapshot> _sessionCache = LinkedHashMap<String, _CachedChatSnapshot>();
 
+  // Multi-session background stream pool: keeps running Codex/Antigravity conversations alive
+  // when the user switches to another chat or back to DSH, up to [_kMaxBackgroundStreams].
+  final LinkedHashMap<String, _BackgroundTurnStream> _runningStreams = LinkedHashMap<String, _BackgroundTurnStream>();
+  final Map<String, RemoteAgentConversation> _recoverOnReconnect = {};
+
+  // Remembers the last active conversation per (host, backend, agyProfile) so switching
+  // DSH <-> Codex <-> Antigravity returns right back to the open conversation.
+  final Map<String, RemoteAgentConversation> _lastConvByBackend = {};
+
+  // Lightweight 20s keepalive heartbeat to prevent 5G/Wi-Fi NAT UDP timeouts on idle relays.
+  Timer? _keepaliveTimer;
+  bool _keepaliveInFlight = false;
+
+  /// Number of running Codex/Antigravity conversations currently streaming in background.
+  int get backgroundStreamCount => _runningStreams.length;
+
   // Per-connection caches to make model & tool loading snappy.
   List<RemoteModelOption> _cachedCodexModels = const [];
   final Map<String, List<RemoteModelOption>> _cachedAgyModelsByBackend = {};
+  // ACP advertises `reasoning.efforts` ONLY for the currently selected model on a session.
+  // Remember discovered efforts per (backend:modelId) so switching models preserves & displays
+  // every model's thinking effort options across switches and disk cache writes.
+  final Map<String, ({List<RemoteEffortOption> efforts, String? defaultEffort})> _knownAgyModelEfforts = {};
   final Set<String> _loadedAcpSessions = <String>{};
   final Set<String> _resumedCodexThreads = <String>{};
 
   @override
   RemoteAgentChatState build() {
-    ref.onDispose(() => unawaited(_closeStreams()));
+    _ensureKeepaliveTimer();
+    ref.onDispose(() {
+      _keepaliveTimer?.cancel();
+      _keepaliveTimer = null;
+      unawaited(_closeStreams());
+      unawaited(_closeAllBackgroundStreams());
+    });
     ref.listen<HostRef>(activeHostProvider, (prev, next) {
       if (prev != next) {
         _sessionCache.clear();
@@ -946,22 +1090,41 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         _cachedAgyModelsByBackend.clear();
         _loadedAcpSessions.clear();
         _resumedCodexThreads.clear();
+        _recoverOnReconnect.clear();
+        _closeStreamsSync();
+        unawaited(_closeAllBackgroundStreams());
       }
     });
     ref.listen<RemoteAgentKind>(remoteAgentBackendProvider, (prev, next) {
       if (prev != next) {
         _saveCurrentSnapshot();
-        unawaited(_closeStreams());
-        state = _buildInitialNewChatState(next, ref.read(remoteAgentAgyBackendProvider));
-        if (next != RemoteAgentKind.dsh) {
-          Future<void>.microtask(refreshModelsForNewChat);
+        _detachOrCloseCurrentStreamSync();
+        if (next == RemoteAgentKind.dsh) {
+          _openSeq++;
+          state = const RemoteAgentChatState();
+          return;
         }
+        final agyBackend = ref.read(remoteAgentAgyBackendProvider);
+        final remembered = _rememberedConversationFor(next, agyBackend);
+        if (remembered != null) {
+          unawaited(openConversation(remembered));
+          return;
+        }
+        _openSeq++;
+        state = _buildInitialNewChatState(next, agyBackend);
+        Future<void>.microtask(refreshModelsForNewChat);
       }
     });
     ref.listen<String>(remoteAgentAgyBackendProvider, (prev, next) {
       if (prev != next && ref.read(remoteAgentBackendProvider) == RemoteAgentKind.antigravity) {
         _saveCurrentSnapshot();
-        unawaited(_closeStreams());
+        _detachOrCloseCurrentStreamSync();
+        final remembered = _rememberedConversationFor(RemoteAgentKind.antigravity, next);
+        if (remembered != null) {
+          unawaited(openConversation(remembered));
+          return;
+        }
+        _openSeq++;
         state = _buildInitialNewChatState(RemoteAgentKind.antigravity, next);
         Future<void>.microtask(refreshModelsForNewChat);
       }
@@ -972,17 +1135,61 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         _cachedAgyModelsByBackend.clear();
         _loadedAcpSessions.clear();
         _resumedCodexThreads.clear();
+        // Drop stale stream handles tied to the closed RPC without wiping displayed messages,
+        // and queue any background streaming turns for automatic recovery once the link returns.
+        if (prev != null) {
+          _closeStreamsSync();
+          _suspendBackgroundStreamsForReconnect(prev);
+        }
         if (next != null && !next.isClosed) {
           final conv = state.conversation;
           if (conv != null && ref.read(remoteAgentBackendProvider) == conv.kind) {
-            unawaited(openConversation(conv));
+            if (state.entries.isNotEmpty) {
+              // Seamless in-place recovery: re-open stream & safely reconcile without blowing
+              // away the visible conversation or any in-flight optimistic turn.
+              unawaited(resumeActiveConversation(forceResubscribe: true));
+            } else {
+              unawaited(openConversation(conv));
+            }
           } else if (conv == null && ref.read(remoteAgentBackendProvider) != RemoteAgentKind.dsh) {
             Future<void>.microtask(refreshModelsForNewChat);
+          }
+          if (_recoverOnReconnect.isNotEmpty) {
+            unawaited(_recoverBackgroundConversations(next));
           }
         }
       }
     });
     return const RemoteAgentChatState();
+  }
+
+  void _ensureKeepaliveTimer() {
+    _keepaliveTimer ??= Timer.periodic(_kRemoteKeepaliveInterval, (_) {
+      unawaited(_sendKeepaliveTick());
+    });
+  }
+
+  Future<void> _sendKeepaliveTick() async {
+    if (!ref.mounted || _keepaliveInFlight) return;
+    final host = ref.read(activeHostProvider);
+    if (host.kind != HostKind.relay) return;
+    final backend = ref.read(remoteAgentBackendProvider);
+    if (backend == RemoteAgentKind.dsh && _runningStreams.isEmpty) return;
+    final rpc = _rpc();
+    if (rpc == null || rpc.isClosed || state.uploading) return;
+    if (rpc.sinceInbound < _kRemoteKeepaliveIdleThreshold) return;
+    _keepaliveInFlight = true;
+    try {
+      await rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: const Duration(seconds: 8));
+    } on RemoteRpcException catch (e) {
+      if (ref.mounted && (e.code == 'TRANSPORT_CLOSED' || e.code == 'DISCONNECTED')) {
+        ref.read(remoteConnectionProvider(host).notifier).retry();
+      }
+    } catch (_) {
+      // Ignore transient probe timeouts to avoid tearing down a slow but healthy link.
+    } finally {
+      _keepaliveInFlight = false;
+    }
   }
 
   RemoteAgentChatState _buildInitialNewChatState(RemoteAgentKind backend, String agyBackend) {
@@ -1009,13 +1216,14 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   /// Switches to a clean New Chat view (`conversation == null`) matching native DSH,
-  /// preloading available models so the top-right model chip works immediately.
+  /// detaching any running turn into the background pool so it keeps executing uninterrupted.
   void startNewChat() {
     _saveCurrentSnapshot();
-    _openSeq++;
-    unawaited(_closeStreams());
+    _detachOrCloseCurrentStreamSync();
     final backend = ref.read(remoteAgentBackendProvider);
     final agyBackend = ref.read(remoteAgentAgyBackendProvider);
+    _lastConvByBackend.remove(_backendMemoryKey(ref.read(activeHostProvider), backend, agyBackend));
+    _openSeq++;
     state = _buildInitialNewChatState(backend, agyBackend);
     unawaited(refreshModelsForNewChat());
   }
@@ -1066,12 +1274,15 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         }
         if (!ref.mounted || seq != _openSeq || state.conversation != null) return;
         if (res.models.isNotEmpty) {
-          _cachedAgyModelsByBackend[agyBackend] = res.models;
+          final enriched = _enrichAgyModels(agyBackend, res.models);
+          _cachedAgyModelsByBackend[agyBackend] = enriched;
           unawaited(
-            RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, agyBackend), res.models),
+            RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, agyBackend), enriched),
           );
         }
-        final effectiveModels = res.models.isNotEmpty ? res.models : state.models;
+        final effectiveModels = res.models.isNotEmpty
+            ? _enrichAgyModels(agyBackend, res.models)
+            : _enrichAgyModels(agyBackend, state.models);
         final fallbackSel = res.current ??
             (effectiveModels.isNotEmpty
                 ? RemoteModelSelection(
@@ -1104,8 +1315,36 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   String _sessionKey(RemoteAgentConversation conv) =>
       '${_stableHostKey(ref.read(activeHostProvider))}|${conv.kind.name}|${conv.kind == RemoteAgentKind.antigravity ? _activeAgyBackend(conv) : ''}|${conv.id}';
 
+  String _backendMemoryKey(HostRef host, RemoteAgentKind kind, String agyBackend) =>
+      '${_stableHostKey(host)}|${kind.name}|${kind == RemoteAgentKind.antigravity ? agyBackend : ''}';
+
   String _modelsCacheKey(RemoteAgentKind kind, [String? agyBackend]) =>
       '${_stableHostKey(ref.read(activeHostProvider))}|${kind.name}|${kind == RemoteAgentKind.antigravity ? (agyBackend ?? ref.read(remoteAgentAgyBackendProvider)) : ''}';
+
+  void _rememberConversation(RemoteAgentConversation conv) {
+    final key = _backendMemoryKey(ref.read(activeHostProvider), conv.kind, _activeAgyBackend(conv));
+    _lastConvByBackend[key] = conv;
+  }
+
+  RemoteAgentConversation? _rememberedConversationFor(RemoteAgentKind kind, String agyBackend) {
+    final key = _backendMemoryKey(ref.read(activeHostProvider), kind, agyBackend);
+    final conv = _lastConvByBackend[key];
+    if (conv == null) return null;
+    if (kind == RemoteAgentKind.antigravity) {
+      final catalog = ref.read(remoteAgentCatalogProvider);
+      final hiddenKey = '${conv.backendId ?? agyBackend}:${conv.id}';
+      if (catalog.hiddenSessionIds.contains(hiddenKey)) {
+        _lastConvByBackend.remove(key);
+        return null;
+      }
+    }
+    return conv;
+  }
+
+  bool _isForegroundSession(String sessionKey) {
+    final conv = state.conversation;
+    return conv != null && _sessionKey(conv) == sessionKey;
+  }
 
   void _saveCurrentSnapshot({bool persistToDisk = false}) {
     final conv = state.conversation;
@@ -1122,6 +1361,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       modes: state.modes,
       currentModeId: state.currentModeId,
       permissionPreset: state.permissionPreset,
+      pendingApprovals: state.pendingApprovals,
+      streaming: state.streaming,
+      turnStartedAtMs: state.turnStartedAtMs,
+      activeTurnId: state.activeTurnId,
     );
     while (_sessionCache.length > _kMaxCachedSessions) {
       _sessionCache.remove(_sessionCache.keys.first);
@@ -1144,45 +1387,444 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
   }
 
+  void _syncBackgroundSnapshotToCache(_BackgroundTurnStream bg, {bool streaming = true, bool persistToDisk = false}) {
+    _sessionCache.remove(bg.key);
+    _sessionCache[bg.key] = _CachedChatSnapshot(
+      conversation: bg.conversation,
+      entries: List<RemoteChatEntry>.unmodifiable(bg.entries),
+      hasMoreHistory: bg.hasMoreHistory,
+      oldestSeq: bg.oldestSeq,
+      models: bg.models,
+      selectedModel: bg.selectedModel,
+      modes: bg.modes,
+      currentModeId: bg.currentModeId,
+      permissionPreset: bg.permissionPreset,
+      pendingApprovals: List<RemoteApprovalRequest>.unmodifiable(bg.pendingApprovals),
+      streaming: streaming,
+      turnStartedAtMs: streaming ? bg.turnStartedAtMs : null,
+      activeTurnId: streaming ? bg.activeTurnId : null,
+    );
+    while (_sessionCache.length > _kMaxCachedSessions) {
+      _sessionCache.remove(_sessionCache.keys.first);
+    }
+    if (persistToDisk && !streaming && bg.entries.isNotEmpty) {
+      unawaited(
+        RemoteAgentDiskCache.writeChat(
+          bg.key,
+          DiskCachedChat(
+            conversation: bg.conversation,
+            entries: bg.entries,
+            hasMoreHistory: bg.hasMoreHistory,
+            oldestSeq: bg.oldestSeq,
+            selectedModel: bg.selectedModel,
+            permissionPreset: bg.permissionPreset,
+            currentModeId: bg.currentModeId,
+          ),
+        ),
+      );
+    }
+  }
+
   void _setStateAndCache(RemoteAgentChatState next, {bool persistToDisk = false}) {
     state = next;
     _saveCurrentSnapshot(persistToDisk: persistToDisk);
   }
 
-  Future<void> _closeStreams() async {
+  List<RemoteModelOption> _enrichAgyModels(String backendId, List<RemoteModelOption> models) {
+    if (models.isEmpty) return models;
+    for (final m in models) {
+      if (m.efforts.isNotEmpty) {
+        _knownAgyModelEfforts['$backendId:${m.id}'] = (efforts: m.efforts, defaultEffort: m.defaultEffort);
+      }
+    }
+    return [
+      for (final m in models)
+        if (m.efforts.isNotEmpty)
+          m
+        else if (_knownAgyModelEfforts['$backendId:${m.id}'] case final known?)
+          RemoteModelOption(
+            id: m.id,
+            name: m.name,
+            description: m.description,
+            isDefault: m.isDefault,
+            efforts: known.efforts,
+            defaultEffort: m.defaultEffort ?? known.defaultEffort,
+          )
+        else
+          m,
+    ];
+  }
+
+  void _closeStreamsSync() {
+    _historySyncInFlight = false;
+    _deferredCodexFrames.clear();
+    _deferredAgyFrames.clear();
+    _streamRpc = null;
+    _activeStreamToken = null;
     final c = _codexStream;
     final a = _agyStream;
     _codexStream = null;
     _agyStream = null;
-    if (c != null) await c.close();
-    if (a != null) await a.close();
+    if (c != null) unawaited(c.close().catchError((Object _) {}));
+    if (a != null) unawaited(a.close().catchError((Object _) {}));
+  }
+
+  Future<void> _closeStreams() async {
+    _historySyncInFlight = false;
+    _deferredCodexFrames.clear();
+    _deferredAgyFrames.clear();
+    _streamRpc = null;
+    _activeStreamToken = null;
+    final c = _codexStream;
+    final a = _agyStream;
+    _codexStream = null;
+    _agyStream = null;
+    if (c != null) await c.close().catchError((Object _) {});
+    if (a != null) await a.close().catchError((Object _) {});
+  }
+
+  /// Detaches the active streaming conversation into [_runningStreams] so switching away
+  /// never interrupts live token/tool/approval delivery; closes idle streams immediately.
+  void _detachOrCloseCurrentStreamSync() {
+    final conv = state.conversation;
+    final rpc = _streamRpc;
+    final token = _activeStreamToken;
+    final hasLiveHandle = _codexStream != null || _agyStream != null;
+    if (state.streaming && conv != null && hasLiveHandle && rpc != null && !rpc.isClosed && token != null) {
+      final key = _sessionKey(conv);
+      final existing = _runningStreams.remove(key);
+      if (existing != null) unawaited(existing.close());
+      final bg = _BackgroundTurnStream(
+        key: key,
+        conversation: conv.copyWith(status: 'running'),
+        rpc: rpc,
+        streamToken: token,
+        codexStream: _codexStream,
+        agyStream: _agyStream,
+        entries: [...state.entries],
+        pendingApprovals: [...state.pendingApprovals],
+        activeTurnId: state.activeTurnId,
+        turnStartedAtMs: state.turnStartedAtMs,
+        hasMoreHistory: state.hasMoreHistory,
+        oldestSeq: state.oldestSeq,
+        models: state.models,
+        selectedModel: state.selectedModel,
+        modes: state.modes,
+        currentModeId: state.currentModeId,
+        permissionPreset: state.permissionPreset,
+      );
+      _codexStream = null;
+      _agyStream = null;
+      _streamRpc = null;
+      _activeStreamToken = null;
+      _historySyncInFlight = false;
+      _deferredCodexFrames.clear();
+      _deferredAgyFrames.clear();
+      _runningStreams[key] = bg;
+      while (_runningStreams.length > _kMaxBackgroundStreams) {
+        final oldestKey = _runningStreams.keys.first;
+        final evicted = _runningStreams.remove(oldestKey);
+        if (evicted != null) unawaited(evicted.close());
+      }
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(bg.conversation, 'running');
+      return;
+    }
+    _closeStreamsSync();
+  }
+
+  Future<void> _closeAllBackgroundStreams() async {
+    if (_runningStreams.isEmpty) return;
+    final list = _runningStreams.values.toList();
+    _runningStreams.clear();
+    for (final bg in list) {
+      await bg.close();
+    }
+  }
+
+  void _suspendBackgroundStreamsForReconnect(RemoteRpcClient closedRpc) {
+    final staleKeys = [
+      for (final entry in _runningStreams.entries)
+        if (identical(entry.value.rpc, closedRpc) || entry.value.rpc.isClosed) entry.key,
+    ];
+    for (final key in staleKeys) {
+      final bg = _runningStreams.remove(key);
+      if (bg == null) continue;
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      _recoverOnReconnect[key] = bg.conversation;
+      unawaited(bg.close());
+    }
+  }
+
+  Future<void> _recoverBackgroundConversations(RemoteRpcClient rpc) async {
+    if (_recoverOnReconnect.isEmpty) return;
+    final pending = Map<String, RemoteAgentConversation>.of(_recoverOnReconnect);
+    _recoverOnReconnect.clear();
+    final activeKey = state.conversation == null ? null : _sessionKey(state.conversation!);
+    for (final entry in pending.entries) {
+      if (!ref.mounted || rpc.isClosed) return;
+      if (entry.key == activeKey || _runningStreams.containsKey(entry.key)) continue;
+      final conv = entry.value;
+      try {
+        if (conv.kind == RemoteAgentKind.codex) {
+          final history = await CodexRemoteAdapter(rpc).loadHistory(conv.id, maxMessages: 30);
+          if (!ref.mounted || rpc.isClosed) return;
+          final stillRunning = (history.conversation?.isRunning ?? false) || history.activeTurnId != null;
+          final updatedConv = (history.conversation ?? conv).copyWith(status: stillRunning ? 'running' : 'idle');
+          final prevSnap = _sessionCache[entry.key];
+          final merged = reconcileLatestPage(prevSnap?.entries ?? const [], history.entries, keepStreaming: false);
+          if (stillRunning) {
+            await _openBackgroundStream(rpc, entry.key, updatedConv, merged.entries, activeTurnId: history.activeTurnId, hasMoreHistory: history.hasMore, oldestSeq: history.oldestSeq);
+          } else {
+            _saveRecoveredFinishedSnapshot(entry.key, updatedConv, merged.entries, hasMore: history.hasMore, oldestSeq: history.oldestSeq);
+          }
+        } else if (conv.kind == RemoteAgentKind.antigravity) {
+          final history = await AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv)).loadHistory(conv.id, maxMessages: 30);
+          if (!ref.mounted || rpc.isClosed) return;
+          final updatedConv = conv.copyWith(status: history.running ? 'running' : 'idle');
+          final prevSnap = _sessionCache[entry.key];
+          final merged = reconcileLatestPage(prevSnap?.entries ?? const [], history.entries, keepStreaming: false);
+          if (history.running) {
+            await _openBackgroundStream(rpc, entry.key, updatedConv, merged.entries, hasMoreHistory: history.hasMore, oldestSeq: history.oldestSeq);
+          } else {
+            _saveRecoveredFinishedSnapshot(entry.key, updatedConv, merged.entries, hasMore: history.hasMore, oldestSeq: history.oldestSeq);
+          }
+        }
+      } catch (_) {
+        // Best-effort recovery; user opening the chat later will always sync fresh history.
+      }
+    }
+  }
+
+  Future<void> _openBackgroundStream(
+    RemoteRpcClient rpc,
+    String sessionKey,
+    RemoteAgentConversation conv,
+    List<RemoteChatEntry> entries, {
+    String? activeTurnId,
+    required bool hasMoreHistory,
+    required int? oldestSeq,
+  }) async {
+    if (!ref.mounted || rpc.isClosed || _isForegroundSession(sessionKey)) return;
+    final token = ++_streamTokenSeq;
+    final prevSnap = _sessionCache[sessionKey];
+    final bg = _BackgroundTurnStream(
+      key: sessionKey,
+      conversation: conv,
+      rpc: rpc,
+      streamToken: token,
+      entries: [...entries],
+      pendingApprovals: prevSnap?.pendingApprovals ?? const [],
+      activeTurnId: activeTurnId,
+      turnStartedAtMs: prevSnap?.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+      hasMoreHistory: hasMoreHistory,
+      oldestSeq: oldestSeq,
+      models: prevSnap?.models ?? const [],
+      selectedModel: prevSnap?.selectedModel,
+      modes: prevSnap?.modes ?? const [],
+      currentModeId: prevSnap?.currentModeId,
+      permissionPreset: prevSnap?.permissionPreset,
+    );
+    _runningStreams[sessionKey] = bg;
+    try {
+      if (conv.kind == RemoteAgentKind.codex) {
+        final handle = await CodexRemoteAdapter(rpc).subscribe(
+          conv.id,
+          onFrame: (frame) => _routeCodexFrame(sessionKey, token, frame),
+          onClosed: (_) => _routeStreamClosed(sessionKey, token, RemoteAgentKind.codex),
+        );
+        if (!ref.mounted || _runningStreams[sessionKey] != bg) {
+          unawaited(handle.close().catchError((Object _) {}));
+          return;
+        }
+        bg.codexStream = handle;
+      } else if (conv.kind == RemoteAgentKind.antigravity) {
+        final handle = await AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv)).subscribe(
+          conv.id,
+          onFrame: (data) => _routeAgyFrame(sessionKey, token, data),
+          onClosed: (_) => _routeStreamClosed(sessionKey, token, RemoteAgentKind.antigravity),
+        );
+        if (!ref.mounted || _runningStreams[sessionKey] != bg) {
+          unawaited(handle.close().catchError((Object _) {}));
+          return;
+        }
+        bg.agyStream = handle;
+      }
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+    } catch (_) {
+      _runningStreams.remove(sessionKey);
+    }
+  }
+
+  void _saveRecoveredFinishedSnapshot(
+    String sessionKey,
+    RemoteAgentConversation conv,
+    List<RemoteChatEntry> entries, {
+    required bool hasMore,
+    required int? oldestSeq,
+  }) {
+    final prevSnap = _sessionCache[sessionKey];
+    final finalized = _entriesFinishStreaming(entries);
+    _sessionCache.remove(sessionKey);
+    _sessionCache[sessionKey] = _CachedChatSnapshot(
+      conversation: conv,
+      entries: finalized,
+      hasMoreHistory: hasMore,
+      oldestSeq: oldestSeq,
+      models: prevSnap?.models ?? const [],
+      selectedModel: prevSnap?.selectedModel,
+      modes: prevSnap?.modes ?? const [],
+      currentModeId: prevSnap?.currentModeId,
+      permissionPreset: prevSnap?.permissionPreset,
+      streaming: false,
+    );
+    if (finalized.isNotEmpty) {
+      unawaited(
+        RemoteAgentDiskCache.writeChat(
+          sessionKey,
+          DiskCachedChat(
+            conversation: conv,
+            entries: finalized,
+            hasMoreHistory: hasMore,
+            oldestSeq: oldestSeq,
+            selectedModel: prevSnap?.selectedModel,
+            permissionPreset: prevSnap?.permissionPreset,
+            currentModeId: prevSnap?.currentModeId,
+          ),
+        ),
+      );
+    }
+    if (!_isForegroundSession(sessionKey)) {
+      ref.read(remoteUnreadIdsProvider.notifier).markUnread(conv.id);
+    }
+    ref
+        .read(remoteAgentCatalogProvider.notifier)
+        .updateConversationStatus(conv, 'idle', updatedAtMs: DateTime.now().millisecondsSinceEpoch);
+  }
+
+  void forgetConversation(RemoteAgentConversation conv) {
+    final key = _sessionKey(conv);
+    _sessionCache.remove(key);
+    _recoverOnReconnect.remove(key);
+    final bg = _runningStreams.remove(key);
+    if (bg != null) unawaited(bg.close());
+    final memKey = _backendMemoryKey(ref.read(activeHostProvider), conv.kind, _activeAgyBackend(conv));
+    if (_lastConvByBackend[memKey]?.id == conv.id) {
+      _lastConvByBackend.remove(memKey);
+    }
+    if (state.conversation?.id == conv.id) {
+      clearSelection();
+    }
   }
 
   void clearSelection() {
+    final conv = state.conversation;
+    if (conv != null) {
+      _lastConvByBackend.remove(_backendMemoryKey(ref.read(activeHostProvider), conv.kind, _activeAgyBackend(conv)));
+    }
     _saveCurrentSnapshot();
     _openSeq++;
-    unawaited(_closeStreams());
+    _closeStreamsSync();
     state = const RemoteAgentChatState();
   }
 
   void updateConversationMeta(RemoteAgentConversation updated) {
+    final memKey = _backendMemoryKey(ref.read(activeHostProvider), updated.kind, _activeAgyBackend(updated));
+    if (_lastConvByBackend[memKey]?.id == updated.id) {
+      _lastConvByBackend[memKey] = updated;
+    }
     if (state.conversation?.id != updated.id) return;
     _setStateAndCache(state.copyWith(conversation: updated));
   }
 
   Future<void> openConversation(RemoteAgentConversation conv, {bool forceRefresh = false}) async {
     ref.read(remoteUnreadIdsProvider.notifier).markRead(conv.id);
+    _rememberConversation(conv);
+    final cacheKey = _sessionKey(conv);
     final rpc = _rpc();
     if (rpc == null) {
-      state = RemoteAgentChatState(conversation: conv, error: '远程主机未连接');
+      final offlineCached = _sessionCache[cacheKey];
+      if (offlineCached != null) {
+        state = RemoteAgentChatState(
+          conversation: conv,
+          entries: offlineCached.entries,
+          historyVersion: state.historyVersion + 1,
+          hasMoreHistory: offlineCached.hasMoreHistory,
+          oldestSeq: offlineCached.oldestSeq,
+          models: offlineCached.models,
+          selectedModel: offlineCached.selectedModel,
+          modes: offlineCached.modes,
+          currentModeId: offlineCached.currentModeId,
+          permissionPreset: offlineCached.permissionPreset,
+          pendingApprovals: offlineCached.pendingApprovals,
+          error: '远程主机未连接',
+        );
+      } else {
+        state = RemoteAgentChatState(conversation: conv, error: '远程主机未连接');
+      }
       return;
     }
 
-    // Save outgoing conversation to LRU cache before switching.
+    // Re-tapping the currently open streaming conversation: keep live stream untouched (0ms).
+    if (!forceRefresh && _isForegroundSession(cacheKey) && state.streaming && (_codexStream != null || _agyStream != null)) {
+      return;
+    }
+
+    // Save outgoing conversation to LRU cache and detach any running turn into background pool.
     _saveCurrentSnapshot();
+    _detachOrCloseCurrentStreamSync();
 
     final seq = ++_openSeq;
-    await _closeStreams();
+
+    // Fast path 0: Live background stream hit — re-attach instantaneously (0ms, zero dropped frames)!
+    final bg = forceRefresh ? null : _runningStreams.remove(cacheKey);
+    if (bg != null) {
+      if (identical(bg.rpc, rpc) && !rpc.isClosed && (bg.codexStream != null || bg.agyStream != null)) {
+        final restoredConv = bg.conversation.copyWith(
+          title: conv.title.isNotEmpty ? conv.title : bg.conversation.title,
+          status: 'running',
+          updatedAtMs: max(conv.updatedAtMs, bg.conversation.updatedAtMs),
+        );
+        _codexStream = bg.codexStream;
+        _agyStream = bg.agyStream;
+        _streamRpc = bg.rpc;
+        _activeStreamToken = bg.streamToken;
+        _historyEpoch++;
+        _historySyncInFlight = false;
+        _deferredCodexFrames.clear();
+        _deferredAgyFrames.clear();
+        _setStateAndCache(
+          RemoteAgentChatState(
+            conversation: restoredConv,
+            entries: List<RemoteChatEntry>.of(bg.entries),
+            historyVersion: state.historyVersion + 1,
+            loading: false,
+            syncing: false,
+            hasMoreHistory: bg.hasMoreHistory,
+            oldestSeq: bg.oldestSeq,
+            streaming: true,
+            turnStartedAtMs: bg.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+            activeTurnId: bg.activeTurnId,
+            pendingApprovals: List<RemoteApprovalRequest>.of(bg.pendingApprovals),
+            models: bg.models.isNotEmpty
+                ? bg.models
+                : (conv.kind == RemoteAgentKind.codex
+                      ? _cachedCodexModels
+                      : (_cachedAgyModelsByBackend[_activeAgyBackend(conv)] ?? const [])),
+            selectedModel: bg.selectedModel,
+            modes: bg.modes,
+            currentModeId: bg.currentModeId,
+            permissionPreset: bg.permissionPreset,
+            error: bg.error,
+          ),
+        );
+        if (bg.models.isEmpty) {
+          unawaited(_loadMetaOnly(rpc, restoredConv, seq));
+        }
+        return;
+      }
+      unawaited(bg.close());
+    }
 
     // Fast path 1: freshly created blank thread skips history fetch completely.
     if (conv.isBlank) {
@@ -1206,7 +1848,6 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
 
     // Fast path 2: In-memory LRU cache hit renders instantaneously (0ms) and syncs quietly in background!
-    final cacheKey = _sessionKey(conv);
     final cached = forceRefresh ? null : _sessionCache[cacheKey];
     if (cached != null) {
       // Refresh LRU recency.
@@ -1217,15 +1858,24 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         status: conv.status,
         updatedAtMs: max(conv.updatedAtMs, cached.conversation.updatedAtMs),
       );
+      _historyEpoch++;
+      _historySyncInFlight = true;
+      _deferredCodexFrames.clear();
+      _deferredAgyFrames.clear();
       state = RemoteAgentChatState(
         conversation: restoredConv,
         entries: cached.entries,
+        historyVersion: state.historyVersion + 1,
         loading: false,
         syncing: true,
         hasMoreHistory: cached.hasMoreHistory,
         oldestSeq: cached.oldestSeq,
-        streaming: restoredConv.isRunning,
-        turnStartedAtMs: restoredConv.isRunning ? DateTime.now().millisecondsSinceEpoch : null,
+        streaming: restoredConv.isRunning || cached.streaming,
+        turnStartedAtMs: (restoredConv.isRunning || cached.streaming)
+            ? (cached.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch)
+            : null,
+        activeTurnId: cached.activeTurnId,
+        pendingApprovals: cached.pendingApprovals,
         models: cached.models.isNotEmpty
             ? cached.models
             : (conv.kind == RemoteAgentKind.codex ? _cachedCodexModels : const []),
@@ -1252,9 +1902,14 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         status: conv.status,
         updatedAtMs: max(conv.updatedAtMs, diskCached.conversation.updatedAtMs),
       );
+      _historyEpoch++;
+      _historySyncInFlight = true;
+      _deferredCodexFrames.clear();
+      _deferredAgyFrames.clear();
       state = RemoteAgentChatState(
         conversation: restoredConv,
         entries: diskCached.entries,
+        historyVersion: state.historyVersion + 1,
         loading: false,
         syncing: true,
         hasMoreHistory: diskCached.hasMoreHistory,
@@ -1277,8 +1932,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
+    _historyEpoch++;
+    _historySyncInFlight = true;
+    _deferredCodexFrames.clear();
+    _deferredAgyFrames.clear();
     state = RemoteAgentChatState(
       conversation: conv,
+      historyVersion: state.historyVersion + 1,
       loading: true,
       models: conv.kind == RemoteAgentKind.codex
           ? _cachedCodexModels
@@ -1287,34 +1947,64 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
 
     // Cold open: run history fetch, stream subscription, and model metadata IN PARALLEL
     // so total time equals max(history, meta) instead of sum(history + stream + meta).
+    // Incoming stream replay frames are buffered until history finishes so buffered replay
+    // frames from a completed turn never race ahead of `dsh/sessionHistory`.
     unawaited(_subscribeAndLoadMeta(rpc, conv, seq));
     try {
       await _fetchAndApplyLatestHistory(rpc, conv, seq, background: false);
     } catch (e) {
       if (!ref.mounted || seq != _openSeq) return;
+      _historySyncInFlight = false;
+      _deferredCodexFrames.clear();
+      _deferredAgyFrames.clear();
       state = state.copyWith(loading: false, syncing: false, error: _friendlyError(e));
     }
   }
 
-  /// Self-heals an open/streaming conversation after the phone wakes from lock/background.
-  Future<void> resumeActiveConversation() async {
+  /// Self-heals an open/streaming conversation after the phone wakes from lock/background
+  /// or recovers from a transient WebRTC disconnect.
+  Future<void> resumeActiveConversation({bool forceResubscribe = false}) async {
+    final host = ref.read(activeHostProvider);
     final rpc = _rpc();
     final conv = state.conversation;
-    if (rpc == null || rpc.isClosed || conv == null || state.loading) return;
+    if (host.kind == HostKind.relay) {
+      final linkStatus = ref.read(remoteHostLinkStatusProvider);
+      if (rpc == null || rpc.isClosed || linkStatus.phase != HostLinkPhase.connected) {
+        // Immediately skip RelayHostLink's exponential backoff on foreground resume
+        // (matching native DSH LocalConnectionController). Once the link recovers,
+        // `remoteAgentRpcProvider` triggers `resumeActiveConversation(forceResubscribe: true)`.
+        ref.read(remoteConnectionProvider(host).notifier).retry();
+        return;
+      }
+    }
+    if (rpc == null || rpc.isClosed || conv == null || state.loading || _historySyncInFlight) return;
     final seq = _openSeq;
-    await _ensureStreamSubscribed(rpc, conv, seq);
-    if (!ref.mounted || seq != _openSeq) return;
+    final syncId = ++_syncSeq;
+    _historySyncInFlight = true;
+    _deferredCodexFrames.clear();
+    _deferredAgyFrames.clear();
+    await _ensureStreamSubscribed(rpc, conv, seq, force: forceResubscribe);
+    if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
     // Sync latest page from host; if the turn finished while phone slept, settle cleanly.
-    if (conv.kind == RemoteAgentKind.codex) {
-      try {
+    try {
+      if (conv.kind == RemoteAgentKind.codex) {
         final history = await CodexRemoteAdapter(rpc).loadHistory(conv.id, maxMessages: 30);
-        if (!ref.mounted || seq != _openSeq) return;
+        if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
         final stillRunning = (history.conversation?.isRunning ?? false) || history.activeTurnId != null;
-        if (!stillRunning && state.streaming) {
+        final turnAgeMs = state.turnStartedAtMs == null
+            ? 999999
+            : DateTime.now().millisecondsSinceEpoch - state.turnStartedAtMs!;
+        final recentlySent = state.streaming && turnAgeMs < 12000;
+        if (!stillRunning && state.streaming && !recentlySent) {
+          _historyEpoch++;
+          final reconciled = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
           _setStateAndCache(
             state.copyWith(
               conversation: history.conversation ?? state.conversation,
-              entries: history.entries.isNotEmpty ? history.entries : state.entries,
+              entries: reconciled.entries.isNotEmpty ? reconciled.entries : state.entries,
+              historyVersion: state.historyVersion + 1,
+              hasMoreHistory: history.hasMore,
+              oldestSeq: history.oldestSeq,
               streaming: false,
               turnStartedAtMs: null,
               activeTurnId: null,
@@ -1324,23 +2014,40 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           );
           unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
         } else if (!state.streaming && history.entries.isNotEmpty) {
-          _setStateAndCache(
-            state.copyWith(
-              entries: _mergeLatestPage(state.entries, history.entries, keepStreaming: false),
-              syncing: false,
-            ),
-            persistToDisk: true,
-          );
+          final merged = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
+          if (merged.replaced) {
+            _historyEpoch++;
+            _setStateAndCache(
+              state.copyWith(
+                entries: merged.entries,
+                historyVersion: state.historyVersion + 1,
+                hasMoreHistory: history.hasMore,
+                oldestSeq: history.oldestSeq,
+                syncing: false,
+              ),
+              persistToDisk: true,
+            );
+          } else {
+            state = state.copyWith(syncing: false);
+          }
         }
-      } catch (_) {}
-    } else if (conv.kind == RemoteAgentKind.antigravity) {
-      try {
+        _drainDeferredFrames(kind: RemoteAgentKind.codex, keepLive: stillRunning || state.streaming);
+      } else if (conv.kind == RemoteAgentKind.antigravity) {
         final history = await AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv)).loadHistory(conv.id, maxMessages: 30);
-        if (!ref.mounted || seq != _openSeq) return;
-        if (!history.running && state.streaming) {
+        if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
+        final turnAgeMs = state.turnStartedAtMs == null
+            ? 999999
+            : DateTime.now().millisecondsSinceEpoch - state.turnStartedAtMs!;
+        final recentlySent = state.streaming && turnAgeMs < 12000;
+        if (!history.running && state.streaming && !recentlySent) {
+          _historyEpoch++;
+          final reconciled = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
           _setStateAndCache(
             state.copyWith(
-              entries: history.entries.isNotEmpty ? history.entries : state.entries,
+              entries: reconciled.entries.isNotEmpty ? reconciled.entries : state.entries,
+              historyVersion: state.historyVersion + 1,
+              hasMoreHistory: history.hasMore,
+              oldestSeq: history.oldestSeq,
               streaming: false,
               turnStartedAtMs: null,
               activeTurnId: null,
@@ -1350,15 +2057,31 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           );
           unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
         } else if (!state.streaming && history.entries.isNotEmpty) {
-          _setStateAndCache(
-            state.copyWith(
-              entries: _mergeLatestPage(state.entries, history.entries, keepStreaming: false),
-              syncing: false,
-            ),
-            persistToDisk: true,
-          );
+          final merged = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
+          if (merged.replaced) {
+            _historyEpoch++;
+            _setStateAndCache(
+              state.copyWith(
+                entries: merged.entries,
+                historyVersion: state.historyVersion + 1,
+                hasMoreHistory: history.hasMore,
+                oldestSeq: history.oldestSeq,
+                syncing: false,
+              ),
+              persistToDisk: true,
+            );
+          } else {
+            state = state.copyWith(syncing: false);
+          }
         }
-      } catch (_) {}
+        _drainDeferredFrames(kind: RemoteAgentKind.antigravity, keepLive: history.running || state.streaming);
+      }
+    } catch (_) {
+      if (ref.mounted && seq == _openSeq && syncId == _syncSeq) {
+        _historySyncInFlight = false;
+        _deferredCodexFrames.clear();
+        _deferredAgyFrames.clear();
+      }
     }
   }
 
@@ -1367,7 +2090,28 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       await _fetchAndApplyLatestHistory(rpc, conv, seq, background: true);
     } catch (_) {
       if (!ref.mounted || seq != _openSeq) return;
+      _historySyncInFlight = false;
+      _deferredCodexFrames.clear();
+      _deferredAgyFrames.clear();
       state = state.copyWith(syncing: false);
+    }
+  }
+
+  void _drainDeferredFrames({required RemoteAgentKind kind, required bool keepLive}) {
+    _historySyncInFlight = false;
+    final codexFrames = List<Map<String, Object?>>.of(_deferredCodexFrames);
+    final agyFrames = List<Map<String, Object?>>.of(_deferredAgyFrames);
+    _deferredCodexFrames.clear();
+    _deferredAgyFrames.clear();
+    if (!keepLive) return;
+    if (kind == RemoteAgentKind.codex) {
+      for (final f in codexFrames) {
+        _handleCodexFrame(f);
+      }
+    } else if (kind == RemoteAgentKind.antigravity) {
+      for (final f in agyFrames) {
+        _handleAgyFrame(f);
+      }
     }
   }
 
@@ -1377,37 +2121,37 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     int seq, {
     required bool background,
   }) async {
+    final syncId = ++_syncSeq;
     if (conv.kind == RemoteAgentKind.codex) {
       final adapter = CodexRemoteAdapter(rpc);
       final history = await adapter.loadHistory(conv.id, maxMessages: 30);
-      if (!ref.mounted || seq != _openSeq) return;
+      if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
       final updatedConv = history.conversation ??
           (history.model != null && history.model!.isNotEmpty ? conv.copyWith(model: history.model) : conv);
       final models = state.models.isNotEmpty ? state.models : _cachedCodexModels;
       final selectedModel = state.selectedModel ??
           _resolveCodexSelection(history.model ?? updatedConv.model, history.reasoningEffort, models);
 
-      // Avoid clobbering locally streaming turn or previously paginated older messages on silent sync.
-      final nextEntries = background
-          ? _mergeLatestPage(state.entries, history.entries, keepStreaming: state.streaming)
-          : history.entries;
-      final nextHasMore = background ? (state.hasMoreHistory || history.hasMore) : history.hasMore;
-      final nextOldestSeq = background
-          ? _minSeq(state.oldestSeq, history.oldestSeq)
-          : history.oldestSeq;
+      final hostRunning = updatedConv.isRunning || history.activeTurnId != null;
+      final reconciled = background
+          ? reconcileLatestPage(state.entries, history.entries, keepStreaming: state.streaming)
+          : (entries: history.entries, replaced: true);
+      final replaced = reconciled.replaced;
+      if (replaced) _historyEpoch++;
 
-      final nowStreaming = state.streaming || updatedConv.isRunning || history.activeTurnId != null;
+      final nowStreaming = hostRunning || (state.streaming && !replaced);
       _setStateAndCache(
         state.copyWith(
           conversation: updatedConv,
-          entries: nextEntries,
+          entries: reconciled.entries,
+          historyVersion: replaced ? state.historyVersion + 1 : state.historyVersion,
           loading: false,
           syncing: false,
-          hasMoreHistory: nextHasMore,
-          oldestSeq: nextOldestSeq,
+          hasMoreHistory: replaced ? history.hasMore : state.hasMoreHistory,
+          oldestSeq: replaced ? history.oldestSeq : state.oldestSeq,
           streaming: nowStreaming,
           turnStartedAtMs: nowStreaming ? (state.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch) : null,
-          activeTurnId: history.activeTurnId ?? state.activeTurnId,
+          activeTurnId: hostRunning ? (history.activeTurnId ?? state.activeTurnId) : null,
           models: models,
           selectedModel: selectedModel,
           permissionPreset: history.permissionPreset ?? state.permissionPreset,
@@ -1415,29 +2159,33 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         ),
         persistToDisk: !nowStreaming,
       );
+      _drainDeferredFrames(kind: RemoteAgentKind.codex, keepLive: nowStreaming);
     } else if (conv.kind == RemoteAgentKind.antigravity) {
       final backendId = _activeAgyBackend(conv);
       final adapter = AgyAcpAdapter(rpc, backend: backendId);
       final history = await adapter.loadHistory(conv.id, maxMessages: 30);
-      if (!ref.mounted || seq != _openSeq) return;
+      if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
       final updatedConv = conv.copyWith(backendId: backendId);
-      final nextEntries = background
-          ? _mergeLatestPage(state.entries, history.entries, keepStreaming: state.streaming)
-          : history.entries;
-      final nextHasMore = background ? (state.hasMoreHistory || history.hasMore) : history.hasMore;
-      final nextOldestSeq = background
-          ? _minSeq(state.oldestSeq, history.oldestSeq)
-          : history.oldestSeq;
 
-      final nowStreaming = state.streaming || history.running;
+      // Antigravity's AcpHistoryAccumulator truncates >8MB sessions and re-numbers `seq`
+      // from 0..N-1 on every load. Always adopt the fresh authoritative latest page instead
+      // of splicing old cached seq prefixes onto a shifted seq space.
+      final reconciled = background
+          ? reconcileLatestPage(state.entries, history.entries, keepStreaming: state.streaming)
+          : (entries: history.entries, replaced: true);
+      final replaced = reconciled.replaced;
+      if (replaced) _historyEpoch++;
+
+      final nowStreaming = history.running || (state.streaming && !replaced);
       _setStateAndCache(
         state.copyWith(
           conversation: updatedConv,
-          entries: nextEntries,
+          entries: reconciled.entries,
+          historyVersion: replaced ? state.historyVersion + 1 : state.historyVersion,
           loading: false,
           syncing: false,
-          hasMoreHistory: nextHasMore,
-          oldestSeq: nextOldestSeq,
+          hasMoreHistory: replaced ? history.hasMore : state.hasMoreHistory,
+          oldestSeq: replaced ? history.oldestSeq : state.oldestSeq,
           streaming: nowStreaming,
           turnStartedAtMs: nowStreaming ? (state.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch) : null,
           permissionPreset: history.permissionPreset ?? state.permissionPreset,
@@ -1447,67 +2195,153 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         ),
         persistToDisk: !nowStreaming,
       );
+      _drainDeferredFrames(kind: RemoteAgentKind.antigravity, keepLive: nowStreaming);
     }
   }
 
-  /// Merges a fresh latest-page fetch onto cached entries without losing earlier paginated messages
-  /// or an in-flight local streaming bubble.
-  static List<RemoteChatEntry> _mergeLatestPage(
+  /// Reconciles a fresh authoritative latest page (`beforeSeq == null`) against currently
+  /// displayed entries without splicing stale cached `seq` prefixes across re-numbered
+  /// Antigravity history epochs.
+  static ({List<RemoteChatEntry> entries, bool replaced}) reconcileLatestPage(
     List<RemoteChatEntry> existing,
     List<RemoteChatEntry> latest, {
     required bool keepStreaming,
   }) {
-    if (keepStreaming) return existing;
-    if (existing.isEmpty) return latest;
-    if (latest.isEmpty) return existing;
-    final latestFirstSeq = latest.first.seq;
-    if (latestFirstSeq != null) {
-      final olderPrefix = existing.where((e) => e.seq != null && e.seq! < latestFirstSeq).toList();
-      if (olderPrefix.isNotEmpty) {
-        final latestIds = {for (final e in latest) e.id};
-        return [...olderPrefix.where((e) => !latestIds.contains(e.id)), ...latest];
+    if (keepStreaming) return (entries: existing, replaced: false);
+    if (latest.isEmpty) return (entries: existing, replaced: false);
+    if (existing.isEmpty) return (entries: latest, replaced: true);
+
+    // If the displayed tail already matches the authoritative host tail (same role + text
+    // on the last entries), keep existing pagination intact so background sync/resume never
+    // jolts the user while scrolling older history.
+    if (entriesTailMatches(existing, latest)) {
+      return (entries: existing, replaced: false);
+    }
+
+    // Preserve an unpersisted local optimistic user turn at the very end if the host's
+    // history snapshot hasn't written it to disk yet.
+    final optimisticTail = <RemoteChatEntry>[];
+    for (var i = existing.length - 1; i >= 0; i--) {
+      final e = existing[i];
+      if (e.seq != null || (!e.id.startsWith('local-u-') && !e.id.startsWith('local-a-'))) {
+        break;
+      }
+      optimisticTail.insert(0, e);
+    }
+    if (optimisticTail.isNotEmpty) {
+      final optUser = optimisticTail.firstWhere(
+        (e) => e.role == RemoteMessageRole.user,
+        orElse: () => optimisticTail.first,
+      );
+      final alreadyInLatest = latest.any(
+        (e) => e.role == optUser.role && e.text.trim() == optUser.text.trim(),
+      );
+      if (!alreadyInLatest) {
+        return (entries: [...latest, ...optimisticTail], replaced: true);
       }
     }
-    return latest;
+
+    return (entries: latest, replaced: true);
   }
 
-  static int? _minSeq(int? a, int? b) {
-    if (a == null) return b;
-    if (b == null) return a;
-    return min(a, b);
+  /// Checks whether [existing]'s suffix matches [latest] by content fingerprint
+  /// (tolerant to Antigravity re-numbering `seq` and `id` on truncated sessions).
+  static bool entriesTailMatches(List<RemoteChatEntry> existing, List<RemoteChatEntry> latest) {
+    if (existing.length < latest.length) return false;
+    final offset = existing.length - latest.length;
+    for (var i = 0; i < latest.length; i++) {
+      final a = existing[offset + i];
+      final b = latest[i];
+      if (a.role != b.role) return false;
+      if (a.text.trim() != b.text.trim()) return false;
+      if (a.tools.length != b.tools.length) return false;
+    }
+    return true;
   }
 
-  Future<void> _ensureStreamSubscribed(RemoteRpcClient rpc, RemoteAgentConversation conv, int seq) async {
+  /// Trims any overlapping/duplicate entries from a paginated [olderPage] before prepending
+  /// onto [current], guarding against both `id` collisions and re-numbered `seq` shifts.
+  static List<RemoteChatEntry> filterPrependedOlderEntries(
+    List<RemoteChatEntry> olderPage,
+    List<RemoteChatEntry> current, {
+    required int beforeSeq,
+  }) {
+    final existingIds = {for (final e in current) e.id};
+    final filtered = olderPage
+        .where((e) => !existingIds.contains(e.id) && (e.seq == null || e.seq! < beforeSeq))
+        .toList();
+    if (filtered.isEmpty || current.isEmpty) return filtered;
+
+    // Trim any suffix of [filtered] that duplicates the prefix of [current] by content
+    // (protects against host pagedHistoryCache expiry re-numbering Antigravity IDs/seqs).
+    final maxOverlap = min(filtered.length, current.length);
+    for (var k = maxOverlap; k >= 1; k--) {
+      var matches = true;
+      for (var i = 0; i < k; i++) {
+        final a = filtered[filtered.length - k + i];
+        final b = current[i];
+        if (a.role != b.role || a.text.trim() != b.text.trim() || a.tools.length != b.tools.length) {
+          matches = false;
+          break;
+        }
+      }
+      if (matches) {
+        return filtered.sublist(0, filtered.length - k);
+      }
+    }
+    return filtered;
+  }
+
+  Future<void> _ensureStreamSubscribed(
+    RemoteRpcClient rpc,
+    RemoteAgentConversation conv,
+    int seq, {
+    bool force = false,
+  }) async {
     try {
+      final sessionKey = _sessionKey(conv);
+      final rpcChanged = !identical(_streamRpc, rpc);
       if (conv.kind == RemoteAgentKind.codex) {
-        if (_codexStream != null) return;
+        if (_codexStream != null && !force && !rpcChanged) return;
+        final old = _codexStream;
+        _codexStream = null;
+        _activeStreamToken = null;
+        if (old != null) unawaited(old.close().catchError((Object _) {}));
+        final handleToken = ++_streamTokenSeq;
         final adapter = CodexRemoteAdapter(rpc);
-        _codexStream = await adapter.subscribe(
+        final handle = await adapter.subscribe(
           conv.id,
-          onFrame: (frame) {
-            if (!ref.mounted || seq != _openSeq) return;
-            _handleCodexFrame(frame);
-          },
-          onClosed: (_) {
-            if (!ref.mounted || seq != _openSeq) return;
-            _finishStreaming();
-          },
+          onFrame: (frame) => _routeCodexFrame(sessionKey, handleToken, frame),
+          onClosed: (_) => _routeStreamClosed(sessionKey, handleToken, RemoteAgentKind.codex),
         );
+        if (!ref.mounted || seq != _openSeq) {
+          unawaited(handle.close().catchError((Object _) {}));
+          return;
+        }
+        _codexStream = handle;
+        _streamRpc = rpc;
+        _activeStreamToken = handleToken;
       } else if (conv.kind == RemoteAgentKind.antigravity) {
-        if (_agyStream != null) return;
+        if (_agyStream != null && !force && !rpcChanged) return;
+        final old = _agyStream;
+        _agyStream = null;
+        _activeStreamToken = null;
+        if (old != null) unawaited(old.close().catchError((Object _) {}));
+        final handleToken = ++_streamTokenSeq;
         final backendId = _activeAgyBackend(conv);
         final adapter = AgyAcpAdapter(rpc, backend: backendId);
-        _agyStream = await adapter.subscribe(
+        final handle = await adapter.subscribe(
           conv.id,
-          onFrame: (data) {
-            if (!ref.mounted || seq != _openSeq) return;
-            _handleAgyFrame(data);
-          },
-          onClosed: (_) {
-            if (!ref.mounted || seq != _openSeq) return;
-            _finishStreaming();
-          },
+          onFrame: (data) => _routeAgyFrame(sessionKey, handleToken, data),
+          onClosed: (_) => _routeStreamClosed(sessionKey, handleToken, RemoteAgentKind.antigravity),
         );
+        if (!ref.mounted || seq != _openSeq) {
+          unawaited(handle.close().catchError((Object _) {}));
+          return;
+        }
+        _agyStream = handle;
+        _streamRpc = rpc;
+        _activeStreamToken = handleToken;
       }
     } catch (_) {
       // Stream subscription errors are surfaced on next RPC send if connection is down.
@@ -1652,12 +2486,15 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       final catalog = results[0] as AgyModelCatalog;
       final modes = results[1] as ({String? currentModeId, List<RemoteModeOption> availableModes});
       if (catalog.models.isNotEmpty) {
-        _cachedAgyModelsByBackend[adapter.backend] = catalog.models;
+        final enriched = _enrichAgyModels(adapter.backend, catalog.models);
+        _cachedAgyModelsByBackend[adapter.backend] = enriched;
         unawaited(
-          RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), catalog.models),
+          RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), enriched),
         );
       }
-      final effectiveModels = catalog.models.isNotEmpty ? catalog.models : state.models;
+      final effectiveModels = catalog.models.isNotEmpty
+          ? _enrichAgyModels(adapter.backend, catalog.models)
+          : state.models;
       _setStateAndCache(
         state.copyWith(
           models: effectiveModels,
@@ -1704,18 +2541,20 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         conv == null ||
         !state.hasMoreHistory ||
         state.loadingOlder ||
+        state.loading ||
+        _historySyncInFlight ||
         beforeSeq == null ||
         beforeSeq <= 0) {
       return;
     }
     final seq = _openSeq;
+    final epoch = _historyEpoch;
     state = state.copyWith(loadingOlder: true, error: null);
     try {
       if (conv.kind == RemoteAgentKind.codex) {
         final page = await CodexRemoteAdapter(rpc).loadHistory(conv.id, beforeSeq: beforeSeq, maxMessages: 30);
-        if (!ref.mounted || seq != _openSeq) return;
-        final existingIds = {for (final e in state.entries) e.id};
-        final prepended = page.entries.where((e) => !existingIds.contains(e.id)).toList();
+        if (!ref.mounted || seq != _openSeq || epoch != _historyEpoch) return;
+        final prepended = filterPrependedOlderEntries(page.entries, state.entries, beforeSeq: beforeSeq);
         _setStateAndCache(
           state.copyWith(
             entries: [...prepended, ...state.entries],
@@ -1729,9 +2568,8 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           rpc,
           backend: _activeAgyBackend(conv),
         ).loadHistory(conv.id, beforeSeq: beforeSeq, maxMessages: 30);
-        if (!ref.mounted || seq != _openSeq) return;
-        final existingIds = {for (final e in state.entries) e.id};
-        final prepended = page.entries.where((e) => !existingIds.contains(e.id)).toList();
+        if (!ref.mounted || seq != _openSeq || epoch != _historyEpoch) return;
+        final prepended = filterPrependedOlderEntries(page.entries, state.entries, beforeSeq: beforeSeq);
         _setStateAndCache(
           state.copyWith(
             entries: [...prepended, ...state.entries],
@@ -1742,7 +2580,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         );
       }
     } catch (e) {
-      if (!ref.mounted || seq != _openSeq) return;
+      if (!ref.mounted || seq != _openSeq || epoch != _historyEpoch) return;
       state = state.copyWith(loadingOlder: false, error: _friendlyError(e));
     }
   }
@@ -1792,7 +2630,29 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           reasoningEffort: reasoningEffort,
         );
         if (!ref.mounted) return;
+        // ACP advertises `reasoning.efforts` ONLY for the currently active model; fetch
+        // `dsh/sessionModels` (~1-3ms on host) BEFORE returning so the model sheet
+        // immediately reveals the newly selected model's thinking effort chips!
+        AgyModelCatalog? refreshed;
+        try {
+          refreshed = await adapter.loadSessionModels(conv.id);
+        } catch (_) {}
+        if (!ref.mounted || state.conversation?.id != conv.id) return;
+
+        final enrichedModels = (refreshed != null && refreshed.models.isNotEmpty)
+            ? _enrichAgyModels(adapter.backend, refreshed.models)
+            : _enrichAgyModels(adapter.backend, state.models);
+        if (enrichedModels.isNotEmpty) {
+          _cachedAgyModelsByBackend[adapter.backend] = enrichedModels;
+          unawaited(
+            RemoteAgentDiskCache.writeModels(
+              _modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend),
+              enrichedModels,
+            ),
+          );
+        }
         final nextSelection =
+            refreshed?.current ??
             updated?.copyWith(modelName: resolvedName ?? modelId) ??
             RemoteModelSelection(
               modelId: modelId,
@@ -1801,27 +2661,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
             );
         _setStateAndCache(
           state.copyWith(
+            models: enrichedModels,
             selectedModel: nextSelection,
             error: null,
           ),
-        );
-        // Reconcile full catalog quietly in the background instead of blocking the tap.
-        unawaited(
-          adapter.loadSessionModels(conv.id).then((catalog) {
-            if (!ref.mounted || state.conversation?.id != conv.id) return;
-            if (catalog.models.isNotEmpty) {
-              _cachedAgyModelsByBackend[adapter.backend] = catalog.models;
-              unawaited(
-                RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), catalog.models),
-              );
-            }
-            _setStateAndCache(
-              state.copyWith(
-                models: catalog.models.isNotEmpty ? catalog.models : state.models,
-                selectedModel: catalog.current ?? state.selectedModel,
-              ),
-            );
-          }).catchError((Object _) {}),
         );
       } catch (e) {
         if (!ref.mounted) return;
@@ -2294,21 +3137,31 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       streaming: true,
     );
     final nonBlankConv = conv.isBlank ? conv.copyWith(isBlank: false) : conv;
+    // Cancel any older in-flight background `dsh/sessionHistory` sync so it can NEVER
+    // finish seconds later and overwrite the user's newly sent message or streaming reply.
+    _syncSeq++;
+    _historySyncInFlight = false;
+    _deferredCodexFrames.clear();
+    _deferredAgyFrames.clear();
     _setStateAndCache(
       state.copyWith(
         conversation: nonBlankConv,
         entries: [...previousEntries, userEntry, assistantPlaceholder],
         streaming: true,
+        syncing: false,
         turnStartedAtMs: DateTime.now().millisecondsSinceEpoch,
         error: null,
       ),
     );
 
+    final sendSessionKey = _sessionKey(nonBlankConv);
+    final sendOpenSeq = _openSeq;
     try {
       // Always ensure the live event stream is open BEFORE starting a turn so
       // fast local/LAN streaming frames and turn/completed are never dropped.
-      await _ensureStreamSubscribed(rpc, nonBlankConv, _openSeq);
+      await _ensureStreamSubscribed(rpc, nonBlankConv, sendOpenSeq);
       if (!ref.mounted) return false;
+      ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(nonBlankConv, 'running');
       if (nonBlankConv.kind == RemoteAgentKind.codex) {
         final sel = state.selectedModel;
         final skipResume = _resumedCodexThreads.contains(nonBlankConv.id);
@@ -2326,24 +3179,45 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         _resumedCodexThreads.add(nonBlankConv.id);
         if (!ref.mounted) return true;
         if (turnId != null) {
-          state = state.copyWith(activeTurnId: turnId);
+          if (_isForegroundSession(sendSessionKey)) {
+            state = state.copyWith(activeTurnId: turnId);
+          } else if (_runningStreams[sendSessionKey] case final bg?) {
+            bg.activeTurnId = turnId;
+          }
         }
       } else if (nonBlankConv.kind == RemoteAgentKind.antigravity) {
         final adapter = AgyAcpAdapter(rpc, backend: _activeAgyBackend(nonBlankConv));
-        final res = await adapter.sendPrompt(
-          nonBlankConv.id,
-          finalText,
-          images: [
-            for (final img in inlineImages) (mimeType: img.mediaType!, bytes: img.bytes),
-          ],
-        );
+        final imageArgs = [
+          for (final img in inlineImages) (mimeType: img.mediaType!, bytes: img.bytes),
+        ];
+        ({bool inProgress, String? turnId, String? stopReason}) res;
+        try {
+          res = await adapter.sendPrompt(nonBlankConv.id, finalText, images: imageArgs);
+        } on RemoteRpcException catch (e) {
+          if (e.code == 'ACP_SESSION_NOT_LOADED') {
+            _loadedAcpSessions.remove('${adapter.backend}:${nonBlankConv.id}');
+            await _ensureAcpLoaded(adapter, nonBlankConv.id);
+            res = await adapter.sendPrompt(nonBlankConv.id, finalText, images: imageArgs);
+          } else {
+            rethrow;
+          }
+        }
         _loadedAcpSessions.add('${adapter.backend}:${nonBlankConv.id}');
         if (!ref.mounted) return true;
-        if (res.turnId != null) {
-          state = state.copyWith(activeTurnId: res.turnId);
-        }
-        if (!res.inProgress) {
-          _finishStreaming();
+        if (_isForegroundSession(sendSessionKey)) {
+          if (res.turnId != null) {
+            state = state.copyWith(activeTurnId: res.turnId);
+          }
+          if (!res.inProgress) {
+            _finishStreaming();
+          }
+        } else if (_runningStreams[sendSessionKey] case final bg?) {
+          if (res.turnId != null) {
+            bg.activeTurnId = res.turnId;
+          }
+          if (!res.inProgress) {
+            _finishBackgroundStream(bg, closeHandle: true);
+          }
         }
       }
       final updated = nonBlankConv.copyWith(updatedAtMs: DateTime.now().millisecondsSinceEpoch);
@@ -2351,6 +3225,21 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return true;
     } catch (e) {
       if (!ref.mounted) return false;
+      if (e is RemoteRpcException && (e.code == 'TRANSPORT_CLOSED' || e.code == 'DISCONNECTED')) {
+        final host = ref.read(activeHostProvider);
+        if (host.kind == HostKind.relay) {
+          ref.read(remoteConnectionProvider(host).notifier).retry();
+        }
+      }
+      // If user already switched to another conversation while sendPrompt failed, settle the
+      // detached background entry without touching the newly visible conversation's state.
+      if (!_isForegroundSession(sendSessionKey)) {
+        if (_runningStreams[sendSessionKey] case final bg?) {
+          bg.error = _friendlyError(e);
+          _finishBackgroundStream(bg, closeHandle: true, failed: true);
+        }
+        return false;
+      }
       // Roll back optimistic entries if nothing streamed yet so draft give-back is lossless.
       final lastEntry = state.entries.isNotEmpty ? state.entries.last : null;
       final streamedAnything =
@@ -2367,6 +3256,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
             error: _friendlyError(e),
           ),
         );
+        ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(nonBlankConv, 'idle');
         return false;
       }
       _finishStreaming();
@@ -2498,8 +3388,387 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   // -------------------------------------------------------------------------
-  // Live stream reducers
+  // Live stream routing & reducers (foreground + background stream pool)
   // -------------------------------------------------------------------------
+
+  void _routeCodexFrame(String sessionKey, int handleToken, Map<String, Object?> frame) {
+    if (!ref.mounted) return;
+    if (_isForegroundSession(sessionKey) && _activeStreamToken == handleToken) {
+      if (_historySyncInFlight) {
+        _deferredCodexFrames.add(frame);
+        return;
+      }
+      _handleCodexFrame(frame);
+      return;
+    }
+    final bg = _runningStreams[sessionKey];
+    if (bg != null && bg.streamToken == handleToken) {
+      _handleBackgroundCodexFrame(bg, frame);
+    }
+  }
+
+  void _routeAgyFrame(String sessionKey, int handleToken, Map<String, Object?> data) {
+    if (!ref.mounted) return;
+    if (_isForegroundSession(sessionKey) && _activeStreamToken == handleToken) {
+      if (_historySyncInFlight) {
+        _deferredAgyFrames.add(data);
+        return;
+      }
+      _handleAgyFrame(data);
+      return;
+    }
+    final bg = _runningStreams[sessionKey];
+    if (bg != null && bg.streamToken == handleToken) {
+      _handleBackgroundAgyFrame(bg, data);
+    }
+  }
+
+  void _routeStreamClosed(String sessionKey, int handleToken, RemoteAgentKind kind) {
+    if (!ref.mounted) return;
+    if (_isForegroundSession(sessionKey) && _activeStreamToken == handleToken) {
+      if (kind == RemoteAgentKind.codex) {
+        _codexStream = null;
+      } else if (kind == RemoteAgentKind.antigravity) {
+        _agyStream = null;
+      }
+      _activeStreamToken = null;
+      _finishStreaming();
+      return;
+    }
+    final bg = _runningStreams[sessionKey];
+    if (bg != null && bg.streamToken == handleToken) {
+      if (kind == RemoteAgentKind.codex) {
+        bg.codexStream = null;
+      } else if (kind == RemoteAgentKind.antigravity) {
+        bg.agyStream = null;
+      }
+      _finishBackgroundStream(bg, closeHandle: false);
+    }
+  }
+
+  void _handleBackgroundCodexFrame(_BackgroundTurnStream bg, Map<String, Object?> frame) {
+    final method = frame['method'] as String? ?? '';
+    final params = frame['params'] is Map ? Map<String, Object?>.from(frame['params'] as Map) : const <String, Object?>{};
+
+    if (method == 'turn/started') {
+      final turn = params['turn'];
+      final turnId = turn is Map ? turn['id'] as String? : null;
+      bg.entries = _entriesEnsureStreamingAssistant(bg.entries);
+      bg.activeTurnId = turnId ?? bg.activeTurnId;
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (method == 'item/agentMessage/delta') {
+      final delta = params['delta'] as String? ?? '';
+      if (delta.isEmpty) return;
+      bg.entries = _entriesUpdateStreamingAssistant(bg.entries, (cur) => cur.copyWith(text: '${cur.text}$delta', streaming: true));
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (method == 'item/reasoning/summaryTextDelta' ||
+        method == 'item/reasoning/textDelta' ||
+        method == 'item/plan/delta') {
+      final delta = params['delta'] as String? ?? '';
+      if (delta.isEmpty) return;
+      bg.entries = _entriesUpdateStreamingAssistant(bg.entries, (cur) => cur.copyWith(reasoning: '${cur.reasoning}$delta', streaming: true));
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (method == 'item/started' || method == 'item/completed') {
+      final item = params['item'];
+      if (item is! Map) return;
+      final type = item['type'] as String? ?? '';
+      final itemId = item['id'] as String? ?? 'tool-${DateTime.now().microsecondsSinceEpoch}';
+      if (type == 'agentMessage') {
+        if (method == 'item/started') {
+          bg.entries = _entriesUpdateStreamingAssistant(
+            bg.entries,
+            (cur) => cur.text.isNotEmpty && !cur.text.endsWith('\n\n')
+                ? cur.copyWith(text: '${cur.text}\n\n', streaming: true)
+                : cur,
+          );
+          _syncBackgroundSnapshotToCache(bg, streaming: true);
+          return;
+        }
+        if (method == 'item/completed') {
+          final fullText = _extractAnyText(item);
+          if (fullText.isNotEmpty) {
+            bg.entries = _entriesUpdateStreamingAssistant(bg.entries, (cur) {
+              final nextText = (cur.text.isEmpty || fullText.startsWith(cur.text))
+                  ? fullText
+                  : (cur.text.endsWith(fullText) ? cur.text : '${cur.text}\n\n$fullText');
+              return cur.copyWith(text: nextText, filePaths: extractRemoteFilePaths(nextText));
+            });
+            _syncBackgroundSnapshotToCache(bg, streaming: true);
+          }
+          return;
+        }
+      }
+      if (type == 'commandExecution' || type == 'fileChange' || type.contains('Tool') || type.contains('tool')) {
+        final name = type == 'commandExecution'
+            ? '命令: ${_extractCommandText(item['command'])}'
+            : (type == 'fileChange' ? '文件变更' : (item['toolName'] as String? ?? item['name'] as String? ?? type));
+        final out = item['aggregatedOutput'] as String? ?? item['output'] as String? ?? _extractAnyText(item);
+        final status = method == 'item/completed'
+            ? (item['status'] == 'failed' ? 'failed' : 'completed')
+            : 'running';
+        final paths = <String>[];
+        final changes = item['changes'];
+        if (changes is List) {
+          for (final c in changes) {
+            if (c is Map && c['path'] is String) paths.add(c['path'] as String);
+          }
+        }
+        bg.entries = _entriesUpsertToolStep(bg.entries, itemId, name: name, output: out.isNotEmpty ? out : null, status: status, filePaths: paths);
+        _syncBackgroundSnapshotToCache(bg, streaming: true);
+      }
+      return;
+    }
+
+    if (method == 'item/commandExecution/outputDelta' ||
+        method == 'item/fileChange/outputDelta' ||
+        method == 'item/mcpToolCall/progress') {
+      final itemId = params['itemId'] as String?;
+      final delta = (method == 'item/mcpToolCall/progress' ? params['message'] : params['delta']) as String? ?? '';
+      if (itemId == null || delta.isEmpty) return;
+      bg.entries = _entriesAppendToolOutput(
+        bg.entries,
+        itemId,
+        delta,
+        fallbackName: method.contains('fileChange') ? '文件变更' : '执行命令',
+      );
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (method == 'item/commandExecution/requestApproval' || method == 'item/fileChange/requestApproval') {
+      final handle = params['requestHandle'] as String?;
+      if (handle == null || handle.isEmpty) return;
+      if (bg.pendingApprovals.any((a) => a.requestHandle == handle)) return;
+      final isFile = method.contains('fileChange');
+      final detail = isFile
+          ? (params['reason'] as String? ?? '请求修改工作区文件')
+          : (_extractCommandText(params['command']).isNotEmpty
+                ? _extractCommandText(params['command'])
+                : (params['reason'] as String? ?? '请求执行命令'));
+      bg.pendingApprovals = [
+        ...bg.pendingApprovals,
+        RemoteApprovalRequest(
+          requestHandle: handle,
+          kind: RemoteAgentKind.codex,
+          toolName: isFile ? 'Codex 文件修改审批' : 'Codex 命令执行审批',
+          detail: detail,
+          method: method,
+        ),
+      ];
+      bg.conversation = bg.conversation.copyWith(status: 'pending');
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(bg.conversation, 'pending');
+      return;
+    }
+
+    if (method == 'thread/name/updated') {
+      final name = (params['threadName'] as String?)?.trim();
+      if (name != null && name.isNotEmpty) {
+        bg.conversation = bg.conversation.copyWith(title: name);
+        _syncBackgroundSnapshotToCache(bg, streaming: true);
+        ref.read(remoteAgentCatalogProvider.notifier).upsertConversation(bg.conversation);
+      }
+      return;
+    }
+
+    if (method == 'turn/completed') {
+      _finishBackgroundStream(bg, closeHandle: true);
+      return;
+    }
+
+    if (method == 'thread/status/changed') {
+      final status = params['status'];
+      if (status is Map && (status['type'] == 'idle' || status['type'] == 'systemError')) {
+        _finishBackgroundStream(bg, closeHandle: true, failed: status['type'] == 'systemError');
+      }
+    }
+  }
+
+  void _handleBackgroundAgyFrame(_BackgroundTurnStream bg, Map<String, Object?> data) {
+    final frameObj = data['frame'];
+    if (frameObj is! Map) return;
+    final method = frameObj['method'] as String? ?? '';
+    final params = frameObj['params'] is Map ? Map<String, Object?>.from(frameObj['params'] as Map) : const <String, Object?>{};
+
+    if (method == 'session/request_permission' || method == 'cursor/create_plan' || method == 'cursor/ask_question') {
+      final handle = params['requestHandle'] as String?;
+      if (handle == null || handle.isEmpty) return;
+      if (bg.pendingApprovals.any((a) => a.requestHandle == handle)) return;
+      final toolCall = params['toolCall'] is Map ? params['toolCall'] as Map : null;
+      final toolName = (params['toolName'] as String?) ??
+          (toolCall?['title'] as String?) ??
+          (params['title'] as String?) ??
+          'Antigravity 权限审批';
+      final rawInput = toolCall?['rawInput'];
+      final detail = (params['reason'] as String?) ??
+          (rawInput is Map ? rawInput['message'] as String? : null) ??
+          rawInput?.toString();
+      bg.pendingApprovals = [
+        ...bg.pendingApprovals,
+        RemoteApprovalRequest(
+          requestHandle: handle,
+          kind: RemoteAgentKind.antigravity,
+          toolName: toolName,
+          detail: detail,
+          method: method,
+        ),
+      ];
+      bg.conversation = bg.conversation.copyWith(status: 'pending');
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(bg.conversation, 'pending');
+      return;
+    }
+
+    if (method != 'session/update') return;
+    final update = params['update'] is Map ? Map<String, Object?>.from(params['update'] as Map) : params;
+    final kind = (update['sessionUpdate'] as String?) ?? (update['type'] as String?) ?? '';
+
+    if (kind == 'session_info_update') {
+      final title = (update['title'] as String?)?.trim();
+      if (title != null && title.isNotEmpty) {
+        bg.conversation = bg.conversation.copyWith(title: title);
+        _syncBackgroundSnapshotToCache(bg, streaming: true);
+        ref.read(remoteAgentCatalogProvider.notifier).upsertConversation(bg.conversation);
+      }
+      return;
+    }
+
+    if (kind == 'current_mode_update') {
+      final modeId = update['currentModeId'] as String?;
+      if (modeId != null && modeId.isNotEmpty) {
+        bg.currentModeId = modeId;
+        _syncBackgroundSnapshotToCache(bg, streaming: true);
+      }
+      return;
+    }
+
+    if (kind == 'model_selection' || kind == 'config_option_update') {
+      final sel = update['selected'] is Map ? update['selected'] as Map : update;
+      final modelId = sel['model'] as String?;
+      if (modelId != null && modelId.isNotEmpty) {
+        String? name;
+        for (final m in bg.models) {
+          if (m.id == modelId) {
+            name = m.name;
+            break;
+          }
+        }
+        bg.selectedModel = RemoteModelSelection(
+          modelId: modelId,
+          modelName: name ?? modelId,
+          reasoningEffort: sel['reasoningEffort'] as String?,
+        );
+        _syncBackgroundSnapshotToCache(bg, streaming: true);
+      }
+      return;
+    }
+
+    if (kind == 'user_message_chunk' || kind == 'user_message') {
+      final text = _extractAcpUpdateText(update);
+      if (text.isEmpty) return;
+      bg.entries = _entriesAppendStreamedUserChunk(bg.entries, text);
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (kind == 'agent_message_chunk' || kind == 'agent_message') {
+      final text = _extractAcpUpdateText(update);
+      if (text.isEmpty) return;
+      bg.entries = _entriesUpdateStreamingAssistant(bg.entries, (cur) => cur.copyWith(text: '${cur.text}$text', streaming: true));
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (kind == 'agent_thought_chunk' || kind == 'agent_thought') {
+      final text = _extractAcpUpdateText(update);
+      if (text.isEmpty) return;
+      bg.entries = _entriesUpdateStreamingAssistant(bg.entries, (cur) => cur.copyWith(reasoning: '${cur.reasoning}$text', streaming: true));
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (kind == 'tool_call' || kind == 'tool_call_update') {
+      final callId = (update['toolCallId'] as String?) ?? (update['callId'] as String?) ?? 'acp-tool';
+      final name = (update['title'] as String?) ?? (update['toolName'] as String?) ?? (update['name'] as String?) ?? '工具调用';
+      final rawStatus = update['status'] as String?;
+      final status = rawStatus == 'completed'
+          ? 'completed'
+          : (rawStatus == 'failed' ? 'failed' : 'running');
+      final rawOut = update['rawOutput'];
+      final meta = update['_meta'] is Map ? update['_meta'] as Map : null;
+      final termOut = meta != null && meta['terminal_output'] is Map ? (meta['terminal_output'] as Map)['data'] as String? : null;
+      if (termOut != null && termOut.isNotEmpty) {
+        bg.entries = _entriesAppendToolOutput(bg.entries, callId, termOut, fallbackName: name);
+      } else {
+        final contentText = _extractAcpToolContent(update['content']);
+        final outStr = contentText.isNotEmpty
+            ? contentText
+            : (rawOut is String ? rawOut : rawOut?.toString());
+        bg.entries = _entriesUpsertToolStep(bg.entries, callId, name: name, output: outStr, status: status);
+      }
+      _syncBackgroundSnapshotToCache(bg, streaming: true);
+      return;
+    }
+
+    if (kind == 'prompt_completed' || kind == 'prompt_failed') {
+      final catchUp = update['catchUp'];
+      if (catchUp is List && catchUp.isNotEmpty) {
+        final hasStreamedContent =
+            bg.entries.isNotEmpty &&
+            bg.entries.last.streaming &&
+            (bg.entries.last.text.isNotEmpty ||
+                bg.entries.last.reasoning.isNotEmpty ||
+                bg.entries.last.tools.isNotEmpty);
+        if (!hasStreamedContent) {
+          for (final item in catchUp) {
+            if (item is Map) {
+              _handleBackgroundAgyFrame(bg, <String, Object?>{'frame': Map<String, Object?>.from(item)});
+            }
+          }
+        }
+      }
+      if (kind == 'prompt_failed') {
+        bg.error = (update['error'] as String?) ??
+            (update['message'] as String?) ??
+            (update['code'] as String?) ??
+            'Antigravity 执行失败';
+      }
+      _finishBackgroundStream(bg, closeHandle: true, failed: kind == 'prompt_failed');
+    }
+  }
+
+  void _finishBackgroundStream(_BackgroundTurnStream bg, {required bool closeHandle, bool failed = false}) {
+    final removed = _runningStreams.remove(bg.key);
+    final target = removed ?? bg;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    target.entries = _entriesFinishStreaming(target.entries);
+    target.conversation = target.conversation.copyWith(
+      status: failed ? 'error' : 'idle',
+      updatedAtMs: nowMs,
+    );
+    target.activeTurnId = null;
+    target.turnStartedAtMs = null;
+    _syncBackgroundSnapshotToCache(target, streaming: false, persistToDisk: true);
+    if (!_isForegroundSession(target.key)) {
+      ref.read(remoteUnreadIdsProvider.notifier).markUnread(target.conversation.id);
+    }
+    ref
+        .read(remoteAgentCatalogProvider.notifier)
+        .updateConversationStatus(target.conversation, failed ? 'error' : 'idle', updatedAtMs: nowMs);
+    unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
+    if (closeHandle) {
+      unawaited(target.close());
+    }
+  }
 
   void _handleCodexFrame(Map<String, Object?> frame) {
     final method = frame['method'] as String? ?? '';
@@ -2708,6 +3977,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
+    if (kind == 'user_message_chunk' || kind == 'user_message') {
+      final text = _extractAcpUpdateText(update);
+      if (text.isEmpty) return;
+      _appendStreamedUserChunk(text);
+      return;
+    }
+
     if (kind == 'agent_message_chunk' || kind == 'agent_message') {
       final text = _extractAcpUpdateText(update);
       if (text.isEmpty) return;
@@ -2772,37 +4048,76 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
   }
 
-  void _ensureStreamingAssistant() {
-    if (state.entries.isNotEmpty && state.entries.last.role == RemoteMessageRole.assistant && state.entries.last.streaming) {
-      return;
+  static List<RemoteChatEntry> _entriesAppendStreamedUserChunk(List<RemoteChatEntry> entries, String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return entries;
+    final list = [...entries];
+    // Skip if our own optimistic user entry at the tail already carries this prompt.
+    for (var i = list.length - 1; i >= max(0, list.length - 2); i--) {
+      final e = list[i];
+      if (e.role == RemoteMessageRole.user && e.id.startsWith('local-u-')) {
+        if (e.text.trim() == trimmed || e.text.trim().contains(trimmed)) return entries;
+      }
     }
-    state = state.copyWith(
-      entries: [
-        ...state.entries,
+    // Close any prior streaming assistant bubble before starting a new user turn.
+    if (list.isNotEmpty && list.last.role == RemoteMessageRole.assistant && list.last.streaming) {
+      final last = list.last;
+      if (last.text.isEmpty && last.reasoning.isEmpty && last.tools.isEmpty) {
+        list.removeLast();
+      } else {
+        list[list.length - 1] = last.copyWith(streaming: false);
+      }
+    }
+    if (list.isNotEmpty && list.last.role == RemoteMessageRole.user && list.last.id.startsWith('stream-u-')) {
+      final prev = list.last;
+      final nextText = '${prev.text}$text';
+      list[list.length - 1] = prev.copyWith(text: nextText, filePaths: extractRemoteFilePaths(nextText));
+    } else {
+      list.add(
         RemoteChatEntry(
-          id: 'stream-a-${DateTime.now().microsecondsSinceEpoch}',
-          role: RemoteMessageRole.assistant,
-          streaming: true,
+          id: 'stream-u-${DateTime.now().microsecondsSinceEpoch}',
+          role: RemoteMessageRole.user,
+          text: text,
+          filePaths: extractRemoteFilePaths(text),
         ),
-      ],
-    );
+      );
+    }
+    return list;
   }
 
-  void _updateStreamingAssistant(RemoteChatEntry Function(RemoteChatEntry) transform) {
-    _ensureStreamingAssistant();
-    final list = [...state.entries];
+  static List<RemoteChatEntry> _entriesEnsureStreamingAssistant(List<RemoteChatEntry> entries) {
+    if (entries.isNotEmpty && entries.last.role == RemoteMessageRole.assistant && entries.last.streaming) {
+      return entries;
+    }
+    return [
+      ...entries,
+      RemoteChatEntry(
+        id: 'stream-a-${DateTime.now().microsecondsSinceEpoch}',
+        role: RemoteMessageRole.assistant,
+        streaming: true,
+      ),
+    ];
+  }
+
+  static List<RemoteChatEntry> _entriesUpdateStreamingAssistant(
+    List<RemoteChatEntry> entries,
+    RemoteChatEntry Function(RemoteChatEntry) transform,
+  ) {
+    final ensured = _entriesEnsureStreamingAssistant(entries);
+    final list = [...ensured];
     list[list.length - 1] = transform(list.last);
-    state = state.copyWith(entries: list, streaming: true);
+    return list;
   }
 
-  void _upsertToolStep(
+  static List<RemoteChatEntry> _entriesUpsertToolStep(
+    List<RemoteChatEntry> entries,
     String id, {
     required String name,
     String? output,
     required String status,
     List<String> filePaths = const [],
   }) {
-    _updateStreamingAssistant((cur) {
+    return _entriesUpdateStreamingAssistant(entries, (cur) {
       final tools = [...cur.tools];
       final idx = tools.indexWhere((t) => t.id == id);
       if (idx >= 0) {
@@ -2822,8 +4137,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     });
   }
 
-  void _appendToolOutput(String id, String delta, {required String fallbackName}) {
-    _updateStreamingAssistant((cur) {
+  static List<RemoteChatEntry> _entriesAppendToolOutput(
+    List<RemoteChatEntry> entries,
+    String id,
+    String delta, {
+    required String fallbackName,
+  }) {
+    return _entriesUpdateStreamingAssistant(entries, (cur) {
       final tools = [...cur.tools];
       final idx = tools.indexWhere((t) => t.id == id);
       if (idx >= 0) {
@@ -2836,22 +4156,77 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     });
   }
 
+  static List<RemoteChatEntry> _entriesFinishStreaming(List<RemoteChatEntry> entries) {
+    if (entries.isEmpty || !entries.last.streaming) return entries;
+    final list = [...entries];
+    final last = list.last;
+    if (last.text.isEmpty && last.reasoning.isEmpty && last.tools.isEmpty) {
+      list.removeLast();
+    } else {
+      final paths = {...last.filePaths, ...extractRemoteFilePaths(last.text)}.toList();
+      list[list.length - 1] = last.copyWith(streaming: false, filePaths: paths);
+    }
+    return list;
+  }
+
+  /// Handles live `user_message_chunk` frames from PC-side turns on a shared ACP session
+  /// without duplicating the mobile client's own optimistic `local-u-*` entry.
+  void _appendStreamedUserChunk(String text) {
+    final next = _entriesAppendStreamedUserChunk(state.entries, text);
+    if (!identical(next, state.entries)) {
+      state = state.copyWith(entries: next);
+    }
+  }
+
+  void _ensureStreamingAssistant() {
+    final next = _entriesEnsureStreamingAssistant(state.entries);
+    if (!identical(next, state.entries)) {
+      state = state.copyWith(entries: next);
+    }
+  }
+
+  void _updateStreamingAssistant(RemoteChatEntry Function(RemoteChatEntry) transform) {
+    final next = _entriesUpdateStreamingAssistant(state.entries, transform);
+    state = state.copyWith(entries: next, streaming: true);
+  }
+
+  void _upsertToolStep(
+    String id, {
+    required String name,
+    String? output,
+    required String status,
+    List<String> filePaths = const [],
+  }) {
+    final next = _entriesUpsertToolStep(
+      state.entries,
+      id,
+      name: name,
+      output: output,
+      status: status,
+      filePaths: filePaths,
+    );
+    state = state.copyWith(entries: next, streaming: true);
+  }
+
+  void _appendToolOutput(String id, String delta, {required String fallbackName}) {
+    final next = _entriesAppendToolOutput(state.entries, id, delta, fallbackName: fallbackName);
+    state = state.copyWith(entries: next, streaming: true);
+  }
+
   void _addApproval(RemoteApprovalRequest req) {
     if (state.pendingApprovals.any((a) => a.requestHandle == req.requestHandle)) return;
     state = state.copyWith(pendingApprovals: [...state.pendingApprovals, req]);
+    final conv = state.conversation;
+    if (conv != null) {
+      ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(conv, 'pending');
+    }
   }
 
   void _finishStreaming() {
     var completed = false;
+    final conv = state.conversation;
     if (state.entries.isNotEmpty && state.entries.last.streaming) {
-      final list = [...state.entries];
-      final last = list.last;
-      if (last.text.isEmpty && last.reasoning.isEmpty && last.tools.isEmpty) {
-        list.removeLast();
-      } else {
-        final paths = {...last.filePaths, ...extractRemoteFilePaths(last.text)}.toList();
-        list[list.length - 1] = last.copyWith(streaming: false, filePaths: paths);
-      }
+      final list = _entriesFinishStreaming(state.entries);
       _setStateAndCache(
         state.copyWith(entries: list, streaming: false, turnStartedAtMs: null, activeTurnId: null),
         persistToDisk: true,
@@ -2865,6 +4240,11 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       completed = true;
     }
     if (completed) {
+      if (conv != null) {
+        ref
+            .read(remoteAgentCatalogProvider.notifier)
+            .updateConversationStatus(conv, 'idle', updatedAtMs: DateTime.now().millisecondsSinceEpoch);
+      }
       // Refresh live 5-hour & weekly quotas right after each completed turn.
       unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
     }

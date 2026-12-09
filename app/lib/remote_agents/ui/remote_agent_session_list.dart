@@ -167,7 +167,6 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
                       label: filterLabel(f),
                       selected: f == filter,
                       onSelected: () {
-                        Feel.tick();
                         ref.read(remoteDrawerFilterProvider.notifier).set(f);
                       },
                     ),
@@ -406,7 +405,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
                           leading: Icon(conv.pinned ? AppIcons.pinActive : AppIcons.pin),
                           title: Text(conv.pinned ? '取消置顶' : '置顶'),
                           onTap: () async {
-                            Feel.tick();
                             Navigator.of(sheetCtx).pop();
                             try {
                               await ref.read(remoteAgentCatalogProvider.notifier).togglePinConversation(conv);
@@ -421,7 +419,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
                         leading: const Icon(AppIcons.rename),
                         title: const Text('重命名'),
                         onTap: () {
-                          Feel.tick();
                           Navigator.of(sheetCtx).pop();
                           unawaited(_promptRename(context, ref, conv));
                         },
@@ -453,7 +450,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
                             ? const Text('仅在手机端隐藏，可在右上角菜单恢复')
                             : null,
                         onTap: () {
-                          Feel.tick();
                           Navigator.of(sheetCtx).pop();
                           unawaited(_confirmDeleteOrHide(context, ref, conv));
                         },
@@ -535,7 +531,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
                           message: '点击下方按钮重新连接并刷新对话列表',
                           actionLabel: '重新连接',
                           onAction: () {
-                            Feel.tick();
                             unawaited(reconnectRemoteHost(ref));
                           },
                         ),
@@ -558,7 +553,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
                         message: filter != RemoteDrawerFilter.all ? null : '点击右上角「新对话」或直接发送消息开始',
                         actionLabel: filter != RemoteDrawerFilter.all ? '查看全部对话' : '新建对话',
                         onAction: () {
-                          Feel.tick();
                           if (filter != RemoteDrawerFilter.all) {
                             ref.read(remoteDrawerFilterProvider.notifier).set(RemoteDrawerFilter.all);
                           } else {
@@ -570,7 +564,6 @@ class RemoteAgentSessionList extends ConsumerWidget {
                         const SizedBox(height: 6),
                         TextButton(
                           onPressed: () {
-                            Feel.tick();
                             ref.read(remoteAgentCatalogProvider.notifier).unhideAllAgyConversations();
                           },
                           child: Text('恢复 $hiddenCount 条已隐藏对话'),
@@ -709,6 +702,7 @@ class RemoteAgentSessionList extends ConsumerWidget {
       ),
     );
     if (confirmed != true) return;
+    Feel.thud();
     try {
       await ref.read(remoteAgentCatalogProvider.notifier).deleteOrHideConversation(conv);
     } catch (e) {
