@@ -974,6 +974,65 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect(s.streaming, isFalse);
       expect(s.error, contains('超时'));
     });
+
+    test('Antigravity loads models directly via dsh/sessionModels without blocking on session/load', () async {
+      var sessionLoadCalls = 0;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'agent.acp.stream.open') return {'opened': true};
+        if (method == 'agent.acp.stream.close') return {'closed': true};
+        if (method == 'agent.acp.call') {
+          final env = params! as Map<String, Object?>;
+          final inner = env['method'] as String;
+          if (inner == 'session/load') {
+            sessionLoadCalls++;
+            throw const RemoteRpcException('CURSOR_SESSION_OWNED', 'Another Remote connection owns this session.');
+          }
+          if (inner == 'dsh/sessionHistory') {
+            return {'events': <Object>[], 'running': false, 'hasMore': false};
+          }
+          if (inner == 'dsh/sessionModels') {
+            return {
+              'routable': true,
+              'current': {'provider': 'antigravity', 'model': 'gemini-4-carbon'},
+              'groups': [
+                {
+                  'id': 'antigravity',
+                  'models': [
+                    {'id': 'gemini-4-carbon', 'name': 'Gemini 4 Carbon'},
+                    {'id': 'claude-opus-5', 'name': 'Claude Opus 5'},
+                  ],
+                },
+              ],
+            };
+          }
+          if (inner == 'dsh/sessionModes') {
+            return {'currentModeId': 'agent', 'availableModes': <Object>[]};
+          }
+        }
+        return <String, Object?>{};
+      });
+
+      final container = makeContainer(rpc);
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      await chat.openConversation(
+        const RemoteAgentConversation(
+          id: 'agy-direct-models',
+          kind: RemoteAgentKind.antigravity,
+          backendId: 'antigravity',
+          title: 'Direct Models Test',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      final s = container.read(remoteAgentChatProvider);
+      expect(sessionLoadCalls, 0);
+      expect(s.models.map((m) => m.id).toList(), ['gemini-4-carbon', 'claude-opus-5']);
+      expect(s.selectedModel?.modelId, 'gemini-4-carbon');
+      expect(s.modelsError, isNull);
+    });
   });
 
   group('normalizeRemoteFilePath & uploadRemoteWorkspaceFile', () {

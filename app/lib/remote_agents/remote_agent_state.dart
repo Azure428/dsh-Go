@@ -833,6 +833,7 @@ class RemoteAgentChatState {
     this.models = const [],
     this.selectedModel,
     this.loadingModels = false,
+    this.modelsError,
     this.modes = const [],
     this.currentModeId,
     this.permissionPreset,
@@ -857,6 +858,7 @@ class RemoteAgentChatState {
   final List<RemoteModelOption> models;
   final RemoteModelSelection? selectedModel;
   final bool loadingModels;
+  final String? modelsError;
   final List<RemoteModeOption> modes;
   final String? currentModeId;
   final String? permissionPreset;
@@ -888,6 +890,7 @@ class RemoteAgentChatState {
     List<RemoteModelOption>? models,
     Object? selectedModel = _sentinel,
     bool? loadingModels,
+    Object? modelsError = _sentinel,
     List<RemoteModeOption>? modes,
     Object? currentModeId = _sentinel,
     Object? permissionPreset = _sentinel,
@@ -910,6 +913,7 @@ class RemoteAgentChatState {
       models: models ?? this.models,
       selectedModel: identical(selectedModel, _sentinel) ? this.selectedModel : selectedModel as RemoteModelSelection?,
       loadingModels: loadingModels ?? this.loadingModels,
+      modelsError: identical(modelsError, _sentinel) ? this.modelsError : modelsError as String?,
       modes: modes ?? this.modes,
       currentModeId: identical(currentModeId, _sentinel) ? this.currentModeId : currentModeId as String?,
       permissionPreset: identical(permissionPreset, _sentinel) ? this.permissionPreset : permissionPreset as String?,
@@ -1028,8 +1032,16 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
     if (backend == RemoteAgentKind.antigravity) {
       final agyBackend = ref.read(remoteAgentAgyBackendProvider);
-      if ((_cachedAgyModelsByBackend[agyBackend] ?? const []).isNotEmpty && state.models.isEmpty) {
-        final cached = _cachedAgyModelsByBackend[agyBackend]!;
+      var cached = _cachedAgyModelsByBackend[agyBackend] ?? const <RemoteModelOption>[];
+      if (cached.isEmpty) {
+        final disk = await RemoteAgentDiskCache.readModels(_modelsCacheKey(RemoteAgentKind.antigravity, agyBackend));
+        if (!ref.mounted || seq != _openSeq || state.conversation != null) return;
+        if (disk.isNotEmpty) {
+          _cachedAgyModelsByBackend[agyBackend] = disk;
+          cached = disk;
+        }
+      }
+      if (cached.isNotEmpty && state.models.isEmpty) {
         state = state.copyWith(
           models: cached,
           selectedModel: state.selectedModel ??
@@ -1038,35 +1050,48 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
                 modelName: cached.first.name,
                 reasoningEffort: cached.first.defaultEffort,
               ),
+          modelsError: null,
         );
       }
       // `dsh/sessionModels` reads the global AGY model list; pass any existing session ID
       // from the catalog (or a placeholder ID) to populate the New Chat model picker.
       final catalog = ref.read(remoteAgentCatalogProvider);
       final probeSessionId = catalog.conversations.isNotEmpty ? catalog.conversations.first.id : 'new-chat';
-      state = state.copyWith(loadingModels: true);
+      state = state.copyWith(loadingModels: state.models.isEmpty, modelsError: null);
       try {
-        final res = await AgyAcpAdapter(rpc, backend: agyBackend).loadSessionModels(probeSessionId);
+        final adapter = AgyAcpAdapter(rpc, backend: agyBackend);
+        var res = await adapter.loadSessionModels(probeSessionId);
+        if (res.models.isEmpty && probeSessionId != 'new-chat') {
+          res = await adapter.loadSessionModels('new-chat').catchError((Object _) => res);
+        }
         if (!ref.mounted || seq != _openSeq || state.conversation != null) return;
         if (res.models.isNotEmpty) {
           _cachedAgyModelsByBackend[agyBackend] = res.models;
+          unawaited(
+            RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, agyBackend), res.models),
+          );
         }
+        final effectiveModels = res.models.isNotEmpty ? res.models : state.models;
         final fallbackSel = res.current ??
-            (res.models.isNotEmpty
+            (effectiveModels.isNotEmpty
                 ? RemoteModelSelection(
-                    modelId: res.models.first.id,
-                    modelName: res.models.first.name,
-                    reasoningEffort: res.models.first.defaultEffort,
+                    modelId: effectiveModels.first.id,
+                    modelName: effectiveModels.first.name,
+                    reasoningEffort: effectiveModels.first.defaultEffort,
                   )
                 : null);
         state = state.copyWith(
-          models: res.models.isNotEmpty ? res.models : state.models,
+          models: effectiveModels,
           selectedModel: state.selectedModel ?? fallbackSel,
           loadingModels: false,
+          modelsError: null,
         );
-      } catch (_) {
+      } catch (e) {
         if (!ref.mounted || seq != _openSeq) return;
-        state = state.copyWith(loadingModels: false);
+        state = state.copyWith(
+          loadingModels: false,
+          modelsError: state.models.isEmpty ? _friendlyError(e) : null,
+        );
       }
     }
   }
@@ -1495,10 +1520,8 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       if (conv.kind == RemoteAgentKind.codex) {
         await _loadCodexModels(CodexRemoteAdapter(rpc), seq);
       } else if (conv.kind == RemoteAgentKind.antigravity) {
-        if (state.models.isEmpty) {
-          final adapter = AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv));
-          await _loadAgyModelsAndModes(adapter, conv.id, seq);
-        }
+        final adapter = AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv));
+        await _loadAgyModelsAndModes(adapter, conv.id, seq);
       }
     } catch (_) {}
   }
@@ -1531,7 +1554,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       }
       return;
     }
-    state = state.copyWith(loadingModels: state.models.isEmpty);
+    state = state.copyWith(loadingModels: state.models.isEmpty, modelsError: null);
     try {
       final models = await adapter.listModels();
       if (!ref.mounted || seq != _openSeq) return;
@@ -1542,10 +1565,20 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         state.selectedModel?.reasoningEffort,
         models,
       );
-      _setStateAndCache(state.copyWith(models: models, selectedModel: sel, loadingModels: false));
-    } catch (_) {
+      _setStateAndCache(
+        state.copyWith(
+          models: models.isNotEmpty ? models : state.models,
+          selectedModel: sel,
+          loadingModels: false,
+          modelsError: null,
+        ),
+      );
+    } catch (e) {
       if (!ref.mounted || seq != _openSeq) return;
-      state = state.copyWith(loadingModels: false);
+      state = state.copyWith(
+        loadingModels: false,
+        modelsError: state.models.isEmpty ? _friendlyError(e) : null,
+      );
     }
   }
 
@@ -1557,12 +1590,60 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   Future<void> _loadAgyModelsAndModes(AgyAcpAdapter adapter, String sessionId, int seq) async {
-    state = state.copyWith(loadingModels: true);
-    try {
-      await _ensureAcpLoaded(adapter, sessionId);
+    // 1. Instant SWR hydration from RAM or disk so model switching is never empty during reconnects.
+    var hydrated = _cachedAgyModelsByBackend[adapter.backend] ?? const <RemoteModelOption>[];
+    if (hydrated.isEmpty) {
+      final disk = await RemoteAgentDiskCache.readModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend));
       if (!ref.mounted || seq != _openSeq) return;
+      if (disk.isNotEmpty) {
+        _cachedAgyModelsByBackend[adapter.backend] = disk;
+        hydrated = disk;
+      }
+    }
+    if (hydrated.isNotEmpty && state.models.isEmpty) {
+      state = state.copyWith(models: hydrated, modelsError: null);
+    }
+    state = state.copyWith(loadingModels: state.models.isEmpty, modelsError: null);
+
+    // 2. Query `dsh/sessionModels` DIRECTLY without gating on `session/load`:
+    //    `AntigravityAcpClient` serves `dsh/sessionModels` immediately without spawning a worker,
+    //    whereas calling `session/load` first fails when a prompt is in progress, after a host
+    //    reconnect (`CURSOR_SESSION_OWNED`), or when the session has no trusted workspace.
+    //    Only fall back to `_ensureAcpLoaded` if the backend explicitly replies `ACP_SESSION_NOT_LOADED`.
+    Object? modelsFailure;
+    Future<AgyModelCatalog> fetchModels() async {
+      try {
+        final direct = await adapter.loadSessionModels(sessionId);
+        if (direct.models.isNotEmpty) return direct;
+        // Fallback probe with placeholder ID in case session-scoped lookup was empty.
+        final probe = await adapter.loadSessionModels('new-chat').catchError((Object _) => direct);
+        return probe.models.isNotEmpty ? probe : direct;
+      } on RemoteRpcException catch (e) {
+        if (e.code == 'ACP_SESSION_NOT_LOADED') {
+          try {
+            await _ensureAcpLoaded(adapter, sessionId);
+            return await adapter.loadSessionModels(sessionId);
+          } catch (retryErr) {
+            modelsFailure = retryErr;
+            return const AgyModelCatalog();
+          }
+        }
+        // Fallback probe if session-scoped call failed (e.g. session owned by old connection).
+        try {
+          final probe = await adapter.loadSessionModels('new-chat');
+          if (probe.models.isNotEmpty) return probe;
+        } catch (_) {}
+        modelsFailure = e;
+        return const AgyModelCatalog();
+      } catch (e) {
+        modelsFailure = e;
+        return const AgyModelCatalog();
+      }
+    }
+
+    try {
       final results = await Future.wait<Object?>([
-        adapter.loadSessionModels(sessionId).catchError((Object _) => const AgyModelCatalog()),
+        fetchModels(),
         adapter
             .loadSessionModes(sessionId)
             .catchError((Object _) => (currentModeId: null, availableModes: const <RemoteModeOption>[])),
@@ -1572,20 +1653,27 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       final modes = results[1] as ({String? currentModeId, List<RemoteModeOption> availableModes});
       if (catalog.models.isNotEmpty) {
         _cachedAgyModelsByBackend[adapter.backend] = catalog.models;
-        unawaited(RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), catalog.models));
+        unawaited(
+          RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), catalog.models),
+        );
       }
+      final effectiveModels = catalog.models.isNotEmpty ? catalog.models : state.models;
       _setStateAndCache(
         state.copyWith(
-          models: catalog.models,
+          models: effectiveModels,
           selectedModel: catalog.current ?? state.selectedModel,
           modes: modes.availableModes.isNotEmpty ? modes.availableModes : state.modes,
           currentModeId: modes.currentModeId ?? state.currentModeId,
           loadingModels: false,
+          modelsError: effectiveModels.isEmpty && modelsFailure != null ? _friendlyError(modelsFailure!) : null,
         ),
       );
-    } catch (_) {
+    } catch (e) {
       if (!ref.mounted || seq != _openSeq) return;
-      state = state.copyWith(loadingModels: false);
+      state = state.copyWith(
+        loadingModels: false,
+        modelsError: state.models.isEmpty ? _friendlyError(e) : null,
+      );
     }
   }
 

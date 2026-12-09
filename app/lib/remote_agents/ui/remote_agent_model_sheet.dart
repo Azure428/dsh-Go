@@ -145,15 +145,20 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
-                      chat.conversation == null
-                          ? '请先打开或新建一个对话后再切换模型'
-                          : '当前后端暂未返回可切换的模型列表（将使用主机默认设置）',
+                      chat.modelsError != null && chat.modelsError!.isNotEmpty
+                          ? '模型列表加载失败：${chat.modelsError}'
+                          : (chat.conversation == null
+                                ? '当前后端暂未返回可选模型列表，请点击重试或检查主机连接'
+                                : '当前后端暂未返回可切换的模型列表（将使用主机默认设置）'),
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 13.5, color: scheme.onSurfaceVariant),
                     ),
                     const SizedBox(height: 12),
                     FilledButton.tonal(
-                      onPressed: () => ref.read(remoteAgentChatProvider.notifier).refreshModelsAndModes(),
+                      onPressed: () {
+                        Feel.tick();
+                        unawaited(ref.read(remoteAgentChatProvider.notifier).refreshModelsAndModes());
+                      },
                       child: const Text('重试加载'),
                     ),
                   ],

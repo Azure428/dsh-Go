@@ -449,7 +449,6 @@ class RemoteActivityStripSlot extends StatelessWidget {
               child: GlassSurface(
                 tier: GlassTier.chrome,
                 stadium: true,
-                grouped: true,
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 36),
                   child: Padding(

@@ -1018,75 +1018,81 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
       }
 
       // Conversation message stream (or initial top 48dp 16dp QuietArc load header).
-      final list = Stack(
-        children: [
-          Listener(
-            onPointerDown: (_) => _fingers++,
-            onPointerUp: (_) {
-              if (_fingers > 0) _fingers--;
-            },
-            onPointerCancel: (_) {
-              if (_fingers > 0) _fingers--;
-            },
-            child: NotificationListener<ScrollNotification>(
-              onNotification: _onScrollNotification,
-              child: CustomScrollView(
-                controller: _scrollController,
-                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
-                slivers: [
-                  SliverToBoxAdapter(child: SizedBox(height: headerHeight + AppSpace.sm)),
-                  SliverToBoxAdapter(
-                    child: RemoteHistoryHeader(
-                      loading: chat.loadingOlder || showInitialHistoryHeader,
-                      hasMore: chat.hasMoreHistory,
+      // LayoutBuilder MUST wrap Stack (never return Positioned from inside LayoutBuilder
+      // as a Stack child, which violates ParentDataWidget and renders a gray ErrorWidget
+      // box in release builds).
+      final list = LayoutBuilder(
+        builder: (context, constraints) => Stack(
+          children: [
+            Listener(
+              onPointerDown: (_) => _fingers++,
+              onPointerUp: (_) {
+                if (_fingers > 0) _fingers--;
+              },
+              onPointerCancel: (_) {
+                if (_fingers > 0) _fingers--;
+              },
+              child: NotificationListener<ScrollNotification>(
+                onNotification: _onScrollNotification,
+                child: CustomScrollView(
+                  controller: _scrollController,
+                  keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                  slivers: [
+                    SliverToBoxAdapter(child: SizedBox(height: headerHeight + AppSpace.sm)),
+                    SliverToBoxAdapter(
+                      child: RemoteHistoryHeader(
+                        loading: chat.loadingOlder || showInitialHistoryHeader,
+                        hasMore: chat.hasMoreHistory,
+                      ),
                     ),
-                  ),
-                  SliverList(
-                    delegate: SliverChildBuilderDelegate(
-                      (context, index) {
-                        final entry = chat.entries[index];
-                        final prevRole = index > 0 ? chat.entries[index - 1].role : null;
-                        final topGap = index == 0
-                            ? 0.0
-                            : (prevRole != entry.role ? shapes.turnGap : shapes.inTurnGap);
-                        final isLastAssistant = index == lastAssistantIdx;
-                        return Center(
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: AppSpace.readingWidth),
-                            child: Container(
-                              width: double.infinity,
-                              padding: EdgeInsets.fromLTRB(shapes.gutter, topGap, shapes.gutter, 0),
-                              child: _UnifiedChatEntry(
-                                entry: entry,
-                                isLastAssistant: isLastAssistant,
-                                canBranch: connected && chat.conversation != null && !chat.streaming,
-                                branching: _branchingEntryId == entry.id,
-                                regenerating: isLastAssistant && _regenerating,
-                                onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
-                                onExpandDetail: (toolId, detailId) => unawaited(
-                                  ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
+                    SliverList(
+                      delegate: SliverChildBuilderDelegate(
+                        (context, index) {
+                          final entry = chat.entries[index];
+                          final prevRole = index > 0 ? chat.entries[index - 1].role : null;
+                          final topGap = index == 0
+                              ? 0.0
+                              : (prevRole != entry.role ? shapes.turnGap : shapes.inTurnGap);
+                          final isLastAssistant = index == lastAssistantIdx;
+                          return Center(
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: AppSpace.readingWidth),
+                              child: Container(
+                                width: double.infinity,
+                                padding: EdgeInsets.fromLTRB(shapes.gutter, topGap, shapes.gutter, 0),
+                                child: _UnifiedChatEntry(
+                                  entry: entry,
+                                  isLastAssistant: isLastAssistant,
+                                  canBranch: connected && chat.conversation != null && !chat.streaming,
+                                  branching: _branchingEntryId == entry.id,
+                                  regenerating: isLastAssistant && _regenerating,
+                                  onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
+                                  onExpandDetail: (toolId, detailId) => unawaited(
+                                    ref
+                                        .read(remoteAgentChatProvider.notifier)
+                                        .expandToolDetail(entry.id, toolId, detailId),
+                                  ),
+                                  onMore: () =>
+                                      unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
+                                  onQuoteSelection: _quoteMessage,
+                                  onBranch: () => unawaited(_branchFromEntry(entry)),
+                                  onRegenerate: isLastAssistant && connected && !chat.streaming
+                                      ? () => unawaited(_regenerateLast())
+                                      : null,
                                 ),
-                                onMore: () => unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
-                                onQuoteSelection: _quoteMessage,
-                                onBranch: () => unawaited(_branchFromEntry(entry)),
-                                onRegenerate: isLastAssistant && connected && !chat.streaming
-                                    ? () => unawaited(_regenerateLast())
-                                    : null,
                               ),
                             ),
-                          ),
-                        );
-                      },
-                      childCount: chat.entries.length,
+                          );
+                        },
+                        childCount: chat.entries.length,
+                      ),
                     ),
-                  ),
-                  const SliverToBoxAdapter(child: SizedBox(height: _RemoteChatLayout.overlap + AppSpace.sm + 8)),
-                ],
+                    const SliverToBoxAdapter(child: SizedBox(height: _RemoteChatLayout.overlap + AppSpace.sm + 8)),
+                  ],
+                ),
               ),
             ),
-          ),
-          LayoutBuilder(
-            builder: (context, constraints) => Positioned(
+            Positioned(
               right: math.max(0.0, (constraints.maxWidth - AppSpace.readingWidth) / 2) + AppSpace.floatInset,
               bottom: _RemoteChatLayout.overlap + 12,
               child: RemoteJumpToBottom(
@@ -1096,8 +1102,8 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> w
                 onTap: _jumpToBottom,
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       );
 
       final scaled = chatTextScale == 1.0
