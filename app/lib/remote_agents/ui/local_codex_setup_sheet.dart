@@ -77,6 +77,8 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
     }
   }
 
+  static const _kChatGptSecurityUrl = 'https://chatgpt.com/#settings/Security';
+
   Future<void> _openDeviceUrl(String url, String? code) async {
     if (code != null && code.isNotEmpty) {
       await Clipboard.setData(ClipboardData(text: code));
@@ -87,6 +89,20 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
     }
     if (mounted && code != null && code.isNotEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('已复制设备码 $code 并打开登录页')));
+    }
+  }
+
+  Future<void> _openSecuritySettings() async {
+    await Clipboard.setData(const ClipboardData(text: _kChatGptSecurityUrl));
+    final uri = Uri.parse(_kChatGptSecurityUrl);
+    final ok = await launchUrl(uri, mode: LaunchMode.inAppBrowserView);
+    if (!ok) {
+      await launchUrl(uri, mode: LaunchMode.externalApplication);
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已复制安全设置链接；请勿用 ChatGPT App 打开，在浏览器「设置 → 安全」开启 Codex 设备码登录')),
+      );
     }
   }
 
@@ -239,8 +255,22 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
               ),
               const SizedBox(height: 6),
               Text(
-                '点下方按钮打开浏览器；如提示“会话已结束”，先点“登录”完成 ChatGPT 账号登录，再粘贴上方设备码即可。',
-                style: TextStyle(fontSize: 11.5, color: dsh.textTertiary, height: 1.4),
+                '1. 点下方按钮打开浏览器并粘贴设备码（如提示“会话已结束”，先点“登录”）。\n'
+                '2. 若提示“请启用设备代码登录”且「继续」按钮为灰色，需先在网页版 ChatGPT（非手机 App）开启该开关，再取消并重新获取设备码。',
+                style: TextStyle(fontSize: 11.5, color: dsh.textTertiary, height: 1.45),
+              ),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => unawaited(_openSecuritySettings()),
+                  icon: const Icon(Icons.security_rounded, size: 15),
+                  label: const Text('打开网页版 ChatGPT 安全设置', style: TextStyle(fontSize: 12)),
+                ),
               ),
             ] else
               const Padding(
@@ -294,6 +324,40 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                 onPressed: () => setState(() => _showApiKeyForm = true),
                 icon: const Icon(Icons.key_rounded, size: 17),
                 label: const Text('使用 OpenAI / 自定义 API Key'),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: colors.surfaceContainerHighest.withValues(alpha: 0.45),
+                  borderRadius: AppShape.radiusSm,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '首次使用 ChatGPT 设备码登录提示',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: colors.onSurface),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '• 需保持手机 VPN/代理开启（连接 auth.openai.com）。\n'
+                      '• 需先在网页版浏览器（注意：ChatGPT 手机 App 内看不到此开关）进入 chatgpt.com → 设置 → 安全，开启「为 Codex 启用设备代码登录」；如自动跳回 App，请在浏览器切“电脑版网页”或在电脑浏览器开启一次即可。',
+                      style: TextStyle(fontSize: 11.5, color: colors.onSurfaceVariant, height: 1.45),
+                    ),
+                    const SizedBox(height: 4),
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: () => unawaited(_openSecuritySettings()),
+                      icon: const Icon(Icons.open_in_browser_rounded, size: 15),
+                      label: const Text('打开网页安全设置并复制链接', style: TextStyle(fontSize: 12)),
+                    ),
+                  ],
+                ),
               ),
             ] else ...[
               TextField(
