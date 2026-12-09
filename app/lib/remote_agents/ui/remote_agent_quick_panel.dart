@@ -8,14 +8,20 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../l10n/l10n.dart';
 import '../../remote/link_status.dart' show HostLinkPhase;
 import '../../state/connection_state.dart';
+import '../../state/hosts_state.dart' show activeHostProvider;
 import '../../state/quick_panel_state.dart';
 import '../../ui/common/app_dialog.dart';
+import '../../ui/common/empty_view.dart';
+import '../../ui/common/fluid_bits.dart';
 import '../../ui/common/segmented_pill.dart';
 import '../../ui/common/status_dot.dart';
 import '../../ui/files/file_glyph.dart';
+import '../../ui/remote/host_status.dart' show watchHostStatus;
+import '../../ui/remote/network_details_sheet.dart' show showRemoteNetworkDetails;
 import '../../ui/shell/drawer/drawer_destination.dart';
 import '../../ui/shell/quick_panel.dart' show DrawerDestinationLook;
 import '../../ui/theme/app_icons.dart';
@@ -89,6 +95,7 @@ class _RemoteAgentQuickPanelState extends ConsumerState<RemoteAgentQuickPanel> {
                       color: connected ? colors.onSurfaceVariant : colors.error,
                     ),
                     onPressed: () {
+                      Feel.tick();
                       unawaited(reconnectRemoteHost(ref));
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(content: Text(connected ? '正在刷新主机数据与额度…' : '正在重新连接主机…')),
@@ -154,6 +161,8 @@ class _RemoteInfoPane extends ConsumerWidget {
     final connected = ref.watch(remoteAgentRpcProvider) != null;
     final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final localCodex = isLocalCodex ? ref.watch(localCodexProvider) : null;
+    final host = ref.watch(activeHostProvider);
+    final hostStatusView = isLocalCodex ? null : watchHostStatus(ref, host, showRelayPath: true);
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
     final hostLabel = isLocalCodex ? '本机 PRoot Codex' : (ref.watch(activeConnectionProvider).value?.label ?? '远程主机');
 
@@ -180,6 +189,15 @@ class _RemoteInfoPane extends ConsumerWidget {
     final modeName = chat.currentMode?.name;
 
     final (StatusTone hostTone, String hostStateText) = () {
+      if (isLocalCodex) {
+        if (localCodex?.running == true) return (StatusTone.ok, '${localCodex?.version ?? 'Codex'} · 运行中');
+        if (localCodex?.starting == true) return (StatusTone.busy, '正在启动与握手…');
+        if (localCodex?.installed == true) return (StatusTone.idle, '${localCodex?.version ?? 'Codex'} · 未启动');
+        return (StatusTone.idle, '尚未安装本机二进制');
+      }
+      if (hostStatusView != null) {
+        return (hostStatusView.tone, hostStatusView.label);
+      }
       if (connected) return (StatusTone.ok, '已连接');
       return switch (linkStatus.phase) {
         HostLinkPhase.connecting || HostLinkPhase.reconnecting => (StatusTone.busy, '正在重连…'),
@@ -275,63 +293,78 @@ class _RemoteInfoPane extends ConsumerWidget {
         ),
         const SizedBox(height: 14),
 
-        // 2. Host connection / Local Codex runtime card
+        // 2. Host connection / Local Codex runtime card (tappable for network path / VPN diagnostics)
         Material(
           color: cardFill,
           shape: AppShape.card,
           clipBehavior: Clip.antiAlias,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-            child: Row(
-              children: [
-                StatusDot(tone: hostTone, size: 8),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        hostLabel,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
-                      ),
-                      Text(
-                        isLocalCodex
-                            ? (localCodex?.installed == true
-                                  ? '${localCodex?.version ?? 'Codex'} · ${connected ? '运行中' : '未启动'}'
-                                  : '尚未安装本机二进制')
-                            : hostStateText,
-                        style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
-                      ),
-                    ],
-                  ),
-                ),
-                if (isLocalCodex)
-                  TextButton(
-                    onPressed: () => unawaited(showLocalCodexSetupSheet(context, ref)),
-                    child: const Text('管理'),
-                  )
-                else ...[
-                  TextButton(
-                    onPressed: () => unawaited(reconnectRemoteHost(ref, forceReconnect: !connected)),
-                    child: Text(connected ? '刷新' : '重连'),
-                  ),
-                  if (connected)
-                    IconButton(
-                      tooltip: '强制重新握手连接',
-                      visualDensity: VisualDensity.compact,
-                      iconSize: 18,
-                      onPressed: () {
-                        unawaited(reconnectRemoteHost(ref, forceReconnect: true));
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('正在重新建立远程主机连接…')),
-                        );
-                      },
-                      icon: Icon(Icons.bolt_rounded, color: dsh.textTertiary),
+          child: InkWell(
+            onTap: () {
+              Feel.tick();
+              if (isLocalCodex) {
+                unawaited(showLocalCodexSetupSheet(context, ref));
+              } else {
+                unawaited(showRemoteNetworkDetails(context, host));
+              }
+            },
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+              child: Row(
+                children: [
+                  StatusDot(tone: hostTone, size: 8),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          hostLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                        ),
+                        Text(
+                          isLocalCodex ? hostStateText : '$hostStateText · 点此查看通道/VPN延迟',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
+                        ),
+                      ],
                     ),
+                  ),
+                  if (isLocalCodex)
+                    TextButton(
+                      onPressed: () {
+                        Feel.tick();
+                        unawaited(showLocalCodexSetupSheet(context, ref));
+                      },
+                      child: const Text('管理'),
+                    )
+                  else ...[
+                    TextButton(
+                      onPressed: () {
+                        Feel.tick();
+                        unawaited(reconnectRemoteHost(ref, forceReconnect: !connected));
+                      },
+                      child: Text(connected ? '刷新' : '重连'),
+                    ),
+                    if (connected)
+                      IconButton(
+                        tooltip: '强制重新握手连接',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 18,
+                        onPressed: () {
+                          Feel.press();
+                          unawaited(reconnectRemoteHost(ref, forceReconnect: true));
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('正在重新建立远程主机连接…')),
+                          );
+                        },
+                        icon: Icon(Icons.bolt_rounded, color: dsh.textTertiary),
+                      ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),
@@ -599,21 +632,12 @@ class _RemoteFilesPaneState extends ConsumerState<_RemoteFilesPane> {
     final dsh = DshColors.of(context);
 
     if (conv == null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.folder_open_rounded, size: 28, color: dsh.textTertiary),
-              const SizedBox(height: 10),
-              Text(
-                '打开或发起对话后，可在此直接浏览工作区文件与对话提及的文件',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 13, color: dsh.textTertiary, height: 1.45),
-              ),
-            ],
-          ),
+      return const Center(
+        child: EmptyView(
+          compact: true,
+          icon: AppIcons.folderOpen,
+          title: '工作区文件',
+          message: '打开或发起对话后，可在此直接浏览工作区文件与对话提及的文件',
         ),
       );
     }
@@ -694,9 +718,9 @@ class _RemoteFilesPaneState extends ConsumerState<_RemoteFilesPane> {
           ],
         ),
         if (_loading)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 24),
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: QuietArc(size: 16, color: colors.primary)),
           )
         else if (_error != null)
           Padding(

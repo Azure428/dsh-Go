@@ -11,7 +11,10 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../feel/feel.dart';
 import '../../ui/common/app_sheet.dart';
+import '../../ui/common/fluid_bits.dart';
+import '../../ui/common/sheet_title_bar.dart';
 import '../../ui/common/status_dot.dart';
 import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
@@ -106,6 +109,60 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
     }
   }
 
+  Future<void> _showDiagnosticsSheet() async {
+    Feel.tick();
+    final logs = await ref.read(localCodexProvider.notifier).fetchDiagnostics();
+    if (!mounted) return;
+    final text = logs.isEmpty ? '暂无运行日志（本机 Codex 尚未输出 stderr 或事件）' : logs.join('\n');
+    await showAppSheet<void>(
+      context,
+      glass: true,
+      isScrollControlled: true,
+      builder: (sheetCtx) => SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.72),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SheetTitleBar(
+                '本机 Codex 诊断日志',
+                actions: [
+                  IconButton(
+                    tooltip: '复制全部日志',
+                    icon: const Icon(AppIcons.copy, size: 19),
+                    onPressed: () {
+                      unawaited(Clipboard.setData(ClipboardData(text: text)));
+                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制诊断日志')));
+                    },
+                  ),
+                ],
+              ),
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: ShapeDecoration(
+                      color: DshColors.of(sheetCtx).codeWellBg,
+                      shape: AppShape.card,
+                    ),
+                    child: SelectableText(
+                      text,
+                      style: AppType.monoSmall(color: DshColors.of(sheetCtx).codeWellFg),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final status = ref.watch(localCodexProvider);
@@ -143,7 +200,7 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                     ),
                     Text(
                       status.installed
-                          ? '已安装 ${status.version ?? ''} · ${status.running ? '运行中' : '未启动'}'
+                          ? '已安装 ${status.version ?? ''} · ${status.running ? '运行中' : (status.starting ? '启动中…' : '未启动')}'
                           : '运行于 DSH-Go 内置 Ubuntu 24.04 容器，按需下载不占 APK 体积',
                       style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
                     ),
@@ -153,7 +210,7 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
               StatusDot(
                 tone: status.running
                     ? StatusTone.ok
-                    : (status.installing || status.loggingIn ? StatusTone.busy : StatusTone.idle),
+                    : (status.starting || status.installing || status.loggingIn ? StatusTone.busy : StatusTone.idle),
                 size: 8,
               ),
             ],
@@ -273,13 +330,13 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
                 ),
               ),
             ] else
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 8),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
                 child: Row(
                   children: [
-                    SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-                    SizedBox(width: 8),
-                    Text('正在向 OpenAI 请求设备验证码…', style: TextStyle(fontSize: 12.5)),
+                    QuietArc(size: 16, color: colors.primary),
+                    const SizedBox(width: 8),
+                    const Text('正在向 OpenAI 请求设备验证码…', style: TextStyle(fontSize: 12.5)),
                   ],
                 ),
               ),
@@ -398,27 +455,52 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
           ]
           // Stage 6: Installed & authenticated
           else ...[
+            if (status.starting && !status.running)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Row(
+                  children: [
+                    QuietArc(size: 16, color: colors.primary),
+                    const SizedBox(width: 8),
+                    Text(
+                      '正在启动 PRoot 本机 Codex 并完成握手…',
+                      style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
             Row(
               children: [
                 if (!status.running)
                   Expanded(
                     child: FilledButton.icon(
-                      onPressed: () => unawaited(ref.read(localCodexProvider.notifier).start()),
+                      onPressed: status.starting
+                          ? null
+                          : () {
+                              Feel.tick();
+                              unawaited(ref.read(localCodexProvider.notifier).start());
+                            },
                       icon: const Icon(Icons.play_arrow_rounded, size: 18),
-                      label: const Text('启动本机 Codex'),
+                      label: Text(status.starting ? '启动中…' : '启动本机 Codex'),
                     ),
                   )
                 else
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: () => unawaited(ref.read(localCodexProvider.notifier).stop()),
+                      onPressed: () {
+                        Feel.tick();
+                        unawaited(ref.read(localCodexProvider.notifier).stop());
+                      },
                       icon: const Icon(Icons.stop_rounded, size: 18),
                       label: const Text('停止运行'),
                     ),
                   ),
                 const SizedBox(width: 8),
                 OutlinedButton(
-                  onPressed: () => setState(() => _showApiKeyForm = true),
+                  onPressed: () {
+                    Feel.tick();
+                    setState(() => _showApiKeyForm = true);
+                  },
                   child: const Text('换 Key'),
                 ),
               ],
@@ -427,13 +509,24 @@ class _LocalCodexSetupCardState extends ConsumerState<LocalCodexSetupCard> {
             Row(
               children: [
                 TextButton.icon(
-                  onPressed: () => unawaited(ref.read(localCodexProvider.notifier).install()),
+                  onPressed: () {
+                    Feel.tick();
+                    unawaited(ref.read(localCodexProvider.notifier).install());
+                  },
                   icon: const Icon(Icons.system_update_alt_rounded, size: 16),
-                  label: const Text('检查更新', style: TextStyle(fontSize: 12.5)),
+                  label: const Text('更新', style: TextStyle(fontSize: 12.5)),
+                ),
+                TextButton.icon(
+                  onPressed: () => unawaited(_showDiagnosticsSheet()),
+                  icon: const Icon(Icons.article_outlined, size: 16),
+                  label: const Text('诊断日志', style: TextStyle(fontSize: 12.5)),
                 ),
                 const Spacer(),
                 TextButton.icon(
-                  onPressed: () => unawaited(ref.read(localCodexProvider.notifier).logout()),
+                  onPressed: () {
+                    Feel.tick();
+                    unawaited(ref.read(localCodexProvider.notifier).logout());
+                  },
                   icon: Icon(Icons.logout_rounded, size: 16, color: colors.error),
                   label: Text('退出登录', style: TextStyle(fontSize: 12.5, color: colors.error)),
                 ),

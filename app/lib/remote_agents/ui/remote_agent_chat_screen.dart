@@ -1,17 +1,29 @@
 // [custom:remote-agents]
-// Unified native DSH-Go chat screen for remote Codex and Antigravity sessions.
-// Directly reuses DSH Go's ChatHeader, Composer, AttachButton, ComposerTray,
-// UserBubble, ThinkingPill, StreamRowFrame/StreamThread, ToolGlyph, FileGlyph,
-// CodeBlock, and MarkdownBody so visual style and ergonomics match DSH 1:1.
+// Production-grade, 1:1 DSH-native aligned chat screen for remote Codex,
+// Antigravity (ACP), and on-device PRoot Codex sessions.
+//
+// Unified with native DSH across:
+// - CustomMultiChildLayout + BackdropVeil fade under composer + ChatTextScale
+// - Feel haptics & sound cues (StreamTexture, tool beats, send, settle/done/error, approval)
+// - Native top 48dp 16dp QuietArc history header + automatic scroll-near-top pagination
+// - Finger-respecting smart bottom-pinning + 44dp RemoteJumpToBottom with unread dot & approval pill
+// - Native TypingIndicator handoff, ThinkingPill, ToolRow, TurnProcess, MarkdownBody(reveal)
+// - Native ChatEmptyState, RemoteActivityStripSlot, PermissionPill/StripRiskChip, RemoteApprovalCard
+// - Lossless draft give-back on send failure & AppLifecycleState.resumed self-healing
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
+import '../../notify/chat_alerts.dart' show AlertKind;
 import '../../remote/link_status.dart' show HostLinkPhase;
+import '../../speech/read_aloud.dart' show readAloudProvider;
 import '../../state/attachments.dart'
     show
         DraftAttachment,
@@ -24,36 +36,64 @@ import '../../state/attachments.dart'
 import '../../state/composer_quote.dart' show composerQuoteProvider, withQuote;
 import '../../state/connection_state.dart';
 import '../../state/draft_store.dart' show ChatDraft, DraftStore, draftStoreProvider;
+import '../../state/settings_state.dart' show settingsProvider;
 import '../../ui/chat/chat_header.dart';
 import '../../ui/chat/composer.dart';
-import '../../ui/chat/render/code_block.dart';
-import '../../ui/chat/render/markdown_body.dart';
+import '../../ui/chat/empty_state.dart';
 import '../../ui/chat/widgets/attachments.dart' show AttachButton, AttachSource, ComposerTray;
-import '../../ui/chat/widgets/message_actions.dart' show MessageAction, ReplyActionRow, copyMessage, showMessageMenu;
-import '../../ui/chat/widgets/message_selection.dart' show MessageSelection;
+import '../../ui/chat/widgets/message_actions.dart'
+    show MessageAction, copyMessage, showMessageMenu, showSelectTextSheet;
 import '../../ui/chat/widgets/notice_row.dart' show ErrorBanner;
+import '../../ui/chat/widgets/permission_pill.dart';
 import '../../ui/chat/widgets/plus_panel.dart' show PlusPanelMetrics;
 import '../../ui/chat/widgets/quote_chip.dart' show ComposerTrayStack, QuoteChip;
-import '../../ui/chat/widgets/stream_row.dart';
-import '../../ui/chat/widgets/thinking_pill.dart';
 import '../../ui/chat/widgets/user_bubble.dart';
 import '../../ui/common/app_sheet.dart';
-import '../../ui/common/expand_reveal.dart';
 import '../../ui/common/fluid_bits.dart';
 import '../../ui/common/pressable.dart';
+import '../../ui/common/sheet_title_bar.dart';
 import '../../ui/common/smooth_size.dart';
 import '../../ui/common/status_dot.dart';
-import '../../ui/common/tool_glyph.dart';
-import '../../ui/files/file_glyph.dart';
+import '../../ui/speech/speech_ui.dart' show readAloudReply;
 import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
 import '../local_codex_bridge.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
 import 'local_codex_setup_sheet.dart';
+import 'remote_agent_chat_widgets.dart';
 import 'remote_agent_file_viewer.dart';
 import 'remote_agent_model_sheet.dart';
 import 'remote_agent_quota_sheet.dart';
+
+/// Matches native `ChatScreen._feelDoneAfter`: turns >= 10s play full done beat + chime;
+/// shorter watched turns land with quiet settle.
+const _kFeelDoneAfter = Duration(seconds: 10);
+
+String? _streamingAssistantText(RemoteAgentChatState s) {
+  final last = s.entries.lastOrNull;
+  if (last == null || last.role != RemoteMessageRole.assistant || !last.streaming) return null;
+  return last.text;
+}
+
+(int, int, int) _streamingToolBeats(RemoteAgentChatState s) {
+  final last = s.entries.lastOrNull;
+  if (last == null || last.role != RemoteMessageRole.assistant) return (0, 0, 0);
+  var started = 0;
+  var done = 0;
+  var failed = 0;
+  for (final t in last.tools) {
+    started++;
+    if (t.isFailed) {
+      failed++;
+    } else if (!t.isRunning) {
+      done++;
+    }
+  }
+  return (started, done, failed);
+}
+
+enum _RemoteSlot { body, veil, header, composer }
 
 class RemoteAgentChatScreen extends ConsumerStatefulWidget {
   const RemoteAgentChatScreen({
@@ -69,12 +109,18 @@ class RemoteAgentChatScreen extends ConsumerStatefulWidget {
   ConsumerState<RemoteAgentChatScreen> createState() => _RemoteAgentChatScreenState();
 }
 
-class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
+class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> with WidgetsBindingObserver {
   final _inputController = TextEditingController();
   final _focusNode = FocusNode();
   final _scrollController = ScrollController();
   final _scrolledUnder = ValueNotifier<double>(0);
   final _showJumpToBottom = ValueNotifier<bool>(false);
+  final _hasNew = ValueNotifier<bool>(false);
+  final _veilHeight = ValueNotifier<double>(0);
+
+  /// Native DSH streaming reply texture (words / paragraph / code haptic beats).
+  final _texture = StreamTexture();
+
   List<DraftAttachment> _drafts = const [];
   late final DraftStore _draftStore;
   String _activeDraftKey = 'codex:new';
@@ -83,19 +129,33 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   String? _branchingEntryId;
   bool _regenerating = false;
 
+  // Finger-respecting auto-follow state (mirrors native ChatList).
+  bool _pinned = true;
+  int _fingers = 0;
+  bool _followScheduled = false;
+  bool _userStopped = false;
+  int? _lastTurnStartMs;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _draftStore = ref.read(draftStoreProvider.notifier);
     _activeDraftKey = _computeCurrentDraftKey();
     _restoreDraftForKey(_activeDraftKey, notify: false);
     _inputController.addListener(_onInputChanged);
-    _scrollController.addListener(_onScroll);
     ref.listenManual(draftStoreProvider.select((s) => s.loaded), (_, loaded) {
       if (loaded && !_draftEdited && mounted) {
         _restoreDraftForKey(_activeDraftKey, notify: true);
       }
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(ref.read(remoteAgentChatProvider.notifier).resumeActiveConversation());
+    }
   }
 
   String _computeCurrentDraftKey() {
@@ -134,54 +194,132 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
 
   void _switchDraftKeyIfNeeded(String nextKey) {
     if (nextKey == _activeDraftKey) return;
+    ref.read(readAloudProvider.notifier).stop();
     _persistCurrentDraft();
     _activeDraftKey = nextKey;
     _draftEdited = false;
+    _texture.reset();
     _restoreDraftForKey(nextKey, notify: true);
   }
 
-  void _onScroll() {
-    if (!_scrollController.hasClients) return;
+  bool _atBottom([double slop = 28]) {
+    if (!_scrollController.hasClients) return true;
     final pos = _scrollController.position;
-    final v = (pos.pixels / 16.0).clamp(0.0, 1.0);
+    return pos.maxScrollExtent - pos.pixels <= slop;
+  }
+
+  bool _onScrollNotification(ScrollNotification n) {
+    if (n.depth != 0) return false;
+    final metrics = n.metrics;
+    final v = (metrics.pixels / 24.0).clamp(0.0, 1.0);
     if ((v - _scrolledUnder.value).abs() > 0.02) {
       _scrolledUnder.value = v;
     }
-    final farFromBottom = (pos.maxScrollExtent - pos.pixels) > 220.0;
-    if (farFromBottom != _showJumpToBottom.value) {
-      _showJumpToBottom.value = farFromBottom;
+
+    if (n is UserScrollNotification) {
+      if (n.direction == ScrollDirection.forward) {
+        // Finger dragging down to read earlier messages: never fight the user.
+        _pinned = false;
+      } else if (n.direction == ScrollDirection.reverse && _atBottom(32)) {
+        _pinned = true;
+      }
+    } else if (n is ScrollEndNotification) {
+      _pinned = _atBottom(32);
+    } else if (n is ScrollUpdateNotification && n.dragDetails != null) {
+      // Dismiss keyboard on user drag, matching native ChatList.
+      if (_focusNode.hasFocus) _focusNode.unfocus();
+      _pinned = _atBottom(32);
     }
+
+    final far = !_atBottom(_showJumpToBottom.value ? 24 : 160);
+    if (_showJumpToBottom.value != far) {
+      _showJumpToBottom.value = far;
+    }
+    if (!far && _hasNew.value) {
+      _hasNew.value = false;
+    }
+
+    // Automatic seamless older-history pagination when nearing top (matches native ChatList <= 800dp).
+    if (metrics.pixels - metrics.minScrollExtent <= 800) {
+      final chat = ref.read(remoteAgentChatProvider);
+      if (chat.hasMoreHistory && !chat.loadingOlder && !chat.loading) {
+        unawaited(ref.read(remoteAgentChatProvider.notifier).loadOlderHistory());
+      }
+    }
+    return false;
   }
 
-  @override
-  void dispose() {
-    _persistCurrentDraft();
-    unawaited(_draftStore.flush());
-    _inputController.removeListener(_onInputChanged);
-    _scrollController.removeListener(_onScroll);
-    _inputController.dispose();
-    _focusNode.dispose();
-    _scrollController.dispose();
-    _scrolledUnder.dispose();
-    _showJumpToBottom.dispose();
-    super.dispose();
-  }
-
-  void _scrollToBottom({bool animate = true}) {
+  void _followBottom({bool animate = false, bool force = false}) {
+    if (!force && (!_pinned || _fingers > 0)) return;
+    if (_followScheduled && !force) return;
+    _followScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollController.hasClients) return;
+      _followScheduled = false;
+      if (!mounted || !_scrollController.hasClients) return;
+      if (!force && (!_pinned || _fingers > 0)) return;
       final target = _scrollController.position.maxScrollExtent;
+      if ((target - _scrollController.position.pixels).abs() < 1.0) return;
       if (animate) {
-        _scrollController.animateTo(
-          target,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
+        unawaited(
+          _scrollController.animateTo(
+            target,
+            duration: AppMotion.of(context, const Duration(milliseconds: 220)),
+            curve: Curves.easeOutCubic,
+          ),
         );
       } else {
         _scrollController.jumpTo(target);
       }
       _showJumpToBottom.value = false;
+      _hasNew.value = false;
     });
+  }
+
+  void _jumpToBottom() {
+    _pinned = true;
+    _hasNew.value = false;
+    _showJumpToBottom.value = false;
+    _followBottom(animate: true, force: true);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _persistCurrentDraft();
+    unawaited(_draftStore.flush());
+    _inputController.removeListener(_onInputChanged);
+    _inputController.dispose();
+    _focusNode.dispose();
+    _scrollController.dispose();
+    _scrolledUnder.dispose();
+    _showJumpToBottom.dispose();
+    _hasNew.dispose();
+    _veilHeight.dispose();
+    super.dispose();
+  }
+
+  void _giveBack(String draftKey, String text, List<DraftAttachment> attachments, {String? quote}) {
+    if (quote != null && ref.read(composerQuoteProvider)[draftKey] == null) {
+      ref.read(composerQuoteProvider.notifier).set(draftKey, quote);
+    }
+    if (_activeDraftKey != draftKey) {
+      if (ref.read(draftStoreProvider).drafts[draftKey] == null) {
+        _draftStore.save(draftKey, text, attachments);
+      }
+      return;
+    }
+    if (_drafts.isEmpty && attachments.isNotEmpty) {
+      setState(() => _drafts = attachments);
+    }
+    if (_inputController.text.isEmpty && text.isNotEmpty) {
+      _swappingDraft = true;
+      _inputController.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+      _swappingDraft = false;
+    }
+    _persistCurrentDraft();
   }
 
   Future<void> _send() async {
@@ -192,6 +330,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     final composedText = quote != null ? withQuote(quote, rawText) : rawText;
     final outgoingDrafts = List<DraftAttachment>.of(_drafts);
 
+    ref.read(readAloudProvider.notifier).stop();
     _swappingDraft = true;
     _inputController.clear();
     _swappingDraft = false;
@@ -201,12 +340,21 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     _draftStore.clear(outgoingKey);
     ref.read(composerQuoteProvider.notifier).clear(outgoingKey);
 
-    _scrollToBottom();
-    await ref.read(remoteAgentChatProvider.notifier).sendMessage(composedText, attachments: outgoingDrafts);
-    _scrollToBottom();
+    _pinned = true;
+    _userStopped = false;
+    _followBottom(animate: true, force: true);
+    final ok = await ref.read(remoteAgentChatProvider.notifier).sendMessage(composedText, attachments: outgoingDrafts);
+    if (!mounted) return;
+    if (ok) {
+      Feel.cue(Cue.send);
+      _followBottom(animate: true, force: true);
+    } else {
+      _giveBack(outgoingKey, rawText, outgoingDrafts, quote: quote);
+    }
   }
 
   void _startNewChat() {
+    Feel.tick();
     _persistCurrentDraft();
     ref.read(remoteAgentChatProvider.notifier).startNewChat();
   }
@@ -214,6 +362,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   void _quoteMessage(String passage) {
     final clean = passage.trim();
     if (clean.isEmpty) return;
+    Feel.tick();
     ref.read(composerQuoteProvider.notifier).set(_activeDraftKey, clean);
     _focusNode.requestFocus();
   }
@@ -221,6 +370,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   void _editPrompt(String text) {
     final clean = text.trim();
     if (clean.isEmpty) return;
+    Feel.tick();
     _inputController.value = TextEditingValue(
       text: clean,
       selection: TextSelection.collapsed(offset: clean.length),
@@ -232,6 +382,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
 
   Future<void> _branchFromEntry(RemoteChatEntry entry) async {
     if (_branchingEntryId != null) return;
+    Feel.tick();
     setState(() => _branchingEntryId = entry.id);
     try {
       final forked = await ref.read(remoteAgentChatProvider.notifier).forkConversation();
@@ -245,6 +396,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
 
   Future<void> _regenerateLast() async {
     if (_regenerating) return;
+    Feel.tick();
     setState(() => _regenerating = true);
     try {
       await ref.read(remoteAgentChatProvider.notifier).regenerateLastReply();
@@ -259,7 +411,9 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     final isUser = entry.role == RemoteMessageRole.user;
     final actions = <MessageAction>[
       MessageAction.copy,
+      MessageAction.selectText,
       MessageAction.quote,
+      if (!isUser) MessageAction.readAloud,
       if (isUser) MessageAction.edit,
       if (!isUser && isLastAssistant) MessageAction.regenerate,
       if (!isUser && ref.read(remoteAgentChatProvider).conversation != null) MessageAction.branch,
@@ -269,8 +423,12 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     switch (picked) {
       case MessageAction.copy:
         await copyMessage(context, text);
+      case MessageAction.selectText:
+        await showSelectTextSheet(context, text, markdown: !isUser, onQuote: _quoteMessage);
       case MessageAction.quote:
         _quoteMessage(text);
+      case MessageAction.readAloud:
+        readAloudReply(context, 'remote:${entry.id}', text);
       case MessageAction.edit:
         _editPrompt(text);
       case MessageAction.regenerate:
@@ -283,6 +441,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   }
 
   Future<void> _pickNewChatWorkspace() async {
+    Feel.tick();
     final catalog = ref.read(remoteAgentCatalogProvider);
     final workspaces = catalog.workspaces;
     if (workspaces.isEmpty) {
@@ -291,43 +450,43 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
       }
       return;
     }
+    const margin = EdgeInsets.fromLTRB(SheetTitleBar.inset, 0, SheetTitleBar.inset, 12);
     final picked = await showAppSheet<String>(
       context,
       glass: true,
+      isScrollControlled: true,
       builder: (sheetCtx) => SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.72),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-                child: Text(
-                  '选择新对话工作区',
-                  style: Theme.of(sheetCtx).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+              const SheetTitleBar('选择工作区'),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: SheetGroup(
+                    margin: margin,
+                    children: [
+                      for (final ws in workspaces)
+                        ListTile(
+                          leading: const Icon(AppIcons.workspace, size: 20),
+                          title: Text(ws.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(ws.path, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          trailing: catalog.selectedWorkspacePath == ws.path
+                              ? Icon(AppIcons.done, size: 18, color: Theme.of(sheetCtx).colorScheme.primary)
+                              : null,
+                          onTap: () {
+                            Feel.tick();
+                            Navigator.of(sheetCtx).pop(ws.path);
+                          },
+                        ),
+                    ],
+                  ),
                 ),
               ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 340),
-                child: ListView(
-                  shrinkWrap: true,
-                  children: [
-                    for (final ws in workspaces)
-                      ListTile(
-                        leading: const Icon(Icons.folder_outlined, size: 20),
-                        title: Text(ws.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(ws.path, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        trailing: catalog.selectedWorkspacePath == ws.path
-                            ? Icon(Icons.check_rounded, size: 18, color: Theme.of(sheetCtx).colorScheme.primary)
-                            : null,
-                        shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                        onTap: () => Navigator.of(sheetCtx).pop(ws.path),
-                      ),
-                  ],
-                ),
-              ),
+              const SizedBox(height: 8),
             ],
           ),
         ),
@@ -414,6 +573,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   }
 
   Future<void> _openPlusSheet() async {
+    Feel.tick();
     _focusNode.unfocus();
     final chat = ref.read(remoteAgentChatProvider);
     final scheme = Theme.of(context).colorScheme;
@@ -444,7 +604,10 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
           return Expanded(
             child: InkWell(
               borderRadius: AppShape.radiusMd,
-              onTap: () => Navigator.of(sheetCtx).pop(value),
+              onTap: () {
+                Feel.tick();
+                Navigator.of(sheetCtx).pop(value);
+              },
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 4),
                 child: Column(
@@ -505,7 +668,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                     children: [
                       ListTile(
                         dense: true,
-                        leading: Icon(Icons.auto_awesome_rounded, size: 19, color: scheme.primary),
+                        leading: Icon(Icons.tune_rounded, size: 19, color: scheme.primary),
                         title: const Text('模型与思考深度', style: TextStyle(fontSize: 14)),
                         trailing: Row(
                           mainAxisSize: MainAxisSize.min,
@@ -519,19 +682,24 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                                 style: TextStyle(fontSize: 12.5, color: dsh.textTertiary),
                               ),
                             ),
-                            Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary),
+                            Icon(AppIcons.disclosure, size: 18, color: dsh.textTertiary),
                           ],
                         ),
-                        onTap: () => Navigator.of(sheetCtx).pop('model'),
+                        onTap: () {
+                          Feel.tick();
+                          Navigator.of(sheetCtx).pop('model');
+                        },
                       ),
                       Divider(height: 1, indent: 48, color: scheme.outlineVariant.withValues(alpha: 0.4)),
                       ListTile(
                         dense: true,
                         leading: Icon(
-                          chat.permissionPreset == 'danger-full-access' ? Icons.bolt_rounded : Icons.shield_outlined,
+                          chat.permissionPreset == 'danger-full-access'
+                              ? AppIcons.permissionRisky
+                              : Icons.shield_outlined,
                           size: 19,
                           color: chat.permissionPreset == 'danger-full-access'
-                              ? const Color(0xFFF59E0B)
+                              ? dsh.warning
                               : scheme.onSurfaceVariant,
                         ),
                         title: Text(modeLabel != null ? '模式与权限' : '权限策略', style: const TextStyle(fontSize: 14)),
@@ -542,10 +710,13 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                               modeLabel != null ? '$modeLabel · $permLabel' : permLabel,
                               style: TextStyle(fontSize: 12.5, color: dsh.textTertiary),
                             ),
-                            Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary),
+                            Icon(AppIcons.disclosure, size: 18, color: dsh.textTertiary),
                           ],
                         ),
-                        onTap: () => Navigator.of(sheetCtx).pop('permission'),
+                        onTap: () {
+                          Feel.tick();
+                          Navigator.of(sheetCtx).pop('permission');
+                        },
                       ),
                     ],
                   ),
@@ -578,6 +749,41 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     }
   }
 
+  void _onSuggestion(ChatSuggestion suggestion) {
+    Feel.tick();
+    _inputController.value = TextEditingValue(
+      text: suggestion.prompt,
+      selection: TextSelection.collapsed(offset: suggestion.prompt.length),
+    );
+    _draftEdited = true;
+    _persistCurrentDraft();
+    _focusNode.requestFocus();
+  }
+
+  ({String title, String detail, bool waiting, int speedLevel}) _activityInfo(RemoteAgentChatState chat) {
+    if (chat.pendingApprovals.isNotEmpty) {
+      return (title: '等待确认', detail: chat.pendingApprovals.first.toolName, waiting: true, speedLevel: 0);
+    }
+    if (chat.uploading) {
+      return (title: '上传中', detail: chat.uploadStatus ?? '', waiting: false, speedLevel: 1);
+    }
+    final last = chat.entries.lastOrNull;
+    if (last != null && last.role == RemoteMessageRole.assistant && last.streaming) {
+      final runningTool = last.tools.where((t) => t.isRunning).lastOrNull;
+      if (runningTool != null) {
+        final (:verb, :summary, isCode: _) = splitRemoteToolLabel(runningTool.name);
+        return (title: verb, detail: summary, waiting: false, speedLevel: 1);
+      }
+      if (last.text.trim().isNotEmpty) {
+        return (title: '生成中', detail: '', waiting: false, speedLevel: 3);
+      }
+      if (last.reasoning.trim().isNotEmpty) {
+        return (title: '思考中', detail: '', waiting: false, speedLevel: 2);
+      }
+    }
+    return (title: '连接中', detail: '', waiting: false, speedLevel: 1);
+  }
+
   @override
   Widget build(BuildContext context) {
     final backend = ref.watch(remoteAgentBackendProvider);
@@ -590,12 +796,87 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     final localCodex = isLocalCodex ? ref.watch(localCodexProvider) : null;
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
     final hostLabel = isLocalCodex ? '本机' : (ref.watch(activeConnectionProvider).value?.label ?? '远程主机');
-    final scheme = Theme.of(context).colorScheme;
-    final dsh = DshColors.of(context);
+    final chatSuggestions = ref.watch(settingsProvider.select((s) => s.chatSuggestions));
+    final chatTextScale = ref.watch(settingsProvider.select((s) => s.chatTextScale));
+    final shapes = DshThemeStyle.of(context).shapes;
     final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
     final bottomPad = MediaQuery.paddingOf(context).bottom;
     final headerHeight = ChatHeader.heightOf(context);
     final isNewChat = chat.conversation == null;
+
+    // -----------------------------------------------------------------------
+    // 1. Native DSH Feel haptics & sound listeners
+    // -----------------------------------------------------------------------
+    bool inFront() => ModalRoute.isCurrentOf(context) ?? true;
+
+    // Streaming reply text texture (words / paragraph / code beats).
+    ref.listen<String?>(remoteAgentChatProvider.select(_streamingAssistantText), (previous, next) {
+      if (next == null) {
+        _texture.reset();
+        return;
+      }
+      final beat = _texture.next(next);
+      if (beat != null && inFront()) Feel.stream(beat);
+      if (_pinned && _fingers == 0) {
+        _followBottom(animate: false);
+      } else if (!_pinned) {
+        _hasNew.value = true;
+      }
+    });
+
+    // Streaming tool start / complete / fail beats.
+    ref.listen<(int, int, int)>(remoteAgentChatProvider.select(_streamingToolBeats), (previous, next) {
+      if (previous == null || !ref.read(remoteAgentChatProvider).streaming || !inFront()) return;
+      if (next.$3 > previous.$3) {
+        Feel.tool(ok: false);
+      } else if (next.$2 > previous.$2) {
+        Feel.tool(ok: true);
+      } else if (next.$1 > previous.$1) {
+        Feel.tool();
+      }
+      if (_pinned && _fingers == 0) {
+        _followBottom(animate: false);
+      } else if (!_pinned) {
+        _hasNew.value = true;
+      }
+    });
+
+    // Turn completion & failure haptics/sounds (exact 10s settle vs done rule).
+    ref.listen<bool>(remoteAgentChatProvider.select((s) => s.streaming), (previous, running) {
+      if (running) {
+        _lastTurnStartMs = ref.read(remoteAgentChatProvider).turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch;
+        return;
+      }
+      if (previous == true && inFront()) {
+        if (_userStopped) {
+          _userStopped = false;
+          return;
+        }
+        final err = ref.read(remoteAgentChatProvider).error;
+        if (err != null && err.isNotEmpty) {
+          AlertKind.failed.feel();
+        } else {
+          final elapsed = _lastTurnStartMs == null
+              ? Duration.zero
+              : Duration(milliseconds: math.max(0, DateTime.now().millisecondsSinceEpoch - _lastTurnStartMs!));
+          if (elapsed < _kFeelDoneAfter) {
+            Feel.moment(Haptic.settle, Cue.settle);
+          } else {
+            AlertKind.done.feel();
+          }
+        }
+      }
+    });
+
+    // Pending approval knock haptics/sound.
+    ref.listen<String?>(
+      remoteAgentChatProvider.select((s) => s.pendingApprovals.lastOrNull?.requestHandle),
+      (previous, next) {
+        if (next != null && next != previous && inFront()) {
+          AlertKind.approval.feel();
+        }
+      },
+    );
 
     // Keep per-conversation draft isolated & persisted in native DraftStore.
     final nextDraftKey = remoteAgentDraftKey(
@@ -610,20 +891,26 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
     }
     final quote = ref.watch(composerQuoteProvider.select((m) => m[nextDraftKey]));
 
-    // Jump to bottom on conversation switch; animate on newly appended entries (not when loading older).
+    // Conversation switch / entry arrival scrolling (respecting user scroll position).
     ref.listen<(String?, int, bool)>(
       remoteAgentChatProvider.select((s) => (s.conversation?.id, s.entries.length, s.loadingOlder)),
       (prev, next) {
         if (prev?.$1 != next.$1) {
           _scrolledUnder.value = 0;
           _showJumpToBottom.value = false;
-          _scrollToBottom(animate: false);
+          _hasNew.value = false;
+          _pinned = true;
+          _followBottom(animate: false, force: true);
           return;
         }
         final prevCount = prev?.$2 ?? 0;
         final wasLoadingOlder = prev?.$3 ?? false;
         if (!wasLoadingOlder && !next.$3 && next.$2 > prevCount) {
-          _scrollToBottom(animate: true);
+          if (_pinned && _fingers == 0) {
+            _followBottom(animate: true);
+          } else {
+            _hasNew.value = true;
+          }
         }
       },
     );
@@ -640,6 +927,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
       if (!connected) {
         if (isLocalCodex) {
           if (localCodex?.installing == true) return (StatusTone.busy, '安装中');
+          if (localCodex?.starting == true) return (StatusTone.busy, '启动中');
           if (localCodex?.loggingIn == true) return (StatusTone.busy, '等待登录');
           if (localCodex?.installed == false) return (StatusTone.idle, '未安装');
           if (localCodex?.hasAuth == false) return (StatusTone.idle, '待登录');
@@ -651,6 +939,7 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
           _ => (StatusTone.idle, '未连接'),
         };
       }
+      if (chat.pendingApprovals.isNotEmpty) return (StatusTone.warn, '等待审批');
       if (chat.uploading) return (StatusTone.busy, chat.uploadStatus ?? '上传中');
       if (chat.streaming) return (StatusTone.busy, '生成中');
       if (chat.loading) return (StatusTone.busy, '加载中');
@@ -667,306 +956,171 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
         : null;
     final detailLabel = wsFolder != null ? '$hostLabel · $wsFolder' : hostLabel;
 
-    final itemCount = chat.entries.length + (chat.hasMoreHistory ? 1 : 0);
     final isDangerPerm = chat.permissionPreset == 'danger-full-access';
+    final showActivity = chat.streaming || chat.uploading;
+    final activity = showActivity ? _activityInfo(chat) : null;
+    final showInitialHistoryHeader = chat.loading && chat.entries.isEmpty;
+    final showEmpty = !chat.loading && chat.entries.isEmpty;
 
-    return Stack(
-      children: [
-        // Main scrollable chat body + bottom composer column
-        Column(
-          children: [
-            Expanded(
-              child: chat.loading && chat.entries.isEmpty
-                  ? Padding(
-                      padding: EdgeInsets.only(top: headerHeight),
-                      child: const Center(child: CircularProgressIndicator(strokeWidth: 2)),
-                    )
-                  : chat.entries.isEmpty
-                  ? (isLocalCodex && !connected
-                        ? Center(
-                            child: SingleChildScrollView(
-                              padding: EdgeInsets.fromLTRB(18, headerHeight + 16, 18, 16),
-                              child: const LocalCodexSetupCard(),
-                            ),
-                          )
-                        : _RemoteEmptyState(
-                            backend: backend,
-                            backendDisplay: backendDisplay,
-                            isNewChat: isNewChat,
-                            connected: connected,
-                            workspaceName: wsFolder,
-                            selectedModelName: chat.selectedModel?.displayName,
-                            headerHeight: headerHeight,
-                            onPickWorkspace: _pickNewChatWorkspace,
-                            onReconnect: () => unawaited(reconnectRemoteHost(ref)),
-                          ))
-                  : ListView.builder(
-                      controller: _scrollController,
-                      padding: EdgeInsets.fromLTRB(AppSpace.gutter, headerHeight + 8, AppSpace.gutter, 16),
-                      itemCount: itemCount,
-                      itemBuilder: (context, index) {
-                        if (chat.hasMoreHistory && index == 0) {
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 14),
-                            child: Center(
-                              child: GlassSurface(
-                                tier: GlassTier.pill,
-                                stadium: true,
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                                onTap: chat.loadingOlder
-                                    ? null
-                                    : () => unawaited(ref.read(remoteAgentChatProvider.notifier).loadOlderHistory()),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    if (chat.loadingOlder)
-                                      const SizedBox(
-                                        width: 13,
-                                        height: 13,
-                                        child: CircularProgressIndicator(strokeWidth: 2),
-                                      )
-                                    else
-                                      Icon(Icons.history_rounded, size: 15, color: scheme.primary),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      chat.loadingOlder ? '加载更早消息…' : '加载更早消息',
-                                      style: TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w500,
-                                        color: scheme.primary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        }
-                        final entryIndex = chat.hasMoreHistory ? index - 1 : index;
-                        final entry = chat.entries[entryIndex];
-                        final nextRole = entryIndex + 1 < chat.entries.length ? chat.entries[entryIndex + 1].role : null;
-                        final gap = (nextRole != null && nextRole != entry.role) ? AppSpace.betweenTurns : AppSpace.md;
-                        var lastAssistantIdx = -1;
-                        for (var i = chat.entries.length - 1; i >= 0; i--) {
-                          if (chat.entries[i].role == RemoteMessageRole.assistant) {
-                            lastAssistantIdx = i;
-                            break;
-                          }
-                        }
-                        final isLastAssistant = entryIndex == lastAssistantIdx;
-                        return Padding(
-                          padding: EdgeInsets.only(bottom: gap),
-                          child: _UnifiedChatEntry(
-                            entry: entry,
-                            isLastAssistant: isLastAssistant,
-                            canBranch: connected && chat.conversation != null && !chat.streaming,
-                            branching: _branchingEntryId == entry.id,
-                            regenerating: isLastAssistant && _regenerating,
-                            onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
-                            onExpandDetail: (toolId, detailId) => unawaited(
-                              ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
-                            ),
-                            onMore: () => unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
-                            onQuoteSelection: _quoteMessage,
-                            onBranch: () => unawaited(_branchFromEntry(entry)),
-                            onRegenerate: isLastAssistant && connected && !chat.streaming
-                                ? () => unawaited(_regenerateLast())
-                                : null,
-                          ),
-                        );
-                      },
-                    ),
+    var lastAssistantIdx = -1;
+    for (var i = chat.entries.length - 1; i >= 0; i--) {
+      if (chat.entries[i].role == RemoteMessageRole.assistant) {
+        lastAssistantIdx = i;
+        break;
+      }
+    }
+
+    Widget buildBody() {
+      if (showEmpty) {
+        if (isLocalCodex && !connected) {
+          return Padding(
+            padding: EdgeInsets.only(top: headerHeight, bottom: _RemoteChatLayout.overlap),
+            child: const Center(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(18, 16, 18, 16),
+                child: LocalCodexSetupCard(),
+              ),
             ),
-
-            // Host disconnect / reconnect banner (suppressed on empty local Codex where setup card is shown)
-            if (!connected && !(isLocalCodex && chat.entries.isEmpty))
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: ErrorBanner(
-                  info: isLocalCodex ||
-                      linkStatus.phase == HostLinkPhase.connecting ||
-                      linkStatus.phase == HostLinkPhase.reconnecting,
-                  message: isLocalCodex
-                      ? '本机 Codex 尚未运行，点击启动或配置登录'
-                      : (linkStatus.phase == HostLinkPhase.reconnecting
-                            ? '主机连接已断开，正在尝试自动重连…'
-                            : (linkStatus.error?.message ?? '远程主机连接已断开，请点击重连刷新')),
-                  action: (
-                    label: isLocalCodex ? '管理本机' : '重连主机',
-                    onPressed: isLocalCodex
-                        ? () => unawaited(showLocalCodexSetupSheet(context, ref))
-                        : () => unawaited(reconnectRemoteHost(ref)),
-                  ),
-                ),
-              ),
-
-            // Error banner above composer
-            if (chat.error != null)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: ErrorBanner(
-                  message: chat.error!,
-                  action: !connected
-                      ? (label: '重连', onPressed: () => unawaited(reconnectRemoteHost(ref)))
-                      : null,
-                ),
-              ),
-
-            // Pending tool approval cards (matching DSH ApprovalCard tone)
-            for (final req in chat.pendingApprovals)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: GlassSurface(
-                  tier: GlassTier.card,
-                  borderRadius: AppShape.radiusLg,
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.shield_outlined, size: 18, color: scheme.primary),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text(
-                              req.toolName,
-                              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: scheme.onSurface),
-                            ),
-                          ),
-                        ],
-                      ),
-                      if (req.detail != null && req.detail!.isNotEmpty) ...[
-                        const SizedBox(height: 6),
-                        Text(
-                          req.detail!,
-                          maxLines: 5,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 12.5, color: scheme.onSurfaceVariant),
-                        ),
-                      ],
-                      const SizedBox(height: 10),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          OutlinedButton(
-                            onPressed: () =>
-                                ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: false),
-                            child: const Text('拒绝'),
-                          ),
-                          const SizedBox(width: 10),
-                          FilledButton(
-                            onPressed: () =>
-                                ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: true),
-                            child: const Text('允许'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-
-            // Permission risk pill above composer (matches DSH PermissionPill when in full-access)
-            if (isDangerPerm)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: GlassSurface(
-                    tier: GlassTier.pill,
-                    stadium: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                    onTap: () => unawaited(showRemoteModeAndPermissionSheet(context, ref)),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.warning_amber_rounded, size: 14, color: dsh.warning),
-                        const SizedBox(width: 5),
-                        Text(
-                          '完全权限',
-                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: dsh.warning),
-                        ),
-                        const SizedBox(width: 2),
-                        Icon(Icons.chevron_right_rounded, size: 14, color: dsh.warning),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-
-            // Native DSH-Go Composer with in-composer compact Model Pill footer, QuoteChip, and ComposerTray
-            Padding(
-              padding: EdgeInsets.fromLTRB(12, 4, 12, (bottomInset > 0 ? bottomInset : bottomPad) + 8),
-              child: Composer(
-                controller: _inputController,
-                focusNode: _focusNode,
+          );
+        }
+        return Padding(
+          padding: EdgeInsets.only(top: headerHeight, bottom: _RemoteChatLayout.overlap),
+          child: Align(
+            alignment: const Alignment(0, -0.25),
+            child: SingleChildScrollView(
+              child: ChatEmptyState(
                 connected: connected,
-                running: chat.streaming,
-                busy: chat.uploading,
-                onSend: _send,
-                onStop: () => unawaited(ref.read(remoteAgentChatProvider.notifier).interrupt()),
-                placeholder: isLocalCodex ? '给本机 Codex 发消息…' : '给远程 $backendDisplay 发消息…',
-                leading: AttachButton(onPressed: chat.uploading ? null : () => unawaited(_openPlusSheet())),
-                footer: _RemoteComposerModelPill(
-                  selection: chat.selectedModel,
-                  loading: chat.loadingModels,
-                  onTap: () {
-                    Composer.prepareFooterAction(context);
-                    unawaited(showRemoteModelSheet(context, ref));
-                  },
-                ),
-                tray: ComposerTrayStack.maybe(
-                  quote: quote == null
-                      ? null
-                      : QuoteChip(
-                          quote: quote,
-                          onRemove: () => ref.read(composerQuoteProvider.notifier).clear(nextDraftKey),
-                        ),
-                  attachments: _drafts.isEmpty ? null : ComposerTray(items: _drafts, onRemove: _removeDraft),
-                ),
-                hasAttachments: _drafts.isNotEmpty || quote != null,
-                onContentInserted: _pasteContent,
-                maxLines: Composer.linesFor(context),
-                keyboardInset: bottomInset,
-              ),
-            ),
-          ],
-        ),
-
-        // Floating jump-to-bottom circular glass key (matching native DSH)
-        Positioned(
-          right: 16,
-          bottom: (bottomInset > 0 ? bottomInset : bottomPad) + 84,
-          child: ValueListenableBuilder<bool>(
-            valueListenable: _showJumpToBottom,
-            builder: (context, show, _) => AnimatedOpacity(
-              duration: AppMotion.of(context, AppMotion.quick),
-              opacity: show ? 1 : 0,
-              child: IgnorePointer(
-                ignoring: !show,
-                child: SizedBox.square(
-                  dimension: 40,
-                  child: GlassSurface(
-                    tier: GlassTier.chrome,
-                    circle: true,
-                    onTap: () => _scrollToBottom(animate: true),
-                    child: Center(
-                      child: Icon(Icons.keyboard_arrow_down_rounded, size: 22, color: scheme.onSurface),
-                    ),
-                  ),
-                ),
+                connecting: !connected &&
+                    (isLocalCodex
+                        ? (localCodex?.starting == true)
+                        : (linkStatus.phase == HostLinkPhase.connecting ||
+                              linkStatus.phase == HostLinkPhase.reconnecting)),
+                starting: isLocalCodex && localCodex?.starting == true,
+                suggestions: chatSuggestions ? defaultSuggestions : const [],
+                onReconnect: !connected ? () => unawaited(reconnectRemoteHost(ref)) : null,
+                onSuggestion: _onSuggestion,
+                workspace: wsFolder,
+                onWorkspace: connected ? _pickNewChatWorkspace : null,
+                options: connected
+                    ? Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          RemoteQuotaCapsule(selectedModelName: chat.selectedModel?.displayName),
+                        ],
+                      )
+                    : null,
               ),
             ),
           ),
-        ),
+        );
+      }
 
-        // Floating native DSH-Go ChatHeader:
-        // - New chat: top-right shows compact ModelChip (`4 Carbon`, `6.2 Astra`), no `+` button.
-        // - Existing chat: single title pill + clickable Quota capsule directly left of `+` (no model chip).
-        Positioned(
-          top: 0,
-          left: 0,
-          right: 0,
+      // Conversation message stream (or initial top 48dp 16dp QuietArc load header).
+      final list = Stack(
+        children: [
+          Listener(
+            onPointerDown: (_) => _fingers++,
+            onPointerUp: (_) {
+              if (_fingers > 0) _fingers--;
+            },
+            onPointerCancel: (_) {
+              if (_fingers > 0) _fingers--;
+            },
+            child: NotificationListener<ScrollNotification>(
+              onNotification: _onScrollNotification,
+              child: CustomScrollView(
+                controller: _scrollController,
+                keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                slivers: [
+                  SliverToBoxAdapter(child: SizedBox(height: headerHeight + AppSpace.sm)),
+                  SliverToBoxAdapter(
+                    child: RemoteHistoryHeader(
+                      loading: chat.loadingOlder || showInitialHistoryHeader,
+                      hasMore: chat.hasMoreHistory,
+                    ),
+                  ),
+                  SliverList(
+                    delegate: SliverChildBuilderDelegate(
+                      (context, index) {
+                        final entry = chat.entries[index];
+                        final prevRole = index > 0 ? chat.entries[index - 1].role : null;
+                        final topGap = index == 0
+                            ? 0.0
+                            : (prevRole != entry.role ? shapes.turnGap : shapes.inTurnGap);
+                        final isLastAssistant = index == lastAssistantIdx;
+                        return Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: AppSpace.readingWidth),
+                            child: Container(
+                              width: double.infinity,
+                              padding: EdgeInsets.fromLTRB(shapes.gutter, topGap, shapes.gutter, 0),
+                              child: _UnifiedChatEntry(
+                                entry: entry,
+                                isLastAssistant: isLastAssistant,
+                                canBranch: connected && chat.conversation != null && !chat.streaming,
+                                branching: _branchingEntryId == entry.id,
+                                regenerating: isLastAssistant && _regenerating,
+                                onOpenFile: (path) => unawaited(openRemoteFilePreview(context, ref, path)),
+                                onExpandDetail: (toolId, detailId) => unawaited(
+                                  ref.read(remoteAgentChatProvider.notifier).expandToolDetail(entry.id, toolId, detailId),
+                                ),
+                                onMore: () => unawaited(_showMessageActions(entry, isLastAssistant: isLastAssistant)),
+                                onQuoteSelection: _quoteMessage,
+                                onBranch: () => unawaited(_branchFromEntry(entry)),
+                                onRegenerate: isLastAssistant && connected && !chat.streaming
+                                    ? () => unawaited(_regenerateLast())
+                                    : null,
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                      childCount: chat.entries.length,
+                    ),
+                  ),
+                  const SliverToBoxAdapter(child: SizedBox(height: _RemoteChatLayout.overlap + AppSpace.sm + 8)),
+                ],
+              ),
+            ),
+          ),
+          LayoutBuilder(
+            builder: (context, constraints) => Positioned(
+              right: math.max(0.0, (constraints.maxWidth - AppSpace.readingWidth) / 2) + AppSpace.floatInset,
+              bottom: _RemoteChatLayout.overlap + 12,
+              child: RemoteJumpToBottom(
+                visible: _showJumpToBottom,
+                hasNew: _hasNew,
+                waiting: chat.pendingApprovals.length,
+                onTap: _jumpToBottom,
+              ),
+            ),
+          ),
+        ],
+      );
+
+      final scaled = chatTextScale == 1.0
+          ? list
+          : MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: _RemoteChatTextScaler(MediaQuery.textScalerOf(context), chatTextScale),
+              ),
+              child: list,
+            );
+      return FluidFadeIn(key: ValueKey(chat.conversation?.id ?? 'new'), child: scaled);
+    }
+
+    return CustomMultiChildLayout(
+      delegate: _RemoteChatLayout(_veilHeight),
+      children: [
+        LayoutId(id: _RemoteSlot.body, child: buildBody()),
+        LayoutId(
+          id: _RemoteSlot.veil,
+          child: BackdropVeil(solidHeight: _veilHeight),
+        ),
+        LayoutId(
+          id: _RemoteSlot.header,
           child: ChatHeader(
             title: title,
             status: HeaderStatus(tone, statusLabel),
@@ -975,7 +1129,10 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                 ? _RemoteModelChip(
                     selection: chat.selectedModel,
                     loading: chat.loadingModels,
-                    onTap: () => unawaited(showRemoteModelSheet(context, ref)),
+                    onTap: () {
+                      Feel.tick();
+                      unawaited(showRemoteModelSheet(context, ref));
+                    },
                   )
                 : RemoteQuotaCapsule(selectedModelName: chat.selectedModel?.displayName),
             onOpenDrawer: widget.onOpenDrawer,
@@ -983,7 +1140,152 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
                 ? (widget.onOpenQuickPanel ?? () => unawaited(showRemoteWorkspaceBrowser(context, ref)))
                 : null,
             onNewChat: isNewChat ? null : _startNewChat,
-            scrolledUnder: _scrolledUnder,
+            scrolledUnder: isNewChat ? null : _scrolledUnder,
+          ),
+        ),
+        LayoutId(
+          id: _RemoteSlot.composer,
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: AppSpace.floatingWidth),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  AppSpace.floatInset,
+                  0,
+                  AppSpace.floatInset,
+                  (bottomInset > 0 ? bottomInset : bottomPad) + 8,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // Host disconnect / local runtime banner
+                    if (!connected && !(isLocalCodex && chat.entries.isEmpty))
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: ErrorBanner(
+                          info: isLocalCodex ||
+                              linkStatus.phase == HostLinkPhase.connecting ||
+                              linkStatus.phase == HostLinkPhase.reconnecting,
+                          message: isLocalCodex
+                              ? (localCodex?.starting == true
+                                    ? '本机 Codex 正在启动并完成握手…'
+                                    : '本机 Codex 尚未运行，点击启动或配置登录')
+                              : (linkStatus.phase == HostLinkPhase.reconnecting
+                                    ? '主机连接已断开，正在尝试自动重连…'
+                                    : (linkStatus.error?.message ?? '远程主机连接已断开，请点击重连刷新')),
+                          action: (
+                            label: isLocalCodex ? '管理本机' : '重连主机',
+                            onPressed: isLocalCodex
+                                ? () => unawaited(showLocalCodexSetupSheet(context, ref))
+                                : () => unawaited(reconnectRemoteHost(ref)),
+                          ),
+                        ),
+                      ),
+
+                    // Error banner above composer
+                    if (chat.error != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: ErrorBanner(
+                          message: chat.error!,
+                          action: !connected
+                              ? (label: '重连', onPressed: () => unawaited(reconnectRemoteHost(ref)))
+                              : null,
+                        ),
+                      ),
+
+                    // Native attention-tone approval cards
+                    for (final req in chat.pendingApprovals)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: RemoteApprovalCard(
+                          key: ValueKey('approval-${req.requestHandle}'),
+                          request: req,
+                          onRespond: (allow) =>
+                              ref.read(remoteAgentChatProvider.notifier).respondApproval(req, allow: allow),
+                        ),
+                      ),
+
+                    // Native live activity strip while streaming (with StripRiskChip beside it when full-access)
+                    RemoteActivityStripSlot(
+                      visible: showActivity && activity != null,
+                      title: activity?.title ?? '',
+                      detail: activity?.detail ?? '',
+                      waiting: activity?.waiting ?? false,
+                      speedLevel: activity?.speedLevel ?? 1,
+                      since: chat.turnStartedAtMs != null
+                          ? DateTime.fromMillisecondsSinceEpoch(chat.turnStartedAtMs!)
+                          : null,
+                      trailing: isDangerPerm
+                          ? StripRiskChip.permission(
+                              context,
+                              preset: 'danger-full-access',
+                              onTap: () {
+                                Feel.tick();
+                                unawaited(showRemoteModeAndPermissionSheet(context, ref));
+                              },
+                            )
+                          : null,
+                    ),
+
+                    // Native PermissionPill when idle and in full-access
+                    if (isDangerPerm && !showActivity)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 6),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: PermissionPill(
+                            preset: 'danger-full-access',
+                            onTap: () {
+                              Feel.tick();
+                              unawaited(showRemoteModeAndPermissionSheet(context, ref));
+                            },
+                          ),
+                        ),
+                      ),
+
+                    // Native DSH-Go Composer
+                    Composer(
+                      controller: _inputController,
+                      focusNode: _focusNode,
+                      connected: connected,
+                      running: chat.streaming,
+                      busy: chat.uploading,
+                      onSend: _send,
+                      onStop: () {
+                        _userStopped = true;
+                        unawaited(ref.read(remoteAgentChatProvider.notifier).interrupt());
+                      },
+                      placeholder: isLocalCodex ? '给本机 Codex 发消息…' : '给远程 $backendDisplay 发消息…',
+                      leading: AttachButton(onPressed: chat.uploading ? null : () => unawaited(_openPlusSheet())),
+                      footer: _RemoteComposerModelPill(
+                        selection: chat.selectedModel,
+                        loading: chat.loadingModels,
+                        onTap: () {
+                          Feel.tick();
+                          Composer.prepareFooterAction(context);
+                          unawaited(showRemoteModelSheet(context, ref));
+                        },
+                      ),
+                      tray: ComposerTrayStack.maybe(
+                        quote: quote == null
+                            ? null
+                            : QuoteChip(
+                                quote: quote,
+                                onRemove: () => ref.read(composerQuoteProvider.notifier).clear(nextDraftKey),
+                              ),
+                        attachments: _drafts.isEmpty ? null : ComposerTray(items: _drafts, onRemove: _removeDraft),
+                      ),
+                      hasAttachments: _drafts.isNotEmpty || quote != null,
+                      onContentInserted: _pasteContent,
+                      maxLines: Composer.linesFor(context),
+                      keyboardInset: bottomInset,
+                    ),
+                  ],
+                ),
+              ),
+            ),
           ),
         ),
       ],
@@ -991,7 +1293,54 @@ class _RemoteAgentChatScreenState extends ConsumerState<RemoteAgentChatScreen> {
   }
 }
 
-/// Top-bar compact model capsule shown ONLY on New Chat, matching native DSH's `ModelChip`.
+/// Same-frame composer + body + BackdropVeil layout delegate (1:1 mirror of native `_ChatLayout`).
+class _RemoteChatLayout extends MultiChildLayoutDelegate {
+  _RemoteChatLayout(this.veilHeight);
+
+  static const overlap = 6.0;
+  final ValueNotifier<double> veilHeight;
+
+  @override
+  void performLayout(Size size) {
+    final width = size.width;
+    final along = BoxConstraints(minWidth: width, maxWidth: width);
+    final composer = layoutChild(_RemoteSlot.composer, along);
+    final top = size.height - composer.height;
+    positionChild(_RemoteSlot.composer, Offset(0, top));
+    veilHeight.value = math.max(0, composer.height - overlap);
+
+    layoutChild(_RemoteSlot.body, BoxConstraints.tight(Size(width, math.max(0, top + overlap))));
+    positionChild(_RemoteSlot.body, Offset.zero);
+    layoutChild(_RemoteSlot.veil, BoxConstraints.tight(size));
+    positionChild(_RemoteSlot.veil, Offset.zero);
+    layoutChild(_RemoteSlot.header, along);
+    positionChild(_RemoteSlot.header, Offset.zero);
+  }
+
+  @override
+  bool shouldRelayout(_RemoteChatLayout oldDelegate) => oldDelegate.veilHeight != veilHeight;
+}
+
+class _RemoteChatTextScaler extends TextScaler {
+  const _RemoteChatTextScaler(this.base, this.factor);
+  final TextScaler base;
+  final double factor;
+
+  @override
+  double scale(double fontSize) => base.scale(fontSize) * factor;
+
+  @override
+  double get textScaleFactor => scale(1);
+
+  @override
+  bool operator ==(Object other) => other is _RemoteChatTextScaler && other.base == base && other.factor == factor;
+
+  @override
+  int get hashCode => Object.hash(base, factor);
+}
+
+/// Top-bar compact model capsule shown ONLY on New Chat, 1:1 aligned with native `ModelChip`
+/// (clean label + subtle `· effort` + expand chevron, SmoothSize + AnimatedSwitcher, no extra sparkle icon).
 class _RemoteModelChip extends StatelessWidget {
   const _RemoteModelChip({
     required this.selection,
@@ -1007,11 +1356,11 @@ class _RemoteModelChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final dsh = DshColors.of(context);
+    final quick = AppMotion.of(context, AppMotion.quick);
     final name = selection?.shortDisplayName ?? (loading ? '模型…' : '选择模型');
     final effort = selection?.reasoningEffort;
     final effortText = (effort != null && effort.isNotEmpty) ? formatRemoteEffortLabel(effort) : null;
-    final style = theme.textTheme.labelMedium?.copyWith(fontSize: 13, color: colors.onSurface);
+    final style = theme.textTheme.labelMedium?.copyWith(fontSize: 13);
 
     return GlassSurface(
       tier: GlassTier.chrome,
@@ -1023,22 +1372,43 @@ class _RemoteModelChip extends StatelessWidget {
         constraints: const BoxConstraints(minHeight: 44, maxWidth: 168),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(12, 0, 8, 0),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.auto_awesome_rounded, size: 13.5, color: colors.primary),
-              const SizedBox(width: 5),
-              Flexible(
-                child: Text(
-                  effortText != null ? '$name · $effortText' : name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: style,
+          child: SmoothSize(
+            duration: AppMotion.of(context, AppMotion.standard),
+            curve: AppMotion.std,
+            alignment: Alignment.centerRight,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: AnimatedSwitcher(
+                    duration: quick,
+                    layoutBuilder: (current, previous) =>
+                        Stack(alignment: Alignment.centerLeft, children: [...previous, ?current]),
+                    child: Text.rich(
+                      key: ValueKey('$name\u0000$effortText'),
+                      TextSpan(
+                        children: [
+                          TextSpan(text: name),
+                          if (effortText != null)
+                            TextSpan(
+                              text: ' · $effortText',
+                              style: TextStyle(
+                                color: colors.onSurfaceVariant,
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                        ],
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: style,
+                    ),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 2),
-              Icon(AppIcons.expand, size: 15, color: dsh.textTertiary),
-            ],
+                const SizedBox(width: 4),
+                Icon(AppIcons.expand, size: 16, color: colors.onSurfaceVariant),
+              ],
+            ),
           ),
         ),
       ),
@@ -1046,7 +1416,8 @@ class _RemoteModelChip extends StatelessWidget {
   }
 }
 
-/// In-composer model switch pill matching native DSH's [ComposerModelPill] inside `Composer.footer`.
+/// In-composer model pill 1:1 aligned with native `ComposerModelPill`
+/// (clean 36dp stadium pill, plain label `fontSize: 12.5 w400 onSurface`, no trailing chevron).
 class _RemoteComposerModelPill extends StatelessWidget {
   const _RemoteComposerModelPill({
     required this.selection,
@@ -1062,7 +1433,7 @@ class _RemoteComposerModelPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
-    final name = selection?.shortDisplayName ?? (loading ? '加载模型…' : '选择模型');
+    final name = selection?.shortDisplayName ?? (loading ? '模型…' : '选择模型');
     final effort = selection?.reasoningEffort;
     final effortText = (effort != null && effort.isNotEmpty) ? formatRemoteEffortLabel(effort) : null;
     final label = effortText != null ? '$name $effortText' : name;
@@ -1089,138 +1460,19 @@ class _RemoteComposerModelPill extends StatelessWidget {
               alignment: AlignmentDirectional.centerStart,
               child: FluidTextSwap(
                 value: label,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelMedium?.copyWith(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
-                          color: colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 2),
-                    Icon(AppIcons.expand, size: 14, color: colors.onSurfaceVariant),
-                  ],
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(
+                    fontSize: 12.5,
+                    color: colors.onSurface,
+                    fontWeight: FontWeight.w400,
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-/// Airy DSH-aligned empty state with workspace selector & live quota pill on New Chat.
-class _RemoteEmptyState extends ConsumerWidget {
-  const _RemoteEmptyState({
-    required this.backend,
-    required this.backendDisplay,
-    required this.isNewChat,
-    required this.connected,
-    required this.workspaceName,
-    required this.selectedModelName,
-    required this.headerHeight,
-    required this.onPickWorkspace,
-    required this.onReconnect,
-  });
-
-  final RemoteAgentKind backend;
-  final String backendDisplay;
-  final bool isNewChat;
-  final bool connected;
-  final String? workspaceName;
-  final String? selectedModelName;
-  final double headerHeight;
-  final VoidCallback onPickWorkspace;
-  final VoidCallback onReconnect;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
-    final dsh = DshColors.of(context);
-
-    return Padding(
-      padding: EdgeInsets.fromLTRB(24, headerHeight + 12, 24, 12),
-      child: Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 52,
-              height: 52,
-              decoration: ShapeDecoration(
-                color: colors.primary.withValues(alpha: 0.1),
-                shape: Squircle.border(16),
-              ),
-              child: Icon(
-                backend == RemoteAgentKind.codex ? Icons.terminal_rounded : Icons.auto_awesome_rounded,
-                size: 26,
-                color: colors.primary,
-              ),
-            ),
-            const SizedBox(height: 14),
-            Text(
-              isNewChat ? '$backendDisplay 新对话' : '开始对话',
-              style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              connected
-                  ? '直接输入消息开始，或右滑打开抽屉、左滑查看会话与文件'
-                  : '当前与电脑主机断开连接，点击下方按钮重连',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13, color: dsh.textTertiary, height: 1.45),
-            ),
-            const SizedBox(height: 16),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              alignment: WrapAlignment.center,
-              children: [
-                if (isNewChat && connected)
-                  GlassSurface(
-                    tier: GlassTier.pill,
-                    stadium: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    onTap: onPickWorkspace,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.folder_outlined, size: 15, color: colors.primary),
-                        const SizedBox(width: 6),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 160),
-                          child: Text(
-                            workspaceName ?? '选择工作区',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: colors.onSurface),
-                          ),
-                        ),
-                        const SizedBox(width: 2),
-                        Icon(AppIcons.expand, size: 14, color: dsh.textTertiary),
-                      ],
-                    ),
-                  ),
-                if (isNewChat && connected)
-                  RemoteQuotaCapsule(selectedModelName: selectedModelName),
-                if (!connected)
-                  FilledButton.tonalIcon(
-                    onPressed: onReconnect,
-                    icon: const Icon(Icons.refresh_rounded, size: 17),
-                    label: const Text('重新连接主机'),
-                  ),
-              ],
-            ),
-          ],
         ),
       ),
     );
@@ -1257,26 +1509,24 @@ class _UnifiedChatEntry extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final dsh = DshColors.of(context);
 
     // 1. User message -> native DSH UserBubble + native showMessageMenu on long press
     if (entry.role == RemoteMessageRole.user) {
       final hasVisualAttachments = entry.images.isNotEmpty || entry.filePaths.isNotEmpty;
-      return GestureDetector(
-        onLongPress: entry.text.trim().isNotEmpty ? onMore : null,
-        child: UserBubble(
-          text: entry.text,
-          attachments: !hasVisualAttachments
-              ? null
-              : Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    if (entry.images.isNotEmpty) _ImageStrip(images: entry.images),
-                    if (entry.images.isNotEmpty && entry.filePaths.isNotEmpty) const SizedBox(height: 6),
-                    if (entry.filePaths.isNotEmpty) _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
-                  ],
-                ),
-        ),
+      return UserBubble(
+        text: entry.text,
+        onEdit: entry.text.trim().isNotEmpty ? onMore : null,
+        onQuote: onQuoteSelection,
+        attachments: !hasVisualAttachments
+            ? null
+            : Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  if (entry.images.isNotEmpty) _ImageStrip(images: entry.images),
+                  if (entry.images.isNotEmpty && entry.filePaths.isNotEmpty) const SizedBox(height: 6),
+                  if (entry.filePaths.isNotEmpty) RemoteFilePathChips(paths: entry.filePaths, onTap: onOpenFile),
+                ],
+              ),
       );
     }
 
@@ -1289,417 +1539,23 @@ class _UnifiedChatEntry extends StatelessWidget {
       );
     }
 
-    final hasProcess = entry.reasoning.trim().isNotEmpty || entry.tools.isNotEmpty;
-
-    // 3. Assistant turn -> collapsible DSH TurnProcess (thinking + tools) + selectable MarkdownBody + native ReplyActionRow
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (hasProcess) ...[
-          _RemoteTurnProcess(
-            key: ValueKey('proc-${entry.id}'),
-            reasoning: entry.reasoning,
-            tools: entry.tools,
-            streaming: entry.streaming,
-            hasReplyText: entry.text.isNotEmpty,
-            onOpenFile: onOpenFile,
-            onExpandDetail: onExpandDetail,
-          ),
-          const SizedBox(height: AppSpace.inTurn),
-        ],
-        if (entry.images.isNotEmpty) ...[
-          _ImageStrip(images: entry.images),
-          const SizedBox(height: AppSpace.inTurn),
-        ],
-        if (entry.text.isNotEmpty)
-          MessageSelection(
-            text: entry.text,
-            live: entry.streaming,
-            onQuote: onQuoteSelection,
-            onMore: !entry.streaming ? onMore : null,
-            child: MarkdownBody(text: entry.text, streaming: entry.streaming, replyTypography: true),
-          )
-        else if (entry.streaming && !hasProcess)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
-            child: Row(
-              children: [
-                const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
-                const SizedBox(width: 8),
-                Text('正在等待响应…', style: TextStyle(fontSize: 13.5, color: dsh.textTertiary)),
-              ],
-            ),
-          ),
-        if (entry.filePaths.isNotEmpty) ...[
-          const SizedBox(height: 10),
-          _FilePathChips(paths: entry.filePaths, onTap: onOpenFile),
-        ],
-        if (!entry.streaming && entry.text.isNotEmpty) ...[
-          const SizedBox(height: 2),
-          ReplyActionRow(
-            text: () => entry.text,
-            onBranch: canBranch ? onBranch : null,
-            branching: branching,
-            onRegenerate: isLastAssistant ? onRegenerate : null,
-            regenerating: regenerating,
-            onMore: onMore,
-          ),
-        ],
-      ],
-    );
-  }
-}
-
-/// DSH-aligned collapsible turn process:
-/// - While streaming: shows live [ThinkingPill] and folds completed tools when >= 3 steps run.
-/// - Once finished: smoothly settles into a single quiet summary row (`✓ 已完成 · N 次工具调用 · 1 段思考 ⌄`)
-///   that expands with [ExpandReveal] + [StreamThread] so the final reply stays clean.
-class _RemoteTurnProcess extends StatefulWidget {
-  const _RemoteTurnProcess({
-    super.key,
-    required this.reasoning,
-    required this.tools,
-    required this.streaming,
-    required this.hasReplyText,
-    required this.onOpenFile,
-    required this.onExpandDetail,
-  });
-
-  final String reasoning;
-  final List<RemoteToolStep> tools;
-  final bool streaming;
-  final bool hasReplyText;
-  final ValueChanged<String> onOpenFile;
-  final void Function(String toolId, String detailId) onExpandDetail;
-
-  @override
-  State<_RemoteTurnProcess> createState() => _RemoteTurnProcessState();
-}
-
-class _RemoteTurnProcessState extends State<_RemoteTurnProcess> {
-  bool _expanded = false;
-  bool _liveGroupExpanded = false;
-
-  @override
-  void initState() {
-    super.initState();
-    // Auto-expand finished turns that had a failed tool so errors remain visible immediately.
-    _expanded = !widget.streaming && widget.tools.any((t) => t.isFailed);
-  }
-
-  @override
-  void didUpdateWidget(covariant _RemoteTurnProcess oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    // Smoothly settle (auto-collapse) when a live streaming turn completes cleanly.
-    if (oldWidget.streaming && !widget.streaming && !widget.tools.any((t) => t.isFailed)) {
-      _expanded = false;
-    }
-  }
-
-  String _summaryLabel() {
-    final hasThoughts = widget.reasoning.trim().isNotEmpty;
-    final toolCount = widget.tools.length;
-    final failedCount = widget.tools.where((t) => t.isFailed).length;
-    final parts = <String>[
-      failedCount > 0 ? '包含 $failedCount 个失败步骤' : '已完成',
-      if (toolCount > 0) '$toolCount 次工具调用',
-      if (hasThoughts) '1 段思考',
-    ];
-    return parts.join(' · ');
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final dsh = DshColors.of(context);
-    final hasThoughts = widget.reasoning.trim().isNotEmpty;
-    final tools = widget.tools;
-
-    // 1. Live streaming mode: show ThinkingPill + live tool rows (folding older tools once >= 3 steps)
-    if (widget.streaming) {
-      final foldOlder = tools.length >= 3;
-      final olderTools = foldOlder ? tools.sublist(0, tools.length - 1) : const <RemoteToolStep>[];
-      final visibleTools = foldOlder ? [tools.last] : tools;
-
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (hasThoughts) ...[
-            ThinkingPill(
-              reasoning: widget.reasoning,
-              active: !widget.hasReplyText,
-              streaming: true,
-            ),
-            if (tools.isNotEmpty) const SizedBox(height: 4),
-          ],
-          if (foldOlder) ...[
-            StreamRowFrame(
-              onTap: () => setState(() => _liveGroupExpanded = !_liveGroupExpanded),
-              child: Row(
-                children: [
-                  const StreamLead(child: ToolGlyph(name: 'tool')),
-                  const SizedBox(width: StreamRow.gap),
-                  Expanded(
-                    child: Text(
-                      '已执行 ${olderTools.length} 步工具调用',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: StreamRow.label(context),
-                    ),
-                  ),
-                  StreamChevron(open: _liveGroupExpanded),
-                ],
-              ),
-            ),
-            ExpandReveal(
-              open: _liveGroupExpanded,
-              child: StreamThread(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final tool in olderTools)
-                      _RemoteStreamToolRow(
-                        tool: tool,
-                        onOpenFile: widget.onOpenFile,
-                        onExpandDetail: tool.remoteDetailId == null
-                            ? null
-                            : () => widget.onExpandDetail(tool.id, tool.remoteDetailId!),
-                      ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-          for (final tool in visibleTools)
-            _RemoteStreamToolRow(
-              tool: tool,
-              onOpenFile: widget.onOpenFile,
-              onExpandDetail: tool.remoteDetailId == null
-                  ? null
-                  : () => widget.onExpandDetail(tool.id, tool.remoteDetailId!),
-            ),
-        ],
-      );
-    }
-
-    // 2. Completed turn with ONLY thinking and NO tools -> keep native ThinkingPill directly
-    // (already collapsible with 1-line preview matching DSH!).
-    if (hasThoughts && tools.isEmpty) {
-      return ThinkingPill(reasoning: widget.reasoning, active: false, streaming: false);
-    }
-
-    // 3. Completed turn with tools (and optional thinking) -> DSH TurnProcess summary row + ExpandReveal!
-    final hasFailure = tools.any((t) => t.isFailed);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        StreamRowFrame(
-          onTap: () => setState(() => _expanded = !_expanded),
-          child: Row(
-            children: [
-              StreamLead(
-                child: Icon(
-                  hasFailure ? Icons.error_outline_rounded : AppIcons.done,
-                  size: 15,
-                  color: hasFailure ? scheme.error : dsh.textTertiary,
-                ),
-              ),
-              const SizedBox(width: StreamRow.gap),
-              Expanded(
-                child: Text(
-                  _summaryLabel(),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: StreamRow.label(context)?.copyWith(
-                    color: hasFailure ? scheme.error : dsh.textTertiary,
-                  ),
-                ),
-              ),
-              StreamChevron(open: _expanded),
-            ],
-          ),
-        ),
-        ExpandReveal(
-          open: _expanded,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 2, bottom: 4),
-            child: StreamThread(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (hasThoughts) ...[
-                    ThinkingPill(reasoning: widget.reasoning, active: false, streaming: false),
-                    if (tools.isNotEmpty) const SizedBox(height: 4),
-                  ],
-                  for (final tool in tools)
-                    _RemoteStreamToolRow(
-                      tool: tool,
-                      onOpenFile: widget.onOpenFile,
-                      onExpandDetail: tool.remoteDetailId == null
-                          ? null
-                          : () => widget.onExpandDetail(tool.id, tool.remoteDetailId!),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// Borderless 32dp tool step row matching native DSH-Go's `ToolRow` (`StreamRowFrame` + `ToolGlyph` + `StreamThread`).
-class _RemoteStreamToolRow extends StatefulWidget {
-  const _RemoteStreamToolRow({
-    required this.tool,
-    required this.onOpenFile,
-    this.onExpandDetail,
-  });
-
-  final RemoteToolStep tool;
-  final ValueChanged<String> onOpenFile;
-  final VoidCallback? onExpandDetail;
-
-  @override
-  State<_RemoteStreamToolRow> createState() => _RemoteStreamToolRowState();
-}
-
-class _RemoteStreamToolRowState extends State<_RemoteStreamToolRow> {
-  bool _expanded = false;
-
-  bool get _hasDetail =>
-      (widget.tool.output != null && widget.tool.output!.trim().isNotEmpty) ||
-      widget.tool.filePaths.isNotEmpty ||
-      widget.onExpandDetail != null;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final dsh = DshColors.of(context);
-    final tool = widget.tool;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        StreamRowFrame(
-          onTap: _hasDetail ? () => setState(() => _expanded = !_expanded) : null,
-          child: Row(
-            children: [
-              StreamLead(child: ToolGlyph(name: mapRemoteToolGlyphName(tool.name))),
-              const SizedBox(width: StreamRow.gap),
-              Expanded(
-                child: Text(
-                  tool.name,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: StreamRow.label(context),
-                ),
-              ),
-              const SizedBox(width: 6),
-              if (tool.isRunning)
-                const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.8))
-              else if (tool.isFailed)
-                Icon(Icons.error_outline_rounded, size: 15, color: scheme.error)
-              else if (_hasDetail)
-                StreamChevron(open: _expanded)
-              else
-                Icon(Icons.check_rounded, size: 14, color: dsh.textTertiary),
-            ],
-          ),
-        ),
-        if (_expanded && _hasDetail)
-          Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: StreamThread(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (tool.filePaths.isNotEmpty) ...[
-                    _FilePathChips(paths: tool.filePaths, onTap: widget.onOpenFile),
-                    const SizedBox(height: 6),
-                  ],
-                  if (tool.output != null && tool.output!.trim().isNotEmpty)
-                    Container(
-                      width: double.infinity,
-                      decoration: ShapeDecoration(
-                        color: dsh.codeWellBg,
-                        shape: AppShape.card,
-                      ),
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                      child: CodeBlock(
-                        code: tool.output!.length > 2400 ? '${tool.output!.substring(0, 2400)}…' : tool.output!,
-                        embedded: true,
-                        dense: true,
-                        maxHeight: 240,
-                      ),
-                    ),
-                  if (widget.onExpandDetail != null) ...[
-                    const SizedBox(height: 4),
-                    TextButton.icon(
-                      style: TextButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                      ),
-                      onPressed: widget.onExpandDetail,
-                      icon: const Icon(Icons.unfold_more_rounded, size: 15),
-                      label: const Text('展开完整输出', style: TextStyle(fontSize: 12)),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-}
-
-class _FilePathChips extends StatelessWidget {
-  const _FilePathChips({required this.paths, required this.onTap});
-
-  final List<String> paths;
-  final ValueChanged<String> onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final isDark = scheme.brightness == Brightness.dark;
-    return Wrap(
-      spacing: 6,
-      runSpacing: 6,
-      children: [
-        for (final path in paths.take(6))
-          Material(
-            color: scheme.surfaceContainerHighest.withValues(alpha: isDark ? 0.55 : 0.7),
-            shape: AppShape.outlined(scheme.outlineVariant.withValues(alpha: 0.45), radius: AppShape.sm),
-            child: InkWell(
-              borderRadius: AppShape.radiusSm,
-              onTap: () => onTap(path),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(6, 5, 10, 5),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    FileGlyph(name: remoteWorkspaceBasename(path), size: 20),
-                    const SizedBox(width: 6),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 190),
-                      child: Text(
-                        remoteWorkspaceBasename(path),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: scheme.onSurface),
-                      ),
-                    ),
-                    const SizedBox(width: 3),
-                    Icon(Icons.open_in_new_rounded, size: 12, color: scheme.primary),
-                  ],
-                ),
-              ),
-            ),
-          ),
-      ],
+    // 3. Assistant turn -> 1:1 DSH RemoteAssistantTurn (TypingIndicator handoff, ThinkingPill,
+    // ToolRow, TurnProcess, MarkdownBody(reveal), ExpandReveal ReplyActionRow)
+    return RemoteAssistantTurn(
+      key: ValueKey('turn-${entry.id}'),
+      entry: entry,
+      isLastAssistant: isLastAssistant,
+      canBranch: canBranch,
+      branching: branching,
+      regenerating: regenerating,
+      onOpenFile: onOpenFile,
+      onExpandDetail: onExpandDetail,
+      onMore: onMore,
+      onQuoteSelection: onQuoteSelection,
+      onBranch: onBranch,
+      onRegenerate: onRegenerate,
+      imageBuilder: (images) => _ImageStrip(images: images),
+      fileChipsBuilder: (paths) => RemoteFilePathChips(paths: paths, onTap: onOpenFile),
     );
   }
 }
@@ -1808,7 +1664,7 @@ class _RemoteInlineImageCardState extends ConsumerState<_RemoteInlineImageCard> 
       ),
       alignment: Alignment.center,
       child: _loading
-          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+          ? QuietArc(size: 16, color: scheme.primary)
           : InkWell(
               onTap: _failed ? _loadRemoteBytes : null,
               child: Column(

@@ -23,7 +23,10 @@ import '../state/sessions_state.dart' show currentSessionProvider, sessionsProvi
 import 'agy_acp_adapter.dart';
 import 'codex_remote_adapter.dart';
 import 'local_codex_bridge.dart';
+import 'remote_agent_cache.dart';
 import 'remote_agent_models.dart';
+
+String _stableHostKey(HostRef host) => '${host.kind.name}:${host.id}';
 
 const String _kSelectedAgyBackendPref = 'remote_agents.selected_agy_backend';
 const String _kHiddenAgySessionsPref = 'remote_agents.hidden_agy_sessions';
@@ -362,6 +365,9 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
     }
     final key = _key(host, backend, agyBackend);
     final cached = _cache[key];
+    if (cached == null) {
+      unawaited(_hydrateDiskQuota(key));
+    }
     if (rpc == null) {
       return RemoteQuotaState(snapshot: cached);
     }
@@ -376,7 +382,21 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
   }
 
   String _key(HostRef host, RemoteAgentKind backend, String agyBackend) =>
-      '${host.hashCode}|${backend.name}|${backend == RemoteAgentKind.antigravity ? agyBackend : ''}';
+      '${_stableHostKey(host)}|${backend.name}|${backend == RemoteAgentKind.antigravity ? agyBackend : ''}';
+
+  Future<void> _hydrateDiskQuota(String key) async {
+    final disk = await RemoteAgentDiskCache.readQuota(key);
+    if (!ref.mounted || disk == null) return;
+    _cache.putIfAbsent(key, () => disk);
+    final curKey = _key(
+      ref.read(activeHostProvider),
+      ref.read(remoteAgentBackendProvider),
+      ref.read(remoteAgentAgyBackendProvider),
+    );
+    if (curKey == key && state.snapshot == null) {
+      state = state.copyWith(snapshot: disk);
+    }
+  }
 
   Future<void> refresh({bool force = false}) async {
     final backend = ref.read(remoteAgentBackendProvider);
@@ -396,7 +416,9 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
         RemoteAgentKind.dsh => null,
       };
       if (!ref.mounted || gen != _gen || snap == null) return;
-      _cache[_key(host, backend, agyBackend)] = snap;
+      final key = _key(host, backend, agyBackend);
+      _cache[key] = snap;
+      unawaited(RemoteAgentDiskCache.writeQuota(key, snap));
       state = RemoteQuotaState(snapshot: snap, loading: false, error: null);
     } catch (e) {
       if (!ref.mounted || gen != _gen) return;
@@ -508,7 +530,7 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
       unawaited(_loadHiddenSessions());
     }
 
-    if (backend == RemoteAgentKind.dsh || rpc == null || rpc.isClosed) {
+    if (backend == RemoteAgentKind.dsh) {
       return RemoteAgentCatalogState(
         kind: backend,
         agyBackendId: agyBackendId,
@@ -518,6 +540,19 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
 
     final key = _cacheKey(hostRef, backend, agyBackendId);
     final cached = _cache[key];
+    if (cached == null) {
+      unawaited(_hydrateDiskCatalog(key, backend, agyBackendId));
+    }
+
+    if (rpc == null || rpc.isClosed) {
+      return RemoteAgentCatalogState(
+        kind: backend,
+        agyBackendId: agyBackendId,
+        workspaces: cached?.workspaces ?? const [],
+        conversations: cached?.conversations ?? const [],
+        hiddenSessionIds: _hiddenAgyIds,
+      );
+    }
 
     Future<void>.microtask(refresh);
     return RemoteAgentCatalogState(
@@ -531,7 +566,29 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
   }
 
   String _cacheKey(HostRef host, RemoteAgentKind backend, String agyBackendId) =>
-      '${host.hashCode}|${backend.name}|${backend == RemoteAgentKind.antigravity ? agyBackendId : ''}';
+      '${_stableHostKey(host)}|${backend.name}|${backend == RemoteAgentKind.antigravity ? agyBackendId : ''}';
+
+  Future<void> _hydrateDiskCatalog(String key, RemoteAgentKind backend, String agyBackendId) async {
+    final disk = await RemoteAgentDiskCache.readCatalog(key);
+    if (!ref.mounted || disk == null) return;
+    _cache.putIfAbsent(
+      key,
+      () => _CachedCatalog(workspaces: disk.workspaces, conversations: disk.conversations),
+    );
+    final curKey = _cacheKey(
+      ref.read(activeHostProvider),
+      ref.read(remoteAgentBackendProvider),
+      ref.read(remoteAgentAgyBackendProvider),
+    );
+    if (curKey == key && state.conversations.isEmpty && state.workspaces.isEmpty) {
+      state = state.copyWith(
+        kind: backend,
+        agyBackendId: agyBackendId,
+        workspaces: disk.workspaces,
+        conversations: disk.conversations,
+      );
+    }
+  }
 
   Future<void> _loadHiddenSessions() async {
     try {
@@ -574,9 +631,17 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
         ),
       };
       if (!ref.mounted || gen != _generation) return;
-      _cache[_cacheKey(hostRef, backend, agyBackendId)] = _CachedCatalog(
+      final key = _cacheKey(hostRef, backend, agyBackendId);
+      _cache[key] = _CachedCatalog(
         workspaces: result.workspaces,
         conversations: result.conversations,
+      );
+      unawaited(
+        RemoteAgentDiskCache.writeCatalog(
+          key,
+          workspaces: result.workspaces,
+          conversations: result.conversations,
+        ),
       );
       state = state.copyWith(
         kind: backend,
@@ -702,9 +767,17 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
   void _updateCacheFromState() {
     if (state.kind == RemoteAgentKind.dsh) return;
     final hostRef = ref.read(activeHostProvider);
-    _cache[_cacheKey(hostRef, state.kind, state.agyBackendId)] = _CachedCatalog(
+    final key = _cacheKey(hostRef, state.kind, state.agyBackendId);
+    _cache[key] = _CachedCatalog(
       workspaces: state.workspaces,
       conversations: state.conversations,
+    );
+    unawaited(
+      RemoteAgentDiskCache.writeCatalog(
+        key,
+        workspaces: state.workspaces,
+        conversations: state.conversations,
+      ),
     );
   }
 }
@@ -752,6 +825,7 @@ class RemoteAgentChatState {
     this.hasMoreHistory = false,
     this.oldestSeq,
     this.streaming = false,
+    this.turnStartedAtMs,
     this.uploading = false,
     this.uploadStatus,
     this.activeTurnId,
@@ -775,6 +849,7 @@ class RemoteAgentChatState {
   final bool hasMoreHistory;
   final int? oldestSeq;
   final bool streaming;
+  final int? turnStartedAtMs;
   final bool uploading;
   final String? uploadStatus;
   final String? activeTurnId;
@@ -805,6 +880,7 @@ class RemoteAgentChatState {
     bool? hasMoreHistory,
     Object? oldestSeq = _sentinel,
     bool? streaming,
+    Object? turnStartedAtMs = _sentinel,
     bool? uploading,
     Object? uploadStatus = _sentinel,
     Object? activeTurnId = _sentinel,
@@ -826,6 +902,7 @@ class RemoteAgentChatState {
       hasMoreHistory: hasMoreHistory ?? this.hasMoreHistory,
       oldestSeq: identical(oldestSeq, _sentinel) ? this.oldestSeq : oldestSeq as int?,
       streaming: streaming ?? this.streaming,
+      turnStartedAtMs: identical(turnStartedAtMs, _sentinel) ? this.turnStartedAtMs : turnStartedAtMs as int?,
       uploading: uploading ?? this.uploading,
       uploadStatus: identical(uploadStatus, _sentinel) ? this.uploadStatus : uploadStatus as String?,
       activeTurnId: identical(activeTurnId, _sentinel) ? this.activeTurnId : activeTurnId as String?,
@@ -1000,9 +1077,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       conv?.backendId ?? ref.read(remoteAgentAgyBackendProvider);
 
   String _sessionKey(RemoteAgentConversation conv) =>
-      '${conv.kind.name}|${conv.kind == RemoteAgentKind.antigravity ? _activeAgyBackend(conv) : ''}|${conv.id}';
+      '${_stableHostKey(ref.read(activeHostProvider))}|${conv.kind.name}|${conv.kind == RemoteAgentKind.antigravity ? _activeAgyBackend(conv) : ''}|${conv.id}';
 
-  void _saveCurrentSnapshot() {
+  String _modelsCacheKey(RemoteAgentKind kind, [String? agyBackend]) =>
+      '${_stableHostKey(ref.read(activeHostProvider))}|${kind.name}|${kind == RemoteAgentKind.antigravity ? (agyBackend ?? ref.read(remoteAgentAgyBackendProvider)) : ''}';
+
+  void _saveCurrentSnapshot({bool persistToDisk = false}) {
     final conv = state.conversation;
     if (conv == null || state.loading) return;
     final key = _sessionKey(conv);
@@ -1021,11 +1101,27 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     while (_sessionCache.length > _kMaxCachedSessions) {
       _sessionCache.remove(_sessionCache.keys.first);
     }
+    if (persistToDisk && !state.streaming && state.entries.isNotEmpty) {
+      unawaited(
+        RemoteAgentDiskCache.writeChat(
+          key,
+          DiskCachedChat(
+            conversation: conv,
+            entries: state.entries,
+            hasMoreHistory: state.hasMoreHistory,
+            oldestSeq: state.oldestSeq,
+            selectedModel: state.selectedModel,
+            permissionPreset: state.permissionPreset,
+            currentModeId: state.currentModeId,
+          ),
+        ),
+      );
+    }
   }
 
-  void _setStateAndCache(RemoteAgentChatState next) {
+  void _setStateAndCache(RemoteAgentChatState next, {bool persistToDisk = false}) {
     state = next;
-    _saveCurrentSnapshot();
+    _saveCurrentSnapshot(persistToDisk: persistToDisk);
   }
 
   Future<void> _closeStreams() async {
@@ -1079,11 +1175,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           selectedModel: _defaultCodexSelectionIfReady(conv),
         ),
       );
-      unawaited(_subscribeAndLoadMeta(rpc, conv, seq));
+      await _ensureStreamSubscribed(rpc, conv, seq);
+      unawaited(_loadMetaOnly(rpc, conv, seq));
       return;
     }
 
-    // Fast path 2: LRU cache hit renders instantaneously (0ms) and syncs quietly in background!
+    // Fast path 2: In-memory LRU cache hit renders instantaneously (0ms) and syncs quietly in background!
     final cacheKey = _sessionKey(conv);
     final cached = forceRefresh ? null : _sessionCache[cacheKey];
     if (cached != null) {
@@ -1103,6 +1200,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         hasMoreHistory: cached.hasMoreHistory,
         oldestSeq: cached.oldestSeq,
         streaming: restoredConv.isRunning,
+        turnStartedAtMs: restoredConv.isRunning ? DateTime.now().millisecondsSinceEpoch : null,
         models: cached.models.isNotEmpty
             ? cached.models
             : (conv.kind == RemoteAgentKind.codex ? _cachedCodexModels : const []),
@@ -1111,24 +1209,131 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         currentModeId: cached.currentModeId,
         permissionPreset: cached.permissionPreset,
       );
-      unawaited(_subscribeAndLoadMeta(rpc, restoredConv, seq));
-      unawaited(_backgroundSyncHistory(rpc, restoredConv, seq));
+      unawaited(
+        Future.wait<void>([
+          _subscribeAndLoadMeta(rpc, restoredConv, seq),
+          _backgroundSyncHistory(rpc, restoredConv, seq),
+        ]),
+      );
+      return;
+    }
+
+    // Fast path 3: Disk SWR cache hit (survives cold restarts) — render immediately while syncing live.
+    final diskCached = forceRefresh ? null : await RemoteAgentDiskCache.readChat(cacheKey);
+    if (!ref.mounted || seq != _openSeq) return;
+    if (diskCached != null && diskCached.entries.isNotEmpty) {
+      final restoredConv = diskCached.conversation.copyWith(
+        title: conv.title.isNotEmpty ? conv.title : diskCached.conversation.title,
+        status: conv.status,
+        updatedAtMs: max(conv.updatedAtMs, diskCached.conversation.updatedAtMs),
+      );
+      state = RemoteAgentChatState(
+        conversation: restoredConv,
+        entries: diskCached.entries,
+        loading: false,
+        syncing: true,
+        hasMoreHistory: diskCached.hasMoreHistory,
+        oldestSeq: diskCached.oldestSeq,
+        streaming: restoredConv.isRunning,
+        turnStartedAtMs: restoredConv.isRunning ? DateTime.now().millisecondsSinceEpoch : null,
+        models: conv.kind == RemoteAgentKind.codex
+            ? _cachedCodexModels
+            : (_cachedAgyModelsByBackend[_activeAgyBackend(conv)] ?? const []),
+        selectedModel: diskCached.selectedModel,
+        currentModeId: diskCached.currentModeId,
+        permissionPreset: diskCached.permissionPreset,
+      );
+      unawaited(
+        Future.wait<void>([
+          _subscribeAndLoadMeta(rpc, restoredConv, seq),
+          _backgroundSyncHistory(rpc, restoredConv, seq),
+        ]),
+      );
       return;
     }
 
     state = RemoteAgentChatState(
       conversation: conv,
       loading: true,
-      models: conv.kind == RemoteAgentKind.codex ? _cachedCodexModels : const [],
+      models: conv.kind == RemoteAgentKind.codex
+          ? _cachedCodexModels
+          : (_cachedAgyModelsByBackend[_activeAgyBackend(conv)] ?? const []),
     );
 
+    // Cold open: run history fetch, stream subscription, and model metadata IN PARALLEL
+    // so total time equals max(history, meta) instead of sum(history + stream + meta).
+    unawaited(_subscribeAndLoadMeta(rpc, conv, seq));
     try {
       await _fetchAndApplyLatestHistory(rpc, conv, seq, background: false);
-      if (!ref.mounted || seq != _openSeq) return;
-      unawaited(_subscribeAndLoadMeta(rpc, state.conversation ?? conv, seq));
     } catch (e) {
       if (!ref.mounted || seq != _openSeq) return;
       state = state.copyWith(loading: false, syncing: false, error: _friendlyError(e));
+    }
+  }
+
+  /// Self-heals an open/streaming conversation after the phone wakes from lock/background.
+  Future<void> resumeActiveConversation() async {
+    final rpc = _rpc();
+    final conv = state.conversation;
+    if (rpc == null || rpc.isClosed || conv == null || state.loading) return;
+    final seq = _openSeq;
+    await _ensureStreamSubscribed(rpc, conv, seq);
+    if (!ref.mounted || seq != _openSeq) return;
+    // Sync latest page from host; if the turn finished while phone slept, settle cleanly.
+    if (conv.kind == RemoteAgentKind.codex) {
+      try {
+        final history = await CodexRemoteAdapter(rpc).loadHistory(conv.id, maxMessages: 30);
+        if (!ref.mounted || seq != _openSeq) return;
+        final stillRunning = (history.conversation?.isRunning ?? false) || history.activeTurnId != null;
+        if (!stillRunning && state.streaming) {
+          _setStateAndCache(
+            state.copyWith(
+              conversation: history.conversation ?? state.conversation,
+              entries: history.entries.isNotEmpty ? history.entries : state.entries,
+              streaming: false,
+              turnStartedAtMs: null,
+              activeTurnId: null,
+              syncing: false,
+            ),
+            persistToDisk: true,
+          );
+          unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
+        } else if (!state.streaming && history.entries.isNotEmpty) {
+          _setStateAndCache(
+            state.copyWith(
+              entries: _mergeLatestPage(state.entries, history.entries, keepStreaming: false),
+              syncing: false,
+            ),
+            persistToDisk: true,
+          );
+        }
+      } catch (_) {}
+    } else if (conv.kind == RemoteAgentKind.antigravity) {
+      try {
+        final history = await AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv)).loadHistory(conv.id, maxMessages: 30);
+        if (!ref.mounted || seq != _openSeq) return;
+        if (!history.running && state.streaming) {
+          _setStateAndCache(
+            state.copyWith(
+              entries: history.entries.isNotEmpty ? history.entries : state.entries,
+              streaming: false,
+              turnStartedAtMs: null,
+              activeTurnId: null,
+              syncing: false,
+            ),
+            persistToDisk: true,
+          );
+          unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
+        } else if (!state.streaming && history.entries.isNotEmpty) {
+          _setStateAndCache(
+            state.copyWith(
+              entries: _mergeLatestPage(state.entries, history.entries, keepStreaming: false),
+              syncing: false,
+            ),
+            persistToDisk: true,
+          );
+        }
+      } catch (_) {}
     }
   }
 
@@ -1166,6 +1371,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           ? _minSeq(state.oldestSeq, history.oldestSeq)
           : history.oldestSeq;
 
+      final nowStreaming = state.streaming || updatedConv.isRunning || history.activeTurnId != null;
       _setStateAndCache(
         state.copyWith(
           conversation: updatedConv,
@@ -1174,13 +1380,15 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           syncing: false,
           hasMoreHistory: nextHasMore,
           oldestSeq: nextOldestSeq,
-          streaming: state.streaming || updatedConv.isRunning || history.activeTurnId != null,
+          streaming: nowStreaming,
+          turnStartedAtMs: nowStreaming ? (state.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch) : null,
           activeTurnId: history.activeTurnId ?? state.activeTurnId,
           models: models,
           selectedModel: selectedModel,
           permissionPreset: history.permissionPreset ?? state.permissionPreset,
           error: null,
         ),
+        persistToDisk: !nowStreaming,
       );
     } else if (conv.kind == RemoteAgentKind.antigravity) {
       final backendId = _activeAgyBackend(conv);
@@ -1196,6 +1404,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           ? _minSeq(state.oldestSeq, history.oldestSeq)
           : history.oldestSeq;
 
+      final nowStreaming = state.streaming || history.running;
       _setStateAndCache(
         state.copyWith(
           conversation: updatedConv,
@@ -1204,12 +1413,14 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           syncing: false,
           hasMoreHistory: nextHasMore,
           oldestSeq: nextOldestSeq,
-          streaming: state.streaming || history.running,
+          streaming: nowStreaming,
+          turnStartedAtMs: nowStreaming ? (state.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch) : null,
           permissionPreset: history.permissionPreset ?? state.permissionPreset,
           modes: history.availableModes.isNotEmpty ? history.availableModes : state.modes,
           currentModeId: history.currentModeId ?? state.currentModeId,
           error: null,
         ),
+        persistToDisk: !nowStreaming,
       );
     }
   }
@@ -1241,9 +1452,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     return min(a, b);
   }
 
-  Future<void> _subscribeAndLoadMeta(RemoteRpcClient rpc, RemoteAgentConversation conv, int seq) async {
+  Future<void> _ensureStreamSubscribed(RemoteRpcClient rpc, RemoteAgentConversation conv, int seq) async {
     try {
       if (conv.kind == RemoteAgentKind.codex) {
+        if (_codexStream != null) return;
         final adapter = CodexRemoteAdapter(rpc);
         _codexStream = await adapter.subscribe(
           conv.id,
@@ -1256,9 +1468,8 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
             _finishStreaming();
           },
         );
-        if (!ref.mounted || seq != _openSeq) return;
-        await _loadCodexModels(adapter, seq);
       } else if (conv.kind == RemoteAgentKind.antigravity) {
+        if (_agyStream != null) return;
         final backendId = _activeAgyBackend(conv);
         final adapter = AgyAcpAdapter(rpc, backend: backendId);
         _agyStream = await adapter.subscribe(
@@ -1272,18 +1483,44 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
             _finishStreaming();
           },
         );
-        if (!ref.mounted || seq != _openSeq) return;
-        if (state.models.isEmpty) {
-          await _loadAgyModelsAndModes(adapter, conv.id, seq);
-        }
       }
     } catch (_) {
-      // Background stream/meta errors shouldn't wipe already-rendered history.
+      // Stream subscription errors are surfaced on next RPC send if connection is down.
     }
   }
 
+  Future<void> _loadMetaOnly(RemoteRpcClient rpc, RemoteAgentConversation conv, int seq) async {
+    try {
+      if (!ref.mounted || seq != _openSeq) return;
+      if (conv.kind == RemoteAgentKind.codex) {
+        await _loadCodexModels(CodexRemoteAdapter(rpc), seq);
+      } else if (conv.kind == RemoteAgentKind.antigravity) {
+        if (state.models.isEmpty) {
+          final adapter = AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv));
+          await _loadAgyModelsAndModes(adapter, conv.id, seq);
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _subscribeAndLoadMeta(RemoteRpcClient rpc, RemoteAgentConversation conv, int seq) async {
+    await _ensureStreamSubscribed(rpc, conv, seq);
+    await _loadMetaOnly(rpc, conv, seq);
+  }
+
   Future<void> _loadCodexModels(CodexRemoteAdapter adapter, int seq) async {
-    if (_cachedCodexModels.isNotEmpty) {
+    if (_cachedCodexModels.isEmpty) {
+      final disk = await RemoteAgentDiskCache.readModels(_modelsCacheKey(RemoteAgentKind.codex));
+      if (ref.mounted && seq == _openSeq && disk.isNotEmpty && _cachedCodexModels.isEmpty) {
+        _cachedCodexModels = disk;
+        final sel = _resolveCodexSelection(
+          state.selectedModel?.modelId ?? state.conversation?.model,
+          state.selectedModel?.reasoningEffort,
+          disk,
+        );
+        state = state.copyWith(models: disk, selectedModel: state.selectedModel ?? sel);
+      }
+    } else {
       if (state.models.isEmpty || state.selectedModel == null) {
         final sel = _resolveCodexSelection(
           state.selectedModel?.modelId ?? state.conversation?.model,
@@ -1294,11 +1531,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       }
       return;
     }
-    state = state.copyWith(loadingModels: true);
+    state = state.copyWith(loadingModels: state.models.isEmpty);
     try {
       final models = await adapter.listModels();
       if (!ref.mounted || seq != _openSeq) return;
       _cachedCodexModels = models;
+      unawaited(RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.codex), models));
       final sel = _resolveCodexSelection(
         state.selectedModel?.modelId ?? state.conversation?.model,
         state.selectedModel?.reasoningEffort,
@@ -1334,6 +1572,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       final modes = results[1] as ({String? currentModeId, List<RemoteModeOption> availableModes});
       if (catalog.models.isNotEmpty) {
         _cachedAgyModelsByBackend[adapter.backend] = catalog.models;
+        unawaited(RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), catalog.models));
       }
       _setStateAndCache(
         state.copyWith(
@@ -1465,21 +1704,36 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           reasoningEffort: reasoningEffort,
         );
         if (!ref.mounted) return;
-        final catalog = await adapter.loadSessionModels(conv.id).catchError((Object _) => const AgyModelCatalog());
-        if (!ref.mounted) return;
+        final nextSelection =
+            updated?.copyWith(modelName: resolvedName ?? modelId) ??
+            RemoteModelSelection(
+              modelId: modelId,
+              modelName: resolvedName ?? modelId,
+              reasoningEffort: resolvedEffort,
+            );
         _setStateAndCache(
           state.copyWith(
-            models: catalog.models.isNotEmpty ? catalog.models : state.models,
-            selectedModel:
-                catalog.current ??
-                updated?.copyWith(modelName: resolvedName ?? modelId) ??
-                RemoteModelSelection(
-                  modelId: modelId,
-                  modelName: resolvedName ?? modelId,
-                  reasoningEffort: resolvedEffort,
-                ),
+            selectedModel: nextSelection,
             error: null,
           ),
+        );
+        // Reconcile full catalog quietly in the background instead of blocking the tap.
+        unawaited(
+          adapter.loadSessionModels(conv.id).then((catalog) {
+            if (!ref.mounted || state.conversation?.id != conv.id) return;
+            if (catalog.models.isNotEmpty) {
+              _cachedAgyModelsByBackend[adapter.backend] = catalog.models;
+              unawaited(
+                RemoteAgentDiskCache.writeModels(_modelsCacheKey(RemoteAgentKind.antigravity, adapter.backend), catalog.models),
+              );
+            }
+            _setStateAndCache(
+              state.copyWith(
+                models: catalog.models.isNotEmpty ? catalog.models : state.models,
+                selectedModel: catalog.current ?? state.selectedModel,
+              ),
+            );
+          }).catchError((Object _) {}),
         );
       } catch (e) {
         if (!ref.mounted) return;
@@ -1809,16 +2063,18 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   /// Sends text and/or picked [attachments] (images inline + general files uploaded to workspace).
-  Future<void> sendMessage(
+  /// Returns true once accepted by the backend; returns false on pre-send/upload/RPC failure so
+  /// the caller can losslessly restore the user's draft (mirroring native DSH `_giveBack`).
+  Future<bool> sendMessage(
     String rawText, {
     List<DraftAttachment> attachments = const [],
   }) async {
     final trimmedText = rawText.trim();
-    if (trimmedText.isEmpty && attachments.isEmpty) return;
+    if (trimmedText.isEmpty && attachments.isEmpty) return false;
     final rpc = _rpc();
     if (rpc == null) {
       state = state.copyWith(error: '远程主机未连接');
-      return;
+      return false;
     }
 
     var conv = state.conversation;
@@ -1827,15 +2083,25 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       final pendingPermission = state.permissionPreset;
       final pendingModels = state.models;
       final catalog = ref.read(remoteAgentCatalogProvider);
-      final cwd = catalog.selectedWorkspacePath ?? (catalog.workspaces.isNotEmpty ? catalog.workspaces.first.path : null);
+      final isLocalCodex = ref.read(isLocalCodexModeProvider);
+      final cwd = catalog.selectedWorkspacePath ??
+          (catalog.workspaces.isNotEmpty
+              ? catalog.workspaces.first.path
+              : (isLocalCodex ? ref.read(localCodexProvider).defaultWorkspace : null));
       if (cwd == null || cwd.isEmpty) {
         state = state.copyWith(error: '请先在左侧抽屉或上方工作区胶囊选择一个工作区');
-        return;
+        return false;
       }
-      final created = await ref.read(remoteAgentCatalogProvider.notifier).createConversation(cwd);
-      if (created == null || !ref.mounted) return;
+      RemoteAgentConversation? created;
+      try {
+        created = await ref.read(remoteAgentCatalogProvider.notifier).createConversation(cwd);
+      } catch (e) {
+        if (ref.mounted) state = state.copyWith(error: _friendlyError(e));
+        return false;
+      }
+      if (created == null || !ref.mounted) return false;
       await openConversation(created);
-      if (!ref.mounted) return;
+      if (!ref.mounted) return false;
       conv = state.conversation ?? created;
       // Preserve the model & permission picked on the New Chat screen.
       if (pendingModel != null || pendingPermission != 'workspace-write') {
@@ -1850,13 +2116,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
             pendingModel != null &&
             pendingModel.modelId != 'host-settings') {
           await selectModel(pendingModel.modelId, reasoningEffort: pendingModel.reasoningEffort);
-          if (!ref.mounted) return;
+          if (!ref.mounted) return false;
         }
         if (conv.kind == RemoteAgentKind.antigravity &&
             pendingPermission != null &&
             pendingPermission != 'workspace-write') {
           await selectPermission(pendingPermission);
-          if (!ref.mounted) return;
+          if (!ref.mounted) return false;
         }
       }
     }
@@ -1881,7 +2147,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       try {
         for (var i = 0; i < filesToUpload.length; i++) {
           final file = filesToUpload[i];
-          if (!ref.mounted) return;
+          if (!ref.mounted) return false;
           state = state.copyWith(
             uploading: true,
             uploadStatus: '正在上传 (${i + 1}/${filesToUpload.length}): ${file.name}',
@@ -1890,11 +2156,11 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           uploadedFiles.add(receipt);
         }
       } catch (e) {
-        if (!ref.mounted) return;
+        if (!ref.mounted) return false;
         state = state.copyWith(uploading: false, uploadStatus: null, error: '文件上传失败: ${_friendlyError(e)}');
-        return;
+        return false;
       }
-      if (!ref.mounted) return;
+      if (!ref.mounted) return false;
       state = state.copyWith(uploading: false, uploadStatus: null);
     }
 
@@ -1926,6 +2192,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       ...extractRemoteFilePaths(trimmedText),
     ];
 
+    final previousEntries = state.entries;
     final userEntry = RemoteChatEntry(
       id: 'local-u-${DateTime.now().microsecondsSinceEpoch}',
       role: RemoteMessageRole.user,
@@ -1942,13 +2209,18 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     _setStateAndCache(
       state.copyWith(
         conversation: nonBlankConv,
-        entries: [...state.entries, userEntry, assistantPlaceholder],
+        entries: [...previousEntries, userEntry, assistantPlaceholder],
         streaming: true,
+        turnStartedAtMs: DateTime.now().millisecondsSinceEpoch,
         error: null,
       ),
     );
 
     try {
+      // Always ensure the live event stream is open BEFORE starting a turn so
+      // fast local/LAN streaming frames and turn/completed are never dropped.
+      await _ensureStreamSubscribed(rpc, nonBlankConv, _openSeq);
+      if (!ref.mounted) return false;
       if (nonBlankConv.kind == RemoteAgentKind.codex) {
         final sel = state.selectedModel;
         final skipResume = _resumedCodexThreads.contains(nonBlankConv.id);
@@ -1964,7 +2236,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           skipResume: skipResume,
         );
         _resumedCodexThreads.add(nonBlankConv.id);
-        if (!ref.mounted) return;
+        if (!ref.mounted) return true;
         if (turnId != null) {
           state = state.copyWith(activeTurnId: turnId);
         }
@@ -1978,7 +2250,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           ],
         );
         _loadedAcpSessions.add('${adapter.backend}:${nonBlankConv.id}');
-        if (!ref.mounted) return;
+        if (!ref.mounted) return true;
         if (res.turnId != null) {
           state = state.copyWith(activeTurnId: res.turnId);
         }
@@ -1988,10 +2260,30 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       }
       final updated = nonBlankConv.copyWith(updatedAtMs: DateTime.now().millisecondsSinceEpoch);
       ref.read(remoteAgentCatalogProvider.notifier).upsertConversation(updated);
+      return true;
     } catch (e) {
-      if (!ref.mounted) return;
+      if (!ref.mounted) return false;
+      // Roll back optimistic entries if nothing streamed yet so draft give-back is lossless.
+      final lastEntry = state.entries.isNotEmpty ? state.entries.last : null;
+      final streamedAnything =
+          lastEntry != null &&
+          lastEntry.id == assistantPlaceholder.id &&
+          (lastEntry.text.isNotEmpty || lastEntry.reasoning.isNotEmpty || lastEntry.tools.isNotEmpty);
+      if (!streamedAnything) {
+        _setStateAndCache(
+          state.copyWith(
+            entries: previousEntries,
+            streaming: false,
+            turnStartedAtMs: null,
+            activeTurnId: null,
+            error: _friendlyError(e),
+          ),
+        );
+        return false;
+      }
       _finishStreaming();
       state = state.copyWith(error: _friendlyError(e));
+      return true;
     }
   }
 
@@ -2472,10 +2764,16 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         final paths = {...last.filePaths, ...extractRemoteFilePaths(last.text)}.toList();
         list[list.length - 1] = last.copyWith(streaming: false, filePaths: paths);
       }
-      _setStateAndCache(state.copyWith(entries: list, streaming: false, activeTurnId: null));
+      _setStateAndCache(
+        state.copyWith(entries: list, streaming: false, turnStartedAtMs: null, activeTurnId: null),
+        persistToDisk: true,
+      );
       completed = true;
     } else if (state.streaming || state.activeTurnId != null) {
-      _setStateAndCache(state.copyWith(streaming: false, activeTurnId: null));
+      _setStateAndCache(
+        state.copyWith(streaming: false, turnStartedAtMs: null, activeTurnId: null),
+        persistToDisk: true,
+      );
       completed = true;
     }
     if (completed) {
@@ -2542,7 +2840,24 @@ final remoteAgentChatProvider = NotifierProvider<RemoteAgentChatController, Remo
 
 String _friendlyError(Object e) {
   if (e is RemoteRpcException) {
-    return e.message.isNotEmpty ? '${e.code}: ${e.message}' : e.code;
+    final code = e.code.toUpperCase();
+    final msg = e.message.trim();
+    if (code == 'RPC_TIMEOUT' || code.contains('TIMEOUT')) {
+      return '请求超时，请检查主机或代理网络状态后重试';
+    }
+    if (code == 'TRANSPORT_CLOSED' || code == 'DISCONNECTED') {
+      return '连接已断开，请点击重连恢复';
+    }
+    if (msg.contains('User location is not supported') || code == 'FAILED_PRECONDITION') {
+      return '当前网络地区不受 API 支持（FAILED_PRECONDITION），请切换可用节点后重试';
+    }
+    if (code.contains('AUTH') || code == 'UNAUTHORIZED' || msg.toLowerCase().contains('invalid api key')) {
+      return '认证已失效或凭据无效，请重新登录或检查 API Key';
+    }
+    if (code.contains('RATE_LIMIT') || code.contains('QUOTA')) {
+      return '当前额度或速率已达上限，请稍后再试或切换模型';
+    }
+    return msg.isNotEmpty ? '$msg ($code)' : code;
   }
   return e.toString();
 }

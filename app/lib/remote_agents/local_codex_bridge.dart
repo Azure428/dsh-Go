@@ -26,6 +26,7 @@ class LocalCodexStatus {
     this.authMode = 'none',
     this.baseUrl,
     this.running = false,
+    this.starting = false,
     this.installing = false,
     this.installProgress = 0,
     this.installMessage,
@@ -44,6 +45,7 @@ class LocalCodexStatus {
   final String authMode;
   final String? baseUrl;
   final bool running;
+  final bool starting;
   final bool installing;
   final double installProgress;
   final String? installMessage;
@@ -65,6 +67,7 @@ class LocalCodexStatus {
       authMode: (raw['authMode'] as String?) ?? 'none',
       baseUrl: raw['baseUrl'] as String?,
       running: raw['running'] == true,
+      starting: raw['starting'] == true,
       installing: raw['installing'] == true,
       installProgress: raw['installing'] == true ? (prev?.installProgress ?? 0) : 0,
       installMessage: raw['installing'] == true ? prev?.installMessage : null,
@@ -85,6 +88,7 @@ class LocalCodexStatus {
     String? authMode,
     Object? baseUrl = _lcSentinel,
     bool? running,
+    bool? starting,
     bool? installing,
     double? installProgress,
     Object? installMessage = _lcSentinel,
@@ -103,6 +107,7 @@ class LocalCodexStatus {
       authMode: authMode ?? this.authMode,
       baseUrl: identical(baseUrl, _lcSentinel) ? this.baseUrl : baseUrl as String?,
       running: running ?? this.running,
+      starting: starting ?? this.starting,
       installing: installing ?? this.installing,
       installProgress: installProgress ?? this.installProgress,
       installMessage: identical(installMessage, _lcSentinel) ? this.installMessage : installMessage as String?,
@@ -167,6 +172,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
   final Map<String, Object> _approvalHandleToUpstreamId = {};
   final Map<String, String> _threadCwds = {};
   final Map<String, _PendingUpload> _uploads = {};
+  final Map<String, BytesBuilder> _transfers = {};
 
   @override
   Stream<RemoteEvent> get events => _events.stream;
@@ -231,6 +237,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
         final handle = 'local-approval-${_nextApprovalSeq++}';
         _approvalHandleToUpstreamId[handle] = msg['id']!;
         params['requestHandle'] = handle;
+        params.putIfAbsent('availableDecisions', () => const ['accept', 'decline', 'cancel']);
       }
       final threadId = _extractThreadId(params);
       final frame = <String, Object?>{'method': method, 'params': params};
@@ -239,6 +246,14 @@ class LocalCodexRpcClient implements RemoteRpcClient {
           if (entry.value == threadId && !_events.isClosed) {
             _events.add(RemoteEvent('codex.app.frame', {'streamId': entry.key, 'frame': frame}));
           }
+        }
+      } else if (_streamToThread.length == 1 &&
+          (method.startsWith('turn/') || method.startsWith('item/'))) {
+        // Fallback: route thread-scoped turn/item frames without explicit threadId
+        // to the single active local stream rather than silently dropping them.
+        final entry = _streamToThread.entries.first;
+        if (!_events.isClosed) {
+          _events.add(RemoteEvent('codex.app.frame', {'streamId': entry.key, 'frame': frame}));
         }
       }
     }
@@ -282,6 +297,45 @@ class LocalCodexRpcClient implements RemoteRpcClient {
             ? Map<String, Object?>.from(map['params'] as Map)
             : <String, Object?>{};
         return _handleCodexCall(innerMethod, innerParams, timeout: effectiveTimeout);
+
+      case 'codex.app.transfer.open':
+        final tid = (map['transferId'] as String?) ?? 'local-tx-${_nextStreamSeq++}';
+        _transfers[tid] = BytesBuilder(copy: false);
+        return {'transferId': tid, 'ok': true};
+
+      case 'codex.app.transfer.chunk':
+        final tid = map['transferId'] as String? ?? '';
+        final dataB64 = map['data'] as String? ?? '';
+        final buf = _transfers[tid];
+        if (buf == null) {
+          throw const RemoteRpcException('INVALID_MESSAGE', 'Unknown local transferId', isLocal: true);
+        }
+        buf.add(base64Decode(dataB64));
+        return {'ok': true};
+
+      case 'codex.app.transfer.commit':
+        final tid = map['transferId'] as String? ?? '';
+        final buf = _transfers.remove(tid);
+        if (buf == null) {
+          throw const RemoteRpcException('INVALID_MESSAGE', 'Unknown local transferId', isLocal: true);
+        }
+        final decoded = jsonDecode(utf8.decode(buf.takeBytes()));
+        if (decoded is! Map) {
+          throw const RemoteRpcException('INVALID_MESSAGE', 'Invalid transferred Codex envelope', isLocal: true);
+        }
+        final env = Map<String, Object?>.from(decoded);
+        final innerMethod = env['method'] as String? ?? '';
+        final innerParams = env['params'] is Map
+            ? Map<String, Object?>.from(env['params'] as Map)
+            : <String, Object?>{};
+        final result = await _handleCodexCall(innerMethod, innerParams, timeout: effectiveTimeout);
+        return {'kind': 'inline', 'response': result};
+
+      case 'codex.app.transfer.close':
+      case 'codex.app.transfer.abort':
+        final tid = map['transferId'] as String?;
+        if (tid != null) _transfers.remove(tid);
+        return {'ok': true};
 
       case 'codex.app.stream.open':
         final threadId = map['threadId'] as String? ?? '';
@@ -357,6 +411,14 @@ class LocalCodexRpcClient implements RemoteRpcClient {
     }
   }
 
+  /// Eagerly runs JSON-RPC `initialize` + `initialized` in the background so the
+  /// first user request never waits for handshake latency.
+  Future<void> prewarm() async {
+    try {
+      await _ensureInitialized();
+    } catch (_) {}
+  }
+
   Future<void> _ensureInitialized() async {
     if (_initialized) return;
     _initFuture ??= () async {
@@ -364,7 +426,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
         'initialize',
         {
           'clientInfo': {'name': 'dsh-go-local', 'version': '1.0.0'},
-          'capabilities': <String, Object?>{},
+          'capabilities': <String, Object?>{'experimentalApi': true},
         },
         timeout: const Duration(seconds: 25),
       );
@@ -396,35 +458,57 @@ class LocalCodexRpcClient implements RemoteRpcClient {
     await _ensureInitialized();
 
     if (method == 'project/list') {
-      try {
-        final upstream = await _sendJsonRpc(method, params, timeout: const Duration(seconds: 10));
-        if (upstream is Map && upstream['data'] is List && (upstream['data'] as List).isNotEmpty) {
-          return upstream;
-        }
-      } catch (_) {}
-      return {
-        'data': [
-          {
-            'id': 'local-default-workspace',
-            'name': 'workspace',
+      // On-device PRoot Codex has no separate project manager; respond in 0ms
+      // with `/root/workspace` plus any recorded thread cwds instead of blocking
+      // up to 10s waiting on an unsupported upstream `project/list` RPC.
+      final seen = <String>{defaultWorkspace};
+      final projects = <Map<String, Object?>>[
+        {
+          'id': 'local-default-workspace',
+          'name': 'workspace',
+          'roots': [
+            {'path': defaultWorkspace},
+          ],
+        },
+      ];
+      for (final cwd in _threadCwds.values) {
+        if (cwd.isNotEmpty && seen.add(cwd)) {
+          final seg = cwd.split('/').where((s) => s.isNotEmpty).lastOrNull ?? 'workspace';
+          projects.add({
+            'id': 'local-cwd-${projects.length}',
+            'name': seg,
             'roots': [
-              {'path': defaultWorkspace},
+              {'path': cwd},
             ],
-          },
-        ],
-      };
+          });
+        }
+      }
+      return {'data': projects};
     }
 
     final translated = Map<String, Object?>.from(params);
     // Translate ds-harness-remote's wrapper field `permissionPreset` into PRoot-safe Codex parameters.
     final preset = translated.remove('permissionPreset') as String?;
-    if (method == 'thread/start' || method == 'thread/resume' || method == 'thread/fork' || method == 'turn/start') {
+    final effectiveApproval = preset == 'danger-full-access' ? 'never' : 'on-request';
+    if (method == 'thread/start' || method == 'thread/resume' || method == 'thread/fork') {
       // Android PRoot cannot nest Linux Landlock/seccomp sandboxes; keep approvalPolicy in App UI!
       translated.putIfAbsent('sandbox', () => 'danger-full-access');
-      if (preset == 'danger-full-access') {
-        translated.putIfAbsent('approvalPolicy', () => 'never');
-      } else {
-        translated.putIfAbsent('approvalPolicy', () => 'on-request');
+      translated.putIfAbsent('approvalPolicy', () => effectiveApproval);
+    } else if (method == 'turn/start') {
+      // Codex App Server `turn/start` expects `sandboxPolicy` (object), NOT `sandbox` (string).
+      translated.remove('sandbox');
+      translated.putIfAbsent('sandboxPolicy', () => const <String, Object?>{'type': 'dangerFullAccess'});
+      translated.putIfAbsent('approvalPolicy', () => effectiveApproval);
+      // Map ds-harness-remote inline image shape `{type: image, mediaType, data}` -> `{type: image, url: data:...}`.
+      final rawInput = translated['input'];
+      if (rawInput is List) {
+        translated['input'] = [
+          for (final item in rawInput)
+            if (item is Map && item['type'] == 'image' && item['mediaType'] is String && item['data'] is String)
+              <String, Object?>{'type': 'image', 'url': 'data:${item['mediaType']};base64,${item['data']}'}
+            else
+              item,
+        ];
       }
     }
 
@@ -519,6 +603,9 @@ class LocalCodexRpcClient implements RemoteRpcClient {
     if (params['thread'] is Map && (params['thread'] as Map)['id'] is String) {
       return (params['thread'] as Map)['id'] as String;
     }
+    if (params['turn'] is Map && (params['turn'] as Map)['threadId'] is String) {
+      return (params['turn'] as Map)['threadId'] as String;
+    }
     return null;
   }
 }
@@ -530,12 +617,20 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
 
   StreamSubscription<Object?>? _eventSub;
   LocalCodexRpcClient? _rpcClient;
+  Timer? _prewarmTimer;
+  Timer? _watchdogTimer;
+  DateTime? _startedAt;
+  int _consecutiveCrashes = 0;
+  bool _manualStop = false;
+  bool _prewarmScheduled = false;
 
   LocalCodexRpcClient? get rpcClient => (_rpcClient != null && !_rpcClient!.isClosed) ? _rpcClient : null;
 
   @override
   LocalCodexStatus build() {
     ref.onDispose(() {
+      _prewarmTimer?.cancel();
+      _watchdogTimer?.cancel();
       unawaited(_eventSub?.cancel());
       unawaited(_rpcClient?.close());
       _rpcClient = null;
@@ -545,6 +640,36 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
       Future<void>.microtask(refreshStatus);
     }
     return const LocalCodexStatus();
+  }
+
+  void _maybeSchedulePrewarm(LocalCodexStatus next) {
+    if (_prewarmScheduled || _manualStop) return;
+    if (!next.supported || !next.rootfsInstalled || !next.installed || !next.hasAuth) return;
+    if (next.running || next.starting || next.installing || next.loggingIn) return;
+    _prewarmScheduled = true;
+    // Delay slightly after cold boot so DSH's first frames remain silky 60fps.
+    _prewarmTimer?.cancel();
+    _prewarmTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (!ref.mounted || _manualStop) return;
+      final cur = state;
+      if (cur.installed && cur.hasAuth && !cur.running && !cur.starting && !cur.installing && !cur.loggingIn) {
+        unawaited(start());
+      }
+    });
+  }
+
+  void _scheduleWatchdogRestart() {
+    if (_manualStop || _consecutiveCrashes >= 2) return;
+    final delay = _consecutiveCrashes == 0 ? const Duration(milliseconds: 1500) : const Duration(seconds: 4);
+    _consecutiveCrashes++;
+    _watchdogTimer?.cancel();
+    _watchdogTimer = Timer(delay, () {
+      if (!ref.mounted || _manualStop) return;
+      final cur = state;
+      if (cur.installed && cur.hasAuth && !cur.running && !cur.starting && !cur.loggingIn) {
+        unawaited(start());
+      }
+    });
   }
 
   void _subscribeEvents() {
@@ -593,17 +718,40 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
         if (line != null && line.isNotEmpty) {
           _rpcClient?.handleStdoutLine(line);
         }
+      case 'stderr':
+        final line = (raw['line'] as String?)?.trim();
+        if (line != null && line.isNotEmpty) {
+          final lower = line.toLowerCase();
+          if (lower.contains('error') || lower.contains('failed') || lower.contains('panic')) {
+            state = state.copyWith(lastError: line);
+          }
+        }
       case 'exit':
-        _rpcClient?.markProcessExited();
+        final code = raw['code'];
+        final detail = (raw['error'] as String?)?.trim();
+        final exitMsg = (detail != null && detail.isNotEmpty)
+            ? detail
+            : (code != null && code != 0 ? '本机 Codex 进程异常退出 (code=$code)' : '本机 Codex 已停止');
+        _rpcClient?.markProcessExited(exitMsg);
         _rpcClient = null;
-        state = state.copyWith(running: false);
+        final abnormal = code != null && code != 0;
+        if (abnormal && _startedAt != null && DateTime.now().difference(_startedAt!) > const Duration(seconds: 30)) {
+          _consecutiveCrashes = 0;
+        }
+        state = state.copyWith(
+          running: false,
+          starting: false,
+          lastError: abnormal ? exitMsg : state.lastError,
+        );
+        if (abnormal) _scheduleWatchdogRestart();
     }
   }
 
   void _syncRpcClient(LocalCodexStatus next) {
     if (next.running) {
       if (_rpcClient == null || _rpcClient!.isClosed) {
-        _rpcClient = LocalCodexRpcClient(
+        _startedAt = DateTime.now();
+        final client = LocalCodexRpcClient(
           defaultWorkspace: next.defaultWorkspace,
           sendLine: (line) async {
             await _methods.invokeMethod<bool>('sendLine', {'line': line});
@@ -613,10 +761,25 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
             return res ?? const {};
           },
         );
+        _rpcClient = client;
+        // Eagerly run JSON-RPC handshake right when app-server boots so user
+        // interactions have 0ms handshake overhead.
+        unawaited(client.prewarm());
       }
     } else if (_rpcClient != null) {
       _rpcClient!.markProcessExited('本机 Codex 已停止');
       _rpcClient = null;
+    }
+    _maybeSchedulePrewarm(next);
+  }
+
+  Future<List<String>> fetchDiagnostics() async {
+    try {
+      final raw = await _methods.invokeMethod<List<Object?>>('getDiagnostics');
+      if (raw == null) return const [];
+      return [for (final item in raw) if (item is String) item];
+    } catch (_) {
+      return const [];
     }
   }
 
@@ -650,6 +813,9 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
   }
 
   Future<void> start() async {
+    _manualStop = false;
+    _watchdogTimer?.cancel();
+    state = state.copyWith(starting: true, lastError: null);
     try {
       final res = await _methods.invokeMethod<Map<Object?, Object?>>('start');
       if (!ref.mounted || res == null) return;
@@ -658,14 +824,17 @@ class LocalCodexController extends Notifier<LocalCodexStatus> {
       state = next;
     } on PlatformException catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(running: false, lastError: e.message ?? e.toString());
+      state = state.copyWith(running: false, starting: false, lastError: e.message ?? e.toString());
     } catch (e) {
       if (!ref.mounted) return;
-      state = state.copyWith(running: false, lastError: e.toString());
+      state = state.copyWith(running: false, starting: false, lastError: e.toString());
     }
   }
 
   Future<void> stop() async {
+    _manualStop = true;
+    _prewarmTimer?.cancel();
+    _watchdogTimer?.cancel();
     try {
       final res = await _methods.invokeMethod<Map<Object?, Object?>>('stop');
       if (!ref.mounted || res == null) return;

@@ -72,6 +72,16 @@ class LocalCodexPlugin :
     @Volatile private var deviceCode: String? = null
     private val installing = AtomicBoolean(false)
     private val loggingIn = AtomicBoolean(false)
+    private val starting = AtomicBoolean(false)
+    private val diagnosticLogs = ArrayDeque<String>()
+
+    private fun logDiag(tag: String, msg: String) {
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", Locale.US).format(java.util.Date())
+        synchronized(diagnosticLogs) {
+            if (diagnosticLogs.size >= 60) diagnosticLogs.removeFirst()
+            diagnosticLogs.addLast("[$ts] [$tag] $msg")
+        }
+    }
 
     private val rootfs: File get() = File(appContext.filesDir, "runtime/rootfs")
     private val hostBinDir: File get() = File(rootfs, "root/.local/dsh-codex")
@@ -139,6 +149,7 @@ class LocalCodexPlugin :
             "authMode" to authMode,
             "baseUrl" to savedEnv["baseUrl"],
             "running" to (appServerProcess?.isAlive == true),
+            "starting" to starting.get(),
             "installing" to installing.get(),
             "loggingIn" to loggingIn.get(),
             "deviceUrl" to deviceUrl,
@@ -216,6 +227,10 @@ class LocalCodexPlugin :
                     emitStatus()
                     main.post { result.success(buildStatusMap()) }
                 }
+            }
+            "getDiagnostics" -> {
+                val lines = synchronized(diagnosticLogs) { diagnosticLogs.toList() }
+                result.success(lines)
             }
             "fsList" -> {
                 val path = call.argument<String>("path") ?: GUEST_WORKSPACE
@@ -855,6 +870,13 @@ class LocalCodexPlugin :
                         if (exitCode == 0) {
                             lastError = null
                             stopAppServerInternal()
+                            // Start `codex app-server` immediately on the native side so the
+                            // subsequent `emitStatus()` reports `hasAuth=true, running=true` atomically.
+                            try {
+                                startAppServerInternal()
+                            } catch (e: Throwable) {
+                                lastError = "登录成功，但启动本机 Codex 失败: ${e.message ?: e}"
+                            }
                             emit(mapOf("type" to "deviceLogin", "status" to "success"))
                         } else {
                             val detail = buf.toString()
@@ -902,14 +924,23 @@ class LocalCodexPlugin :
     // -------------------------------------------------------------------------
 
     private fun handleStart(result: MethodChannel.Result) {
+        if (appServerProcess?.isAlive == true) {
+            result.success(buildStatusMap())
+            return
+        }
+        starting.set(true)
+        emitStatus()
         ioExecutor.execute {
             try {
                 startAppServerInternal()
                 lastError = null
+                starting.set(false)
                 emitStatus()
                 main.post { result.success(buildStatusMap()) }
             } catch (e: Throwable) {
                 lastError = e.message ?: e.toString()
+                starting.set(false)
+                logDiag("start", "failed: $lastError")
                 emitStatus()
                 main.post { result.error("START_FAILED", lastError, null) }
             }
@@ -921,6 +952,7 @@ class LocalCodexPlugin :
         require(hostBin.isFile) { "本机 Codex 尚未安装" }
         hostWorkspaceDir.mkdirs()
         ensureDefaultConfig(readSavedEnv()["baseUrl"])
+        logDiag("app-server", "spawning PRoot codex app-server")
 
         val proc = buildProotProcess(
             listOf(GUEST_BIN, "app-server"),
@@ -945,12 +977,19 @@ class LocalCodexPlugin :
             }
         }
 
+        val recentStderr = ArrayDeque<String>()
         thread(name = "dsh-codex-stderr", isDaemon = true) {
             try {
                 BufferedReader(InputStreamReader(proc.errorStream, StandardCharsets.UTF_8)).use { reader ->
                     while (true) {
-                        val line = reader.readLine() ?: break
+                        val rawLine = reader.readLine() ?: break
+                        val line = ANSI_REGEX.replace(rawLine, "").trim()
                         if (line.isNotBlank()) {
+                            logDiag("stderr", line)
+                            synchronized(recentStderr) {
+                                if (recentStderr.size >= 8) recentStderr.removeFirst()
+                                recentStderr.addLast(line)
+                            }
                             emit(mapOf("type" to "stderr", "line" to line))
                         }
                     }
@@ -968,7 +1007,16 @@ class LocalCodexPlugin :
             if (appServerProcess === proc) {
                 appServerProcess = null
                 synchronized(writeLock) { appServerWriter = null }
-                emit(mapOf("type" to "exit", "code" to code))
+                val stderrSummary = synchronized(recentStderr) {
+                    recentStderr.filter { !it.startsWith("WARNING:") }.takeLast(3).joinToString(" | ")
+                }
+                val exitErr = if (code != 0) {
+                    if (stderrSummary.isNotEmpty()) "本机 Codex 进程异常退出 (code=$code): $stderrSummary"
+                    else "本机 Codex 进程异常退出 (code=$code)"
+                } else null
+                if (exitErr != null) lastError = exitErr
+                logDiag("exit", "code=$code ${exitErr ?: "clean"}")
+                emit(mapOf("type" to "exit", "code" to code, "error" to exitErr))
                 emitStatus()
             }
         }

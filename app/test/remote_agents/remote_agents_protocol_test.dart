@@ -9,10 +9,12 @@ import 'dart:typed_data';
 import 'package:dsh_app/remote_agents/agy_acp_adapter.dart';
 import 'package:dsh_app/remote_agents/codex_remote_adapter.dart';
 import 'package:dsh_app/remote_agents/local_codex_bridge.dart';
+import 'package:dsh_app/remote_agents/remote_agent_cache.dart';
 import 'package:dsh_app/remote_agents/remote_agent_models.dart';
 import 'package:dsh_app/remote_agents/remote_agent_state.dart';
 import 'package:dsh_app/remote_agents/remote_agent_upload.dart';
 import 'package:dsh_app/remote_agents/remote_agent_uuid.dart';
+import 'package:dsh_app/remote_agents/ui/remote_agent_chat_widgets.dart' show splitRemoteToolLabel;
 import 'package:dsh_app/state/attachments.dart' show DraftAttachment;
 import 'package:dsh_remote/dsh_remote.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -942,6 +944,36 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect((blocks[1]! as Map)['mimeType'], 'image/png');
       expect((blocks[1]! as Map)['data'], base64Encode(pngBytes));
     });
+
+    test('sendMessage returns false and rolls back optimistic bubble when RPC fails before streaming', () async {
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'codex.app.stream.open') return {'opened': true};
+        if (method == 'codex.app.stream.close') return {'closed': true};
+        if (method == 'codex.app.call') {
+          final inner = (params! as Map)['method'] as String;
+          if (inner == 'model/list') return {'data': <Object>[]};
+          if (inner == 'turn/start') {
+            throw const RemoteRpcException('RPC_TIMEOUT', 'timed out');
+          }
+        }
+        return <String, Object?>{};
+      });
+
+      final container = makeContainer(rpc);
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.codex);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      await chat.openConversation(
+        const RemoteAgentConversation(id: 't-fail', kind: RemoteAgentKind.codex, title: 'Fail Test', isBlank: true),
+      );
+      final ok = await chat.sendMessage('do not lose this draft');
+      expect(ok, isFalse);
+      final s = container.read(remoteAgentChatProvider);
+      expect(s.entries, isEmpty);
+      expect(s.streaming, isFalse);
+      expect(s.error, contains('超时'));
+    });
   });
 
   group('normalizeRemoteFilePath & uploadRemoteWorkspaceFile', () {
@@ -1189,6 +1221,17 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
               'id': id,
               'result': {'thread': {'id': 'local-t1', 'cwd': '/root/workspace', 'name': 'Local Chat'}},
             }));
+          } else if (method == 'turn/start') {
+            final p = msg['params']! as Map<String, Object?>;
+            expect(p.containsKey('sandbox'), isFalse);
+            expect((p['sandboxPolicy']! as Map)['type'], 'dangerFullAccess');
+            expect(p['approvalPolicy'], 'on-request');
+            final inputs = p['input']! as List;
+            expect((inputs[1] as Map)['url'], 'data:image/png;base64,AAAA');
+            client.handleStdoutLine(jsonEncode({
+              'id': id,
+              'result': {'turn': {'id': 'turn-local-1', 'status': 'inProgress'}},
+            }));
           }
         },
       );
@@ -1207,6 +1250,14 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       expect(sent.any((m) => m['method'] == 'initialize'), isTrue);
       expect(sent.any((m) => m['method'] == 'initialized'), isTrue);
 
+      final turnId = await CodexRemoteAdapter(client).sendPrompt(
+        'local-t1',
+        'hello local',
+        images: [(mediaType: 'image/png', bytes: Uint8List.fromList([0, 0, 0]))],
+        skipResume: true,
+      );
+      expect(turnId, 'turn-local-1');
+
       // Simulate server-initiated approval request on stdout
       client.handleStdoutLine(jsonEncode({
         'jsonrpc': '2.0',
@@ -1214,8 +1265,14 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
         'method': 'item/commandExecution/requestApproval',
         'params': {'threadId': 'local-t1', 'command': 'ls -la'},
       }));
-      expect(frames, hasLength(1));
+      // Simulate turn/completed with nested turn.threadId
+      client.handleStdoutLine(jsonEncode({
+        'method': 'turn/completed',
+        'params': {'turn': {'id': 'turn-local-1', 'threadId': 'local-t1', 'status': 'completed'}},
+      }));
+      expect(frames, hasLength(2));
       expect(frames.first['streamId'], streamId);
+      expect(frames.last['streamId'], streamId);
       final frameParams = (frames.first['frame']! as Map)['params']! as Map;
       final handle = frameParams['requestHandle'] as String;
 
@@ -1225,6 +1282,96 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
 
       await sub.cancel();
       await client.close();
+    });
+
+    test('LocalCodexRpcClient responds to project/list immediately without upstream RPC wait', () async {
+      var upstreamCalls = 0;
+      late LocalCodexRpcClient client;
+      client = LocalCodexRpcClient(
+        defaultWorkspace: '/root/workspace',
+        sendLine: (line) async {
+          final msg = Map<String, Object?>.from(jsonDecode(line) as Map);
+          if (msg['method'] == 'initialize') {
+            client.handleStdoutLine(jsonEncode({'id': msg['id'], 'result': <String, Object?>{}}));
+          } else if (msg['method'] == 'project/list') {
+            upstreamCalls++;
+          }
+        },
+      );
+      final res = await client.call('codex.app.call', {'method': 'project/list', 'params': const <String, Object?>{}}) as Map;
+      expect(upstreamCalls, 0);
+      final data = res['data'] as List;
+      expect(data, isNotEmpty);
+      expect(((data.first as Map)['roots'] as List).first, {'path': '/root/workspace'});
+      await client.close();
+    });
+
+    test('RemoteAgentDiskCache round-trips catalog, quota, models, and chat snapshots', () async {
+      await RemoteAgentDiskCache.writeCatalog(
+        'relay:h1|codex|',
+        workspaces: const [RemoteAgentWorkspace(path: '/repo', name: 'repo', updatedAtMs: 100)],
+        conversations: const [
+          RemoteAgentConversation(id: 'c1', kind: RemoteAgentKind.codex, title: 'Saved Chat', updatedAtMs: 200),
+        ],
+      );
+      final cat = await RemoteAgentDiskCache.readCatalog('relay:h1|codex|');
+      expect(cat, isNotNull);
+      expect(cat!.workspaces.single.path, '/repo');
+      expect(cat.conversations.single.title, 'Saved Chat');
+
+      final snap = RemoteQuotaSnapshot(
+        kind: RemoteAgentKind.codex,
+        planType: 'plus',
+        fetchedAt: DateTime.fromMillisecondsSinceEpoch(1700000000000),
+        groups: [
+          RemoteQuotaGroup(
+            name: 'Codex',
+            fiveHour: RemoteQuotaWindow(
+              id: '5h',
+              label: '5h',
+              windowType: '5h',
+              remainingPercent: 84,
+              resetsAt: DateTime.fromMillisecondsSinceEpoch(1700018000000),
+            ),
+          ),
+        ],
+      );
+      await RemoteAgentDiskCache.writeQuota('relay:h1|codex|', snap);
+      final restoredQuota = await RemoteAgentDiskCache.readQuota('relay:h1|codex|');
+      expect(restoredQuota?.planType, 'plus');
+      expect(restoredQuota?.groups.single.fiveHour?.remainingPercent, 84);
+
+      await RemoteAgentDiskCache.writeChat(
+        'relay:h1|codex||c1',
+        const DiskCachedChat(
+          conversation: RemoteAgentConversation(id: 'c1', kind: RemoteAgentKind.codex, title: 'Saved Chat'),
+          entries: [
+            RemoteChatEntry(id: 'u1', role: RemoteMessageRole.user, text: 'hi'),
+            RemoteChatEntry(id: 'a1', role: RemoteMessageRole.assistant, text: 'hello', reasoning: 'think'),
+          ],
+          hasMoreHistory: false,
+          oldestSeq: 1,
+        ),
+      );
+      final restoredChat = await RemoteAgentDiskCache.readChat('relay:h1|codex||c1');
+      expect(restoredChat?.entries.length, 2);
+      expect(restoredChat?.entries.last.reasoning, 'think');
+    });
+
+    test('splitRemoteToolLabel maps Codex & Antigravity tool names to native DSH verb + summary', () {
+      final cmd = splitRemoteToolLabel('命令: flutter test');
+      expect(cmd.verb, '运行');
+      expect(cmd.summary, 'flutter test');
+      expect(cmd.isCode, isTrue);
+
+      final edit = splitRemoteToolLabel('文件变更');
+      expect(edit.verb, '编辑');
+      expect(edit.summary, '');
+
+      final read = splitRemoteToolLabel('read_file lib/main.dart');
+      expect(read.verb, '读取');
+      expect(read.summary, 'lib/main.dart');
+      expect(read.isCode, isTrue);
     });
   });
 }

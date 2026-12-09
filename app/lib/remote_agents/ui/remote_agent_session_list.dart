@@ -9,11 +9,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../state/session_attention_state.dart' show PendingKind;
 import '../../state/session_search.dart' show sessionSearchProvider;
 import '../../ui/common/app_dialog.dart';
 import '../../ui/common/app_sheet.dart';
 import '../../ui/common/capsule_chip.dart';
+import '../../ui/common/empty_view.dart';
 import '../../ui/common/list_page_row.dart';
 import '../../ui/common/row_marks.dart';
 import '../../ui/common/sheet_title_bar.dart';
@@ -24,6 +26,7 @@ import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
 import 'local_codex_setup_sheet.dart';
+import 'remote_agent_chat_widgets.dart' show RemoteSkeletonList;
 
 /// Exact visual counterpart to DSH's `WorkspaceSwitcher` + `DrawerViewButton`
 /// + `DrawerFilterBar` rows in `SessionsDrawer`, sitting above `ScrollEdgeFade`
@@ -163,7 +166,10 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
                     CapsuleChoiceChip(
                       label: filterLabel(f),
                       selected: f == filter,
-                      onSelected: () => ref.read(remoteDrawerFilterProvider.notifier).set(f),
+                      onSelected: () {
+                        Feel.tick();
+                        ref.read(remoteDrawerFilterProvider.notifier).set(f);
+                      },
                     ),
                   ],
                 ],
@@ -380,98 +386,83 @@ class RemoteAgentSessionList extends ConsumerWidget {
     }
 
     Future<void> showConversationMenu(RemoteAgentConversation conv) async {
+      Feel.press();
       await showAppSheet<void>(
         context,
-        glass: true,
+        isScrollControlled: true,
         builder: (sheetCtx) => SafeArea(
           top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.8),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  SheetHeader(conv.title),
+                  SheetGroup(
                     children: [
-                      Text(
-                        conv.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(sheetCtx).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
-                      ),
-                      if (conv.cwd != null && conv.cwd!.isNotEmpty) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          conv.cwd!,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11.5, color: scheme.onSurfaceVariant),
+                      if (conv.kind == RemoteAgentKind.antigravity)
+                        ListTile(
+                          leading: Icon(conv.pinned ? AppIcons.pinActive : AppIcons.pin),
+                          title: Text(conv.pinned ? '取消置顶' : '置顶'),
+                          onTap: () async {
+                            Feel.tick();
+                            Navigator.of(sheetCtx).pop();
+                            try {
+                              await ref.read(remoteAgentCatalogProvider.notifier).togglePinConversation(conv);
+                            } catch (e) {
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败: $e')));
+                              }
+                            }
+                          },
                         ),
-                      ],
+                      ListTile(
+                        leading: const Icon(AppIcons.rename),
+                        title: const Text('重命名'),
+                        onTap: () {
+                          Feel.tick();
+                          Navigator.of(sheetCtx).pop();
+                          unawaited(_promptRename(context, ref, conv));
+                        },
+                      ),
+                      if (conv.cwd != null && conv.cwd!.isNotEmpty)
+                        ListTile(
+                          leading: const Icon(AppIcons.copy),
+                          title: const Text('复制工作区路径'),
+                          subtitle: Text(conv.cwd!, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          onTap: () {
+                            Feel.tick();
+                            Navigator.of(sheetCtx).pop();
+                            unawaited(Clipboard.setData(ClipboardData(text: conv.cwd!)));
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制工作区路径')));
+                            }
+                          },
+                        ),
+                      ListTile(
+                        leading: Icon(
+                          conv.kind == RemoteAgentKind.codex ? AppIcons.archive : Icons.visibility_off_outlined,
+                          color: scheme.error,
+                        ),
+                        title: Text(
+                          conv.kind == RemoteAgentKind.codex ? '归档 / 删除' : '从手机列表隐藏',
+                          style: TextStyle(color: scheme.error),
+                        ),
+                        subtitle: conv.kind == RemoteAgentKind.antigravity
+                            ? const Text('仅在手机端隐藏，可在右上角菜单恢复')
+                            : null,
+                        onTap: () {
+                          Feel.tick();
+                          Navigator.of(sheetCtx).pop();
+                          unawaited(_confirmDeleteOrHide(context, ref, conv));
+                        },
+                      ),
                     ],
                   ),
-                ),
-                ListTile(
-                  leading: const Icon(Icons.edit_outlined, size: 20),
-                  title: const Text('重命名对话'),
-                  shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                  onTap: () {
-                    Navigator.of(sheetCtx).pop();
-                    unawaited(_promptRename(context, ref, conv));
-                  },
-                ),
-                if (conv.kind == RemoteAgentKind.antigravity)
-                  ListTile(
-                    leading: Icon(conv.pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded, size: 20),
-                    title: Text(conv.pinned ? '取消置顶' : '置顶对话'),
-                    shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                    onTap: () async {
-                      Navigator.of(sheetCtx).pop();
-                      try {
-                        await ref.read(remoteAgentCatalogProvider.notifier).togglePinConversation(conv);
-                      } catch (e) {
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败: $e')));
-                        }
-                      }
-                    },
-                  ),
-                if (conv.cwd != null && conv.cwd!.isNotEmpty)
-                  ListTile(
-                    leading: const Icon(Icons.folder_copy_outlined, size: 20),
-                    title: const Text('复制工作区路径'),
-                    shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                    onTap: () {
-                      Navigator.of(sheetCtx).pop();
-                      unawaited(Clipboard.setData(ClipboardData(text: conv.cwd!)));
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制工作区路径')));
-                      }
-                    },
-                  ),
-                ListTile(
-                  leading: Icon(
-                    conv.kind == RemoteAgentKind.codex ? Icons.delete_outline_rounded : Icons.visibility_off_outlined,
-                    size: 20,
-                    color: scheme.error,
-                  ),
-                  title: Text(
-                    conv.kind == RemoteAgentKind.codex ? '归档 / 删除对话' : '从手机列表隐藏',
-                    style: TextStyle(color: scheme.error),
-                  ),
-                  subtitle: conv.kind == RemoteAgentKind.antigravity
-                      ? const Text('仅在手机端隐藏，可在右上角菜单恢复', style: TextStyle(fontSize: 11.5))
-                      : null,
-                  shape: RoundedRectangleBorder(borderRadius: AppShape.radiusMd),
-                  onTap: () {
-                    Navigator.of(sheetCtx).pop();
-                    unawaited(_confirmDeleteOrHide(context, ref, conv));
-                  },
-                ),
-              ],
+                  const SizedBox(height: 12),
+                ],
+              ),
             ),
           ),
         ),
@@ -529,68 +520,63 @@ class RemoteAgentSessionList extends ConsumerWidget {
           ),
         Expanded(
           child: !connected && conversations.isEmpty
-              ? Center(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(14),
-                    child: isLocalCodex
-                        ? const LocalCodexSetupCard(compact: true)
-                        : Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.cloud_off_rounded, size: 28, color: scheme.error),
-                              const SizedBox(height: 8),
-                              Text(
-                                '远程主机连接已断开',
-                                style: TextStyle(color: scheme.onSurface, fontSize: 14, fontWeight: FontWeight.w600),
-                              ),
-                              const SizedBox(height: 10),
-                              FilledButton.tonalIcon(
-                                onPressed: () => unawaited(reconnectRemoteHost(ref)),
-                                icon: const Icon(Icons.refresh_rounded, size: 18),
-                                label: const Text('重新连接主机'),
-                              ),
-                            ],
-                          ),
-                  ),
-                )
-              : catalog.loading && conversations.isEmpty
-              ? const Center(child: SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2)))
-              : conversations.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          searchQuery.isNotEmpty
-                              ? '没有匹配「$searchQuery」的对话'
-                              : filter != RemoteDrawerFilter.all
-                              ? '暂无「${filter.label}」对话'
-                              : '暂无 ${isLocalCodex ? "本机 Codex" : backend.label} 对话',
-                          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5),
+              ? (isLocalCodex
+                    ? const Center(
+                        child: SingleChildScrollView(
+                          padding: EdgeInsets.all(14),
+                          child: LocalCodexSetupCard(compact: true),
                         ),
-                        const SizedBox(height: 10),
-                        if (filter != RemoteDrawerFilter.all)
-                          TextButton(
-                            onPressed: () => ref.read(remoteDrawerFilterProvider.notifier).set(RemoteDrawerFilter.all),
-                            child: const Text('查看全部对话'),
-                          )
-                        else
-                          FilledButton.tonalIcon(
-                            onPressed: startNewConversation,
-                            icon: const Icon(Icons.add_rounded, size: 18),
-                            label: const Text('新建对话'),
-                          ),
-                        if (hiddenCount > 0) ...[
-                          const SizedBox(height: 8),
-                          TextButton(
-                            onPressed: () => ref.read(remoteAgentCatalogProvider.notifier).unhideAllAgyConversations(),
-                            child: Text('恢复 $hiddenCount 条已隐藏对话'),
-                          ),
-                        ],
+                      )
+                    : _RemoteDrawerCentered(
+                        child: EmptyView(
+                          compact: true,
+                          icon: AppIcons.disconnected,
+                          title: '远程主机连接已断开',
+                          message: '点击下方按钮重新连接并刷新对话列表',
+                          actionLabel: '重新连接',
+                          onAction: () {
+                            Feel.tick();
+                            unawaited(reconnectRemoteHost(ref));
+                          },
+                        ),
+                      ))
+              : catalog.loading && conversations.isEmpty
+              ? const RemoteSkeletonList()
+              : conversations.isEmpty
+              ? _RemoteDrawerCentered(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      EmptyView(
+                        compact: true,
+                        icon: filter != RemoteDrawerFilter.all ? AppIcons.search : AppIcons.chat,
+                        title: searchQuery.isNotEmpty
+                            ? '没有匹配「$searchQuery」的对话'
+                            : filter != RemoteDrawerFilter.all
+                            ? '暂无「${filter.label}」对话'
+                            : '还没有 ${isLocalCodex ? "本机 Codex" : backend.label} 对话',
+                        message: filter != RemoteDrawerFilter.all ? null : '点击右上角「新对话」或直接发送消息开始',
+                        actionLabel: filter != RemoteDrawerFilter.all ? '查看全部对话' : '新建对话',
+                        onAction: () {
+                          Feel.tick();
+                          if (filter != RemoteDrawerFilter.all) {
+                            ref.read(remoteDrawerFilterProvider.notifier).set(RemoteDrawerFilter.all);
+                          } else {
+                            startNewConversation();
+                          }
+                        },
+                      ),
+                      if (hiddenCount > 0) ...[
+                        const SizedBox(height: 6),
+                        TextButton(
+                          onPressed: () {
+                            Feel.tick();
+                            ref.read(remoteAgentCatalogProvider.notifier).unhideAllAgyConversations();
+                          },
+                          child: Text('恢复 $hiddenCount 条已隐藏对话'),
+                        ),
                       ],
-                    ),
+                    ],
                   ),
                 )
               : RefreshIndicator(
@@ -759,6 +745,28 @@ class RemoteAgentSessionList extends ConsumerWidget {
                 style: TextStyle(fontSize: 12.5, color: Theme.of(ctx).colorScheme.onSurfaceVariant, height: 1.5),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Keeps drawer empty views in the upper third of the list area (1:1 mirror of `SessionsDrawer._Centered`).
+class _RemoteDrawerCentered extends StatelessWidget {
+  const _RemoteDrawerCentered({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) => SingleChildScrollView(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: constraints.maxHeight),
+          child: Align(
+            alignment: const Alignment(0, -0.4),
+            child: Padding(padding: const EdgeInsets.symmetric(vertical: 24), child: child),
           ),
         ),
       ),

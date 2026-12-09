@@ -7,7 +7,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../ui/common/app_sheet.dart';
+import '../../ui/common/capsule_chip.dart';
+import '../../ui/common/fluid_bits.dart';
+import '../../ui/common/row_marks.dart';
+import '../../ui/common/sheet_title_bar.dart';
 import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
@@ -81,35 +86,28 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(kSheetGutter, 4, 12, 10),
-              child: Row(
-                children: [
-                  Icon(Icons.auto_awesome_rounded, size: 19, color: scheme.primary),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '${backend.label} 模型与思考深度',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                    ),
+            SheetTitleBar(
+              '${backend.label} 模型',
+              actions: [
+                if (_applying || chat.loadingModels)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: QuietArc(size: 16, color: scheme.primary),
+                  )
+                else
+                  IconButton(
+                    tooltip: '刷新模型列表',
+                    iconSize: 19,
+                    onPressed: () {
+                      Feel.tick();
+                      unawaited(ref.read(remoteAgentChatProvider.notifier).refreshModelsAndModes());
+                    },
+                    icon: const Icon(Icons.refresh_rounded),
                   ),
-                  if (_applying || chat.loadingModels)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 10),
-                      child: SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2)),
-                    )
-                  else
-                    IconButton(
-                      tooltip: '刷新模型列表',
-                      iconSize: 19,
-                      onPressed: () => ref.read(remoteAgentChatProvider.notifier).refreshModelsAndModes(),
-                      icon: const Icon(Icons.refresh_rounded),
-                    ),
-                ],
-              ),
+              ],
             ),
 
-            // Reasoning effort selector strip for the currently active model
+            // Reasoning effort selector strip for the currently active model (native CapsuleChoiceChip)
             if (activeModel != null && activeModel.efforts.isNotEmpty) ...[
               Padding(
                 padding: const EdgeInsets.fromLTRB(kSheetGutter, 0, kSheetGutter, 6),
@@ -122,10 +120,13 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                   runSpacing: 8,
                   children: [
                     for (final eff in activeModel.efforts)
-                      _EffortCapsule(
+                      CapsuleChoiceChip(
                         label: eff.label,
                         selected: (selected?.reasoningEffort ?? activeModel.defaultEffort) == eff.id,
-                        onTap: () => _select(activeModel!.id, effort: eff.id),
+                        onSelected: () {
+                          Feel.tick();
+                          unawaited(_select(activeModel!.id, effort: eff.id));
+                        },
                       ),
                   ],
                 ),
@@ -133,9 +134,9 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
             ],
 
             if (chat.loadingModels && chat.models.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 36),
-                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 36),
+                child: Center(child: QuietArc(size: 18, color: scheme.primary)),
               )
             else if (chat.models.isEmpty)
               Padding(
@@ -178,6 +179,7 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                       child: InkWell(
                         borderRadius: AppShape.radiusMd,
                         onTap: () async {
+                          Feel.tick();
                           await _select(model.id, effort: model.defaultEffort);
                           if (context.mounted && model.efforts.isEmpty) {
                             Navigator.of(context).pop();
@@ -243,11 +245,7 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                                 ),
                               ),
                               const SizedBox(width: 10),
-                              Icon(
-                                isCurrent ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
-                                size: 20,
-                                color: isCurrent ? scheme.primary : scheme.onSurfaceVariant.withValues(alpha: 0.5),
-                              ),
+                              RowCheck(visible: isCurrent),
                             ],
                           ),
                         ),
@@ -257,43 +255,6 @@ class _RemoteModelSheetBodyState extends ConsumerState<_RemoteModelSheetBody> {
                 ),
               ),
           ],
-        ),
-      ),
-    );
-  }
-}
-
-class _EffortCapsule extends StatelessWidget {
-  const _EffortCapsule({required this.label, required this.selected, required this.onTap});
-
-  final String label;
-  final bool selected;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final isDark = scheme.brightness == Brightness.dark;
-    return Material(
-      color: selected
-          ? scheme.primary.withValues(alpha: isDark ? 0.3 : 0.14)
-          : scheme.surfaceContainerHighest.withValues(alpha: 0.5),
-      shape: StadiumBorder(
-        side: selected ? BorderSide(color: scheme.primary.withValues(alpha: 0.55), width: 1) : BorderSide.none,
-      ),
-      child: InkWell(
-        customBorder: const StadiumBorder(),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 7),
-          child: Text(
-            label,
-            style: TextStyle(
-              fontSize: 12.5,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              color: selected ? scheme.primary : scheme.onSurfaceVariant,
-            ),
-          ),
         ),
       ),
     );

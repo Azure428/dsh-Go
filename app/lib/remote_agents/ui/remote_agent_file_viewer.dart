@@ -8,12 +8,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../state/attachments.dart' show attachmentPickerProvider;
 import '../../ui/chat/render/code_block.dart';
 import '../../ui/chat/render/markdown_body.dart';
 import '../../ui/chat/widgets/image_gallery.dart' show ZoomableImage;
 import '../../ui/common/app_sheet.dart';
+import '../../ui/common/empty_view.dart';
+import '../../ui/common/fluid_bits.dart';
 import '../../ui/files/file_glyph.dart';
+import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
@@ -176,7 +180,7 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
                   iconSize: 19,
                   onPressed: _uploading ? null : _uploadFiles,
                   icon: _uploading
-                      ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                      ? QuietArc(size: 16, color: scheme.primary)
                       : const Icon(Icons.upload_file_rounded),
                 ),
                 IconButton(
@@ -225,40 +229,34 @@ class _RemoteWorkspaceBrowserSheetState extends ConsumerState<_RemoteWorkspaceBr
 
           Expanded(
             child: _loading
-                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                ? Center(child: QuietArc(size: 18, color: scheme.primary))
                 : _error != null
                 ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(Icons.error_outline_rounded, size: 28, color: scheme.error),
-                          const SizedBox(height: 8),
-                          Text(
-                            _error!,
-                            textAlign: TextAlign.center,
-                            style: TextStyle(fontSize: 13, color: scheme.error),
-                          ),
-                          const SizedBox(height: 12),
-                          FilledButton.tonal(onPressed: () => _load(_currentPath), child: const Text('重试')),
-                        ],
-                      ),
+                    child: EmptyView(
+                      compact: true,
+                      icon: AppIcons.failed,
+                      title: '加载目录失败',
+                      message: _error!,
+                      actionLabel: '重试',
+                      onAction: () {
+                        Feel.tick();
+                        unawaited(_load(_currentPath));
+                      },
                     ),
                   )
                 : _entries.isEmpty
                 ? Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('此目录为空', style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13.5)),
-                        const SizedBox(height: 12),
-                        FilledButton.tonalIcon(
-                          onPressed: _uploading ? null : _uploadFiles,
-                          icon: const Icon(Icons.upload_file_rounded, size: 18),
-                          label: const Text('传文件到工作区'),
-                        ),
-                      ],
+                    child: EmptyView(
+                      compact: true,
+                      icon: AppIcons.folderOpen,
+                      title: '此目录为空',
+                      actionLabel: _uploading ? null : '传文件到工作区',
+                      onAction: _uploading
+                          ? null
+                          : () {
+                              Feel.tick();
+                              unawaited(_uploadFiles());
+                            },
                     ),
                   )
                 : RefreshIndicator(
@@ -501,7 +499,7 @@ class _RemoteFilePreviewPageState extends ConsumerState<RemoteFilePreviewPage> {
         ],
       ),
       body: _loading
-          ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+          ? Center(child: QuietArc(size: 18, color: scheme.primary))
           : _error != null
           ? Center(
               child: Padding(
@@ -568,7 +566,7 @@ class _RemoteFilePreviewPageState extends ConsumerState<RemoteFilePreviewPage> {
                       child: FilledButton.tonalIcon(
                         onPressed: _loadingMore ? null : _loadMoreText,
                         icon: _loadingMore
-                            ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
+                            ? QuietArc(size: 14, color: scheme.primary)
                             : const Icon(Icons.expand_more_rounded, size: 18),
                         label: Text(_loadingMore ? '加载中…' : '加载更多内容'),
                       ),

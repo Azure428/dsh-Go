@@ -7,7 +7,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../feel/feel.dart';
 import '../../ui/common/app_sheet.dart';
+import '../../ui/common/fluid_bits.dart';
+import '../../ui/common/sheet_title_bar.dart';
 import '../../ui/common/status_dot.dart';
 import '../../ui/theme/theme.dart';
 import '../remote_agent_models.dart';
@@ -77,7 +80,10 @@ class RemoteQuotaCapsule extends ConsumerWidget {
       style: headerGlass,
       stadium: true,
       grouped: true,
-      onTap: () => unawaited(showRemoteQuotaSheet(context, ref)),
+      onTap: () {
+        Feel.tick();
+        unawaited(showRemoteQuotaSheet(context, ref));
+      },
       child: ConstrainedBox(
         constraints: BoxConstraints(minHeight: 44, maxWidth: compact ? 104 : 144),
         child: Padding(
@@ -86,11 +92,7 @@ class RemoteQuotaCapsule extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (quotaState.loading && snap == null)
-                const SizedBox(
-                  width: 11,
-                  height: 11,
-                  child: CircularProgressIndicator(strokeWidth: 1.8),
-                )
+                QuietArc(size: 12, color: colors.primary)
               else
                 StatusDot(tone: tone, size: 7),
               const SizedBox(width: 6),
@@ -155,55 +157,32 @@ class _RemoteQuotaSheetBody extends ConsumerWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                Icon(Icons.speed_rounded, size: 20, color: colors.primary),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Row(
-                    children: [
-                      Flexible(
-                        child: Text(
-                          title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
-                        ),
-                      ),
-                      if (snap?.planType != null && snap!.planType!.isNotEmpty) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                          decoration: ShapeDecoration(
-                            color: colors.primary.withValues(alpha: 0.12),
-                            shape: const StadiumBorder(),
-                          ),
-                          child: Text(
-                            snap.planType!.toUpperCase(),
-                            style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: colors.primary),
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
+            SheetTitleBar(
+              snap?.planType != null && snap!.planType!.isNotEmpty
+                  ? '$title · ${snap.planType!.toUpperCase()}'
+                  : title,
+              actions: [
                 if (!connected)
                   TextButton.icon(
                     onPressed: () {
+                      Feel.tick();
                       Navigator.of(context).pop();
                       unawaited(reconnectRemoteHost(ref));
                     },
                     icon: const Icon(Icons.refresh_rounded, size: 16),
-                    label: const Text('重连主机'),
+                    label: const Text('重连'),
                   )
                 else
                   IconButton(
                     tooltip: '立即刷新',
                     onPressed: quotaState.loading
                         ? null
-                        : () => unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true)),
+                        : () {
+                            Feel.tick();
+                            unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
+                          },
                     icon: quotaState.loading
-                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                        ? QuietArc(size: 16, color: colors.primary)
                         : const Icon(Icons.refresh_rounded, size: 20),
                   ),
               ],
@@ -252,9 +231,9 @@ class _RemoteQuotaSheetBody extends ConsumerWidget {
                 ),
               ),
             ] else if (quotaState.loading) ...[
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 28),
-                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 28),
+                child: Center(child: QuietArc(size: 18, color: colors.primary)),
               ),
             ] else ...[
               Material(
@@ -327,7 +306,7 @@ class RemoteQuotaSummaryCard extends ConsumerWidget {
                     ),
                   ),
                   if (quotaState.loading)
-                    const SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.8))
+                    QuietArc(size: 14, color: colors.primary)
                   else
                     Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary),
                 ],
