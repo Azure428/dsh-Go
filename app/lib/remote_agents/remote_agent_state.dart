@@ -11,14 +11,18 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data' show BytesBuilder;
 
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dsh_remote/dsh_remote.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../remote/link_status.dart' show NetworkInspectableHostLink, RelayPath;
+import '../remote/relay/dsh_remote_backend.dart' show DshRemoteRelayBackend;
 import '../state/attachments.dart' show DraftAttachment;
 import '../state/connection_state.dart';
 import '../state/hosts_state.dart';
+import '../state/notify_state.dart' show appForegroundProvider;
 import '../state/sessions_state.dart' show currentSessionProvider, sessionsProvider;
 import 'agy_acp_adapter.dart';
 import 'codex_remote_adapter.dart';
@@ -30,12 +34,362 @@ String _stableHostKey(HostRef host) => '${host.kind.name}:${host.id}';
 
 const String _kSelectedAgyBackendPref = 'remote_agents.selected_agy_backend';
 const String _kHiddenAgySessionsPref = 'remote_agents.hidden_agy_sessions';
+const String _kCustomWorkspacesPrefPrefix = 'remote_agents.custom_workspaces.';
+const String _kForceRelayOnlyPref = 'remote_agents.force_relay_only';
 const int _kMaxCachedSessions = 20;
 const int _kMaxBackgroundStreams = 6; // Host AcpPeerBridge supports up to 16 concurrent streams.
-const Duration _kRemoteKeepaliveInterval = Duration(seconds: 20);
-const Duration _kRemoteKeepaliveIdleThreshold = Duration(seconds: 18);
+// Aligned with RemoteTunnelCarrier.healthInterval (25s) so carrier.probe() deduplicates cleanly
+// and dead half-open sockets are actually closed instead of masked by raw RPC calls.
+const Duration _kRemoteKeepaliveInterval = Duration(seconds: 25);
+const Duration _kRemoteKeepaliveIdleThreshold = Duration(seconds: 22);
+const Duration _kQuotaPollInterval = Duration(seconds: 180);
+const Duration _kQuickResumeSkipThreshold = Duration(seconds: 5);
 const int _kAcpMaxInlineImageBytes = 7500 * 1024; // Host ACP cap is 8 MiB per image.
 const int _kAcpMaxInlineImagesPerPrompt = 4;
+
+/// Returns true when [rawPath] is a clear absolute path outside [rawCwd].
+/// Relative paths or missing [rawCwd] return false so Tier-1 workspace RPC handles them normally.
+@visibleForTesting
+bool isPathOutsideWorkspace(String rawPath, String? rawCwd) {
+  if (rawCwd == null || rawCwd.trim().isEmpty) return false;
+  String clean(String input) {
+    var s = input.trim().replaceAll('\\', '/');
+    while (s.length > 1 && s.endsWith('/') && !RegExp(r'^[a-zA-Z]:/$').hasMatch(s)) {
+      s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
+
+  bool isAbsolutePath(String p) =>
+      p.startsWith('/') || p.startsWith('//') || RegExp(r'^[a-zA-Z]:(/|$)').hasMatch(p);
+
+  final path = clean(rawPath);
+  final cwd = clean(rawCwd);
+  if (path.isEmpty || cwd.isEmpty) return false;
+  if (!isAbsolutePath(path) || !isAbsolutePath(cwd)) return false;
+
+  final isWindowsStyle =
+      RegExp(r'^[a-zA-Z]:(/|$)').hasMatch(path) ||
+      RegExp(r'^[a-zA-Z]:(/|$)').hasMatch(cwd) ||
+      path.startsWith('//') ||
+      cwd.startsWith('//');
+  final cmpPath = isWindowsStyle ? path.toLowerCase() : path;
+  final cmpCwd = isWindowsStyle ? cwd.toLowerCase() : cwd;
+
+  if (cmpPath == cmpCwd) return false;
+  if (cmpCwd.endsWith('/')) {
+    return !cmpPath.startsWith(cmpCwd);
+  }
+  return !cmpPath.startsWith('$cmpCwd/');
+}
+
+/// Persisted preference: force DSH Remote to skip WebRTC P2P/TURN probing and go
+/// straight through the encrypted Relay server (recommended under VPN / strict NAT).
+class RemoteRelayForceOnlyController extends Notifier<bool> {
+  bool _loaded = false;
+  bool _userTouched = false;
+
+  @override
+  bool build() {
+    if (!_loaded) {
+      _loaded = true;
+      unawaited(_restore());
+    }
+    return false;
+  }
+
+  Future<void> _restore() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getBool(_kForceRelayOnlyPref) ?? false;
+      if (!ref.mounted || _userTouched) return;
+      state = saved;
+      syncToActiveBackend();
+    } catch (_) {}
+  }
+
+  void syncToActiveBackend() {
+    try {
+      if (!ref.mounted) return;
+      final host = ref.read(activeHostProvider);
+      if (host.kind != HostKind.relay && !state) return;
+      final backend = ref.read(relayBackendProvider);
+      if (backend is DshRemoteRelayBackend) {
+        backend.direct = !state;
+      }
+    } catch (_) {
+      // Pure unit tests may not register platform secure storage for relayBackendProvider.
+    }
+  }
+
+  Future<void> setForceRelayOnly(bool enabled) async {
+    _userTouched = true;
+    state = enabled;
+    try {
+      final backend = ref.read(relayBackendProvider);
+      if (backend is DshRemoteRelayBackend) {
+        backend.direct = !enabled;
+      }
+    } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_kForceRelayOnlyPref, enabled);
+    } catch (_) {}
+  }
+}
+
+final remoteRelayForceOnlyProvider = NotifierProvider<RemoteRelayForceOnlyController, bool>(
+  RemoteRelayForceOnlyController.new,
+);
+
+enum RemoteSelfCheckStatus { ok, warn, fail }
+
+@immutable
+class RemoteSelfCheckStep {
+  const RemoteSelfCheckStep({
+    required this.title,
+    required this.status,
+    required this.summary,
+    this.detail,
+    this.latencyMs,
+  });
+
+  final String title;
+  final RemoteSelfCheckStatus status;
+  final String summary;
+  final String? detail;
+  final int? latencyMs;
+}
+
+@immutable
+class RemoteConnectionSelfCheckReport {
+  const RemoteConnectionSelfCheckReport({
+    required this.checkedAt,
+    required this.steps,
+    this.vpnDetected = false,
+  });
+
+  final DateTime checkedAt;
+  final List<RemoteSelfCheckStep> steps;
+  final bool vpnDetected;
+
+  bool get allHealthy => steps.every((s) => s.status == RemoteSelfCheckStatus.ok);
+}
+
+/// Runs a 4-stage end-to-end reliability check for the active remote host:
+/// 1) Phone network & VPN / transport policy
+/// 2) Relay link status & actual transport path / RTT
+/// 3) PC `ds-harness-remote` daemon live `carrier.probe()` RTT & version
+/// 4) Active Codex / Antigravity backend capabilities
+Future<RemoteConnectionSelfCheckReport> runRemoteConnectionSelfCheck(WidgetRef ref) async {
+  final steps = <RemoteSelfCheckStep>[];
+  var vpnDetected = false;
+  final forceRelayOnly = ref.read(remoteRelayForceOnlyProvider);
+  final host = ref.read(activeHostProvider);
+
+  // Stage 1: Phone network & VPN detection
+  try {
+    final sw = Stopwatch()..start();
+    final results = await Connectivity().checkConnectivity().timeout(const Duration(seconds: 3));
+    sw.stop();
+    vpnDetected = results.contains(ConnectivityResult.vpn);
+    final names = <String>[
+      if (results.contains(ConnectivityResult.wifi)) 'Wi-Fi',
+      if (results.contains(ConnectivityResult.mobile)) '蜂窝网络',
+      if (results.contains(ConnectivityResult.ethernet)) '以太网',
+      if (vpnDetected) 'VPN',
+    ];
+    final hasNet = names.isNotEmpty && !results.every((r) => r == ConnectivityResult.none);
+    if (!hasNet) {
+      steps.add(
+        RemoteSelfCheckStep(
+          title: '1. 手机网络',
+          status: RemoteSelfCheckStatus.fail,
+          summary: '当前无可用网络连接',
+          detail: '请检查手机 Wi-Fi 或移动数据开关。',
+          latencyMs: sw.elapsedMilliseconds,
+        ),
+      );
+    } else if (vpnDetected && !forceRelayOnly) {
+      steps.add(
+        RemoteSelfCheckStep(
+          title: '1. 手机网络',
+          status: RemoteSelfCheckStatus.warn,
+          summary: '${names.join(' + ')} · 自动直连优先',
+          detail: '检测到 VPN 已开启：WebRTC P2P 打洞可能耗时 8-15 秒，建议开启下方「仅 Relay 中继」。',
+          latencyMs: sw.elapsedMilliseconds,
+        ),
+      );
+    } else {
+      steps.add(
+        RemoteSelfCheckStep(
+          title: '1. 手机网络',
+          status: RemoteSelfCheckStatus.ok,
+          summary: '${names.join(' + ')} · ${forceRelayOnly ? '仅 Relay 中继' : '自动直连优先'}',
+          latencyMs: sw.elapsedMilliseconds,
+        ),
+      );
+    }
+  } catch (_) {
+    steps.add(
+      RemoteSelfCheckStep(
+        title: '1. 手机网络',
+        status: RemoteSelfCheckStatus.warn,
+        summary: forceRelayOnly ? '仅 Relay 中继（网络类型读取受限）' : '自动直连优先（网络类型读取受限）',
+      ),
+    );
+  }
+
+  // Stage 2: Relay link & transport path
+  if (!ref.context.mounted) {
+    return RemoteConnectionSelfCheckReport(checkedAt: DateTime.now(), steps: steps, vpnDetected: vpnDetected);
+  }
+  final linkStatus = ref.read(remoteHostLinkStatusProvider);
+  final link = host.kind == HostKind.relay ? ref.read(hostLinkProvider(host)) : null;
+  if (host.isLocal) {
+    steps.add(
+      const RemoteSelfCheckStep(
+        title: '2. 远程通道',
+        status: RemoteSelfCheckStatus.ok,
+        summary: '当前为本机模式（无需远程中继）',
+      ),
+    );
+  } else if (linkStatus.phase != HostLinkPhase.connected) {
+    steps.add(
+      RemoteSelfCheckStep(
+        title: '2. 远程通道',
+        status: linkStatus.phase == HostLinkPhase.connecting || linkStatus.phase == HostLinkPhase.reconnecting
+            ? RemoteSelfCheckStatus.warn
+            : RemoteSelfCheckStatus.fail,
+        summary: linkStatus.summary,
+        detail: linkStatus.error?.message ?? '请确认电脑未休眠且 `dsh` / `ds-harness-remote` 正在运行。',
+      ),
+    );
+  } else {
+    var path = linkStatus.network?.path ?? linkStatus.path;
+    var rtt = linkStatus.network?.roundTripTime;
+    var fallback = linkStatus.network?.safeFallbackReason;
+    if (link is NetworkInspectableHostLink) {
+      try {
+        final inspected = await (link as NetworkInspectableHostLink).inspectNetwork().timeout(
+          const Duration(seconds: 4),
+        );
+        if (inspected != null) {
+          path = inspected.path ?? path;
+          rtt = inspected.roundTripTime ?? rtt;
+          fallback = inspected.safeFallbackReason ?? fallback;
+        }
+      } catch (_) {}
+    }
+    final pathLabel = path?.label ?? '已连接';
+    final rttLabel = rtt != null ? '${rtt.inMilliseconds}ms' : '未测得 RTT';
+    final warnFallback = fallback != null && path == RelayPath.relay && !forceRelayOnly;
+    steps.add(
+      RemoteSelfCheckStep(
+        title: '2. 远程通道',
+        status: warnFallback ? RemoteSelfCheckStatus.warn : RemoteSelfCheckStatus.ok,
+        summary: '$pathLabel · $rttLabel',
+        detail: warnFallback ? '直连自动回落至中继 ($fallback)，可开启「仅 Relay 中继」避免每次重连等待打洞。' : null,
+        latencyMs: rtt?.inMilliseconds,
+      ),
+    );
+  }
+
+  // Stage 3: PC ds-harness-remote daemon probe
+  if (!ref.context.mounted) {
+    return RemoteConnectionSelfCheckReport(checkedAt: DateTime.now(), steps: steps, vpnDetected: vpnDetected);
+  }
+  final carrier = ref.read(remoteAgentCarrierProvider);
+  final liveSession = carrier?.session;
+  if (host.isLocal) {
+    final local = ref.read(localCodexProvider);
+    steps.add(
+      RemoteSelfCheckStep(
+        title: '3. 本机 Codex 运行时',
+        status: local.running ? RemoteSelfCheckStatus.ok : RemoteSelfCheckStatus.fail,
+        summary: local.running ? '${local.version ?? 'Codex'} 运行中' : '未启动',
+      ),
+    );
+  } else if (carrier == null || carrier.isClosed || liveSession == null || liveSession.isClosed) {
+    steps.add(
+      const RemoteSelfCheckStep(
+        title: '3. 电脑端守护进程',
+        status: RemoteSelfCheckStatus.fail,
+        summary: '未建立加密会话（Session 为空）',
+        detail: '点击下方「重连」或检查电脑端是否息屏休眠 / 断网。',
+      ),
+    );
+  } else {
+    final sw = Stopwatch()..start();
+    bool ok = false;
+    try {
+      ok = await carrier.probe(timeout: const Duration(seconds: 6));
+    } catch (_) {
+      ok = false;
+    }
+    sw.stop();
+    final ver = liveSession.harnessVersion ?? carrier.hostVersion;
+    if (ok) {
+      steps.add(
+        RemoteSelfCheckStep(
+          title: '3. 电脑端守护进程',
+          status: sw.elapsedMilliseconds > 2500 ? RemoteSelfCheckStatus.warn : RemoteSelfCheckStatus.ok,
+          summary: '心跳响应正常 (${sw.elapsedMilliseconds}ms)${ver != null ? ' · v$ver' : ''}',
+          detail: sw.elapsedMilliseconds > 2500 ? '当前链路延迟偏高，建议切换网络或改用 Relay 中继。' : null,
+          latencyMs: sw.elapsedMilliseconds,
+        ),
+      );
+    } else {
+      steps.add(
+        RemoteSelfCheckStep(
+          title: '3. 电脑端守护进程',
+          status: RemoteSelfCheckStatus.fail,
+          summary: '通道探活超时（已自动关闭僵尸连接）',
+          detail: '系统已清理半开连接，正在准备重新握手；若持续失败请检查电脑是否休眠。',
+          latencyMs: sw.elapsedMilliseconds,
+        ),
+      );
+      if (host.kind == HostKind.relay && ref.context.mounted) {
+        ref.read(remoteConnectionProvider(host).notifier).retry();
+      }
+    }
+  }
+
+  // Stage 4: Codex / Antigravity backend capabilities
+  if (!ref.context.mounted) {
+    return RemoteConnectionSelfCheckReport(checkedAt: DateTime.now(), steps: steps, vpnDetected: vpnDetected);
+  }
+  final caps = ref.read(remoteAgentCapabilitiesProvider);
+  final rpc = ref.read(remoteAgentRpcProvider);
+  if (rpc == null || rpc.isClosed) {
+    steps.add(
+      const RemoteSelfCheckStep(
+        title: '4. Agent 后端能力',
+        status: RemoteSelfCheckStatus.fail,
+        summary: 'RPC 通道不可用，无法检测 Codex / Antigravity',
+      ),
+    );
+  } else {
+    final parts = <String>[
+      if (caps.codex) 'Codex 就绪',
+      if (caps.antigravity) 'Antigravity (${caps.agyBackends.length} 个来源)',
+    ];
+    steps.add(
+      RemoteSelfCheckStep(
+        title: '4. Agent 后端能力',
+        status: parts.isNotEmpty ? RemoteSelfCheckStatus.ok : RemoteSelfCheckStatus.warn,
+        summary: parts.isNotEmpty ? parts.join(' · ') : '主机未广播 Codex/Antigravity 能力',
+        detail: parts.isEmpty ? '请确认电脑端 ds-harness-remote 插件版本支持 Codex / ACP。' : null,
+      ),
+    );
+  }
+
+  return RemoteConnectionSelfCheckReport(
+    checkedAt: DateTime.now(),
+    steps: steps,
+    vpnDetected: vpnDetected,
+  );
+}
 
 /// Current [RemoteTunnelCarrier] when connected to a ds-harness-remote host, else null.
 final remoteAgentCarrierProvider = Provider<RemoteTunnelCarrier?>((ref) {
@@ -47,13 +401,44 @@ final remoteAgentCarrierProvider = Provider<RemoteTunnelCarrier?>((ref) {
 });
 
 /// Live [RemoteHostSession] stream from the active [RemoteTunnelCarrier].
+/// Also watches `session.rpc.done` and `carrier.failures` so a sudden transport
+/// drop immediately emits `null` instead of leaving a stale closed RPC in state.
 final remoteAgentHostSessionProvider = StreamProvider<RemoteHostSession?>((ref) {
   final carrier = ref.watch(remoteAgentCarrierProvider);
   if (carrier == null) return Stream<RemoteHostSession?>.value(null);
   return Stream<RemoteHostSession?>.multi((controller) {
-    controller.add(carrier.session);
-    final sub = carrier.sessions.listen(controller.add);
-    controller.onCancel = sub.cancel;
+    RemoteHostSession? current;
+
+    void watchSession(RemoteHostSession? next) {
+      current = next;
+      if (!controller.isClosed) controller.add(next);
+      if (next != null) {
+        unawaited(
+          next.rpc.done
+              .then((_) {
+                if (!controller.isClosed && identical(current, next)) {
+                  current = null;
+                  controller.add(null);
+                }
+              })
+              .catchError((Object _) {}),
+        );
+      }
+    }
+
+    watchSession(carrier.session);
+    final sub = carrier.sessions.listen(watchSession);
+    final failSub = carrier.failures.listen((_) {
+      final live = carrier.session;
+      if (!controller.isClosed && (live == null || live.isClosed) && current != null) {
+        current = null;
+        controller.add(null);
+      }
+    });
+    controller.onCancel = () async {
+      await sub.cancel();
+      await failSub.cancel();
+    };
   });
 });
 
@@ -72,7 +457,8 @@ final remoteAgentRpcProvider = Provider<RemoteRpcClient?>((ref) {
     return ref.read(localCodexProvider.notifier).rpcClient;
   }
   final carrier = ref.watch(remoteAgentCarrierProvider);
-  final session = ref.watch(remoteAgentHostSessionProvider).value ?? carrier?.session;
+  final sessionAsync = ref.watch(remoteAgentHostSessionProvider);
+  final session = sessionAsync.hasValue ? sessionAsync.value : carrier?.session;
   if (session == null || session.isClosed) return null;
   return session.rpc;
 });
@@ -316,6 +702,114 @@ final remoteUnreadIdsProvider = NotifierProvider<RemoteUnreadIdsController, Set<
 );
 
 // ---------------------------------------------------------------------------
+// Live background task snapshots & completion / approval notification events
+// ---------------------------------------------------------------------------
+
+@immutable
+class RemoteBackgroundTask {
+  const RemoteBackgroundTask({
+    required this.key,
+    required this.conversation,
+    required this.startedAtMs,
+    required this.phaseLabel,
+    this.detail,
+    this.pendingApprovalCount = 0,
+    this.toolCount = 0,
+    this.charCount = 0,
+  });
+
+  final String key;
+  final RemoteAgentConversation conversation;
+  final int startedAtMs;
+  final String phaseLabel;
+  final String? detail;
+  final int pendingApprovalCount;
+  final int toolCount;
+  final int charCount;
+
+  bool get needsApproval => pendingApprovalCount > 0;
+
+  String get backendTag => switch (conversation.kind) {
+    RemoteAgentKind.codex => 'Codex',
+    RemoteAgentKind.antigravity => 'Antigravity',
+    RemoteAgentKind.dsh => 'DSH',
+  };
+}
+
+class RemoteBackgroundTasksController extends Notifier<List<RemoteBackgroundTask>> {
+  @override
+  List<RemoteBackgroundTask> build() {
+    ref.watch(activeHostProvider);
+    return const [];
+  }
+
+  void setTasks(List<RemoteBackgroundTask> next) {
+    state = List<RemoteBackgroundTask>.unmodifiable(next);
+  }
+}
+
+final remoteBackgroundTasksProvider =
+    NotifierProvider<RemoteBackgroundTasksController, List<RemoteBackgroundTask>>(
+      RemoteBackgroundTasksController.new,
+    );
+
+enum RemoteBackgroundEventKind { completed, failed, needsApproval }
+
+@immutable
+class RemoteBackgroundEvent {
+  const RemoteBackgroundEvent({
+    required this.id,
+    required this.kind,
+    required this.conversation,
+    required this.title,
+    required this.subtitle,
+    required this.atMs,
+  });
+
+  final int id;
+  final RemoteBackgroundEventKind kind;
+  final RemoteAgentConversation conversation;
+  final String title;
+  final String subtitle;
+  final int atMs;
+}
+
+class RemoteBackgroundEventController extends Notifier<RemoteBackgroundEvent?> {
+  int _nextId = 1;
+
+  @override
+  RemoteBackgroundEvent? build() {
+    ref.watch(activeHostProvider);
+    return null;
+  }
+
+  void publish({
+    required RemoteBackgroundEventKind kind,
+    required RemoteAgentConversation conversation,
+    required String title,
+    required String subtitle,
+  }) {
+    state = RemoteBackgroundEvent(
+      id: _nextId++,
+      kind: kind,
+      conversation: conversation,
+      title: title,
+      subtitle: subtitle,
+      atMs: DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  void dismiss([int? id]) {
+    if (id != null && state?.id != id) return;
+    if (state != null) state = null;
+  }
+}
+
+final remoteBackgroundEventProvider = NotifierProvider<RemoteBackgroundEventController, RemoteBackgroundEvent?>(
+  RemoteBackgroundEventController.new,
+);
+
+// ---------------------------------------------------------------------------
 // Live 5-hour & weekly quota state (Codex + Antigravity)
 // ---------------------------------------------------------------------------
 
@@ -347,6 +841,7 @@ class RemoteQuotaState {
 class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
   final Map<String, RemoteQuotaSnapshot> _cache = {};
   Timer? _pollTimer;
+  DateTime? _lastFetchedAt;
   int _gen = 0;
 
   @override
@@ -354,6 +849,17 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
     ref.onDispose(() {
       _pollTimer?.cancel();
       _pollTimer = null;
+    });
+    // Pause periodic quota polls while phone is locked / in background, and
+    // refresh once upon returning to foreground if cached data is >= 3 min old.
+    ref.listen<bool>(appForegroundProvider, (prev, foreground) {
+      if (prev == false && foreground) {
+        final last = _lastFetchedAt;
+        final stale = last == null || DateTime.now().difference(last) >= _kQuotaPollInterval;
+        if (stale && !ref.read(remoteAgentChatProvider).streaming) {
+          unawaited(refresh(force: false));
+        }
+      }
     });
     final backend = ref.watch(remoteAgentBackendProvider);
     final agyBackend = ref.watch(remoteAgentAgyBackendProvider);
@@ -375,14 +881,18 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
       return RemoteQuotaState(snapshot: cached);
     }
 
-    // Poll quotas every 3 minutes when idle (turns still refresh immediately on completion),
-    // avoiding 7-second `dsh/quotaStatus` RPCs saturating the WebRTC channel every minute.
-    _pollTimer = Timer.periodic(const Duration(seconds: 180), (_) {
-      if (ref.mounted && !ref.read(remoteAgentChatProvider).streaming) {
+    // Poll quotas every 3 minutes when foreground & idle (turns still refresh immediately on completion),
+    // avoiding 7-second `dsh/quotaStatus` RPCs waking the tunnel while the phone is locked overnight.
+    _pollTimer = Timer.periodic(_kQuotaPollInterval, (_) {
+      if (ref.mounted &&
+          ref.read(appForegroundProvider) &&
+          !ref.read(remoteAgentChatProvider).streaming) {
         unawaited(refresh(force: false));
       }
     });
-    Future<void>.microtask(() => refresh(force: false));
+    if (ref.read(appForegroundProvider)) {
+      Future<void>.microtask(() => refresh(force: false));
+    }
     return RemoteQuotaState(snapshot: cached, loading: cached == null);
   }
 
@@ -421,6 +931,7 @@ class RemoteAgentQuotaController extends Notifier<RemoteQuotaState> {
         RemoteAgentKind.dsh => null,
       };
       if (!ref.mounted || gen != _gen || snap == null) return;
+      _lastFetchedAt = DateTime.now();
       final key = _key(host, backend, agyBackend);
       _cache[key] = snap;
       unawaited(RemoteAgentDiskCache.writeQuota(key, snap));
@@ -520,8 +1031,28 @@ const Object _sentinel = Object();
 class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
   int _generation = 0;
   final Map<String, _CachedCatalog> _cache = {};
+  final Map<String, List<RemoteAgentWorkspace>> _customWorkspacesByKey = {};
+  final Set<String> _customWorkspacesLoaded = {};
   Set<String> _hiddenAgyIds = const {};
   bool _hiddenHydrated = false;
+
+  static List<RemoteAgentWorkspace> mergeWorkspaces(
+    List<RemoteAgentWorkspace> remote,
+    List<RemoteAgentWorkspace> custom,
+  ) {
+    if (custom.isEmpty) return remote;
+    final seen = <String>{};
+    final merged = <RemoteAgentWorkspace>[];
+    for (final ws in remote) {
+      final norm = RemoteAgentCatalogState._norm(ws.path);
+      if (seen.add(norm)) merged.add(ws);
+    }
+    for (final ws in custom) {
+      final norm = RemoteAgentCatalogState._norm(ws.path);
+      if (seen.add(norm)) merged.add(ws);
+    }
+    return merged;
+  }
 
   @override
   RemoteAgentCatalogState build() {
@@ -544,16 +1075,23 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     }
 
     final key = _cacheKey(hostRef, backend, agyBackendId);
+    if (_customWorkspacesLoaded.add(key)) {
+      unawaited(_loadCustomWorkspaces(key));
+    }
     final cached = _cache[key];
     if (cached == null) {
       unawaited(_hydrateDiskCatalog(key, backend, agyBackendId));
     }
+    final initialWorkspaces = mergeWorkspaces(
+      cached?.workspaces ?? const [],
+      _customWorkspacesByKey[key] ?? const [],
+    );
 
     if (rpc == null || rpc.isClosed) {
       return RemoteAgentCatalogState(
         kind: backend,
         agyBackendId: agyBackendId,
-        workspaces: cached?.workspaces ?? const [],
+        workspaces: initialWorkspaces,
         conversations: cached?.conversations ?? const [],
         hiddenSessionIds: _hiddenAgyIds,
       );
@@ -563,7 +1101,7 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
     return RemoteAgentCatalogState(
       kind: backend,
       agyBackendId: agyBackendId,
-      workspaces: cached?.workspaces ?? const [],
+      workspaces: initialWorkspaces,
       conversations: cached?.conversations ?? const [],
       hiddenSessionIds: _hiddenAgyIds,
       loading: true,
@@ -573,23 +1111,118 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
   String _cacheKey(HostRef host, RemoteAgentKind backend, String agyBackendId) =>
       '${_stableHostKey(host)}|${backend.name}|${backend == RemoteAgentKind.antigravity ? agyBackendId : ''}';
 
+  String _currentKey() => _cacheKey(
+    ref.read(activeHostProvider),
+    ref.read(remoteAgentBackendProvider),
+    ref.read(remoteAgentAgyBackendProvider),
+  );
+
+  Future<void> _loadCustomWorkspaces(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final paths = prefs.getStringList('$_kCustomWorkspacesPrefPrefix$key') ?? const <String>[];
+      if (!ref.mounted) return;
+      final loaded = [
+        for (final p in paths)
+          if (p.trim().isNotEmpty)
+            RemoteAgentWorkspace(path: p.trim(), name: remoteWorkspaceBasename(p.trim())),
+      ];
+      _customWorkspacesByKey[key] = loaded;
+      if (loaded.isNotEmpty && _currentKey() == key) {
+        final merged = mergeWorkspaces(state.workspaces, loaded);
+        state = state.copyWith(workspaces: merged);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveCustomWorkspaces(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final paths = [for (final ws in _customWorkspacesByKey[key] ?? const <RemoteAgentWorkspace>[]) ws.path];
+      await prefs.setStringList('$_kCustomWorkspacesPrefPrefix$key', paths);
+    } catch (_) {}
+  }
+
+  bool isCustomWorkspace(String path) {
+    final norm = RemoteAgentCatalogState._norm(path);
+    final list = _customWorkspacesByKey[_currentKey()] ?? const <RemoteAgentWorkspace>[];
+    return list.any((w) => RemoteAgentCatalogState._norm(w.path) == norm);
+  }
+
+  /// Adds a user-picked workspace directory for the active host + backend, persists it
+  /// across refreshes & restarts, and selects it immediately (matching native DSH).
+  Future<RemoteAgentWorkspace?> addWorkspace(String rawPath, {bool select = true}) async {
+    final path = rawPath.trim();
+    if (path.isEmpty) return null;
+    final key = _currentKey();
+    final norm = RemoteAgentCatalogState._norm(path);
+    RemoteAgentWorkspace? existing;
+    for (final ws in state.workspaces) {
+      if (RemoteAgentCatalogState._norm(ws.path) == norm) {
+        existing = ws;
+        break;
+      }
+    }
+    final ws =
+        existing ??
+        RemoteAgentWorkspace(
+          path: path,
+          name: remoteWorkspaceBasename(path),
+          updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
+    final custom = [...(_customWorkspacesByKey[key] ?? const <RemoteAgentWorkspace>[])];
+    if (!custom.any((w) => RemoteAgentCatalogState._norm(w.path) == norm)) {
+      custom.add(ws);
+      _customWorkspacesByKey[key] = custom;
+      await _saveCustomWorkspaces(key);
+    }
+    if (!ref.mounted) return ws;
+    final merged = mergeWorkspaces(state.workspaces, _customWorkspacesByKey[key] ?? const []);
+    _cache[key] = _CachedCatalog(workspaces: merged, conversations: state.conversations);
+    state = state.copyWith(
+      workspaces: merged,
+      selectedWorkspacePath: select ? ws.path : state.selectedWorkspacePath,
+    );
+    return ws;
+  }
+
+  /// Removes a manually added custom workspace for the active host + backend.
+  Future<void> removeCustomWorkspace(String rawPath) async {
+    final key = _currentKey();
+    final norm = RemoteAgentCatalogState._norm(rawPath);
+    final custom = [
+      for (final ws in _customWorkspacesByKey[key] ?? const <RemoteAgentWorkspace>[])
+        if (RemoteAgentCatalogState._norm(ws.path) != norm) ws,
+    ];
+    _customWorkspacesByKey[key] = custom;
+    await _saveCustomWorkspaces(key);
+    if (!ref.mounted) return;
+    final remaining = [
+      for (final ws in state.workspaces)
+        if (RemoteAgentCatalogState._norm(ws.path) != norm) ws,
+    ];
+    final selectedCleared =
+        state.selectedWorkspacePath != null && RemoteAgentCatalogState._norm(state.selectedWorkspacePath!) == norm;
+    _cache[key] = _CachedCatalog(workspaces: remaining, conversations: state.conversations);
+    state = state.copyWith(
+      workspaces: remaining,
+      selectedWorkspacePath: selectedCleared ? null : state.selectedWorkspacePath,
+    );
+  }
+
   Future<void> _hydrateDiskCatalog(String key, RemoteAgentKind backend, String agyBackendId) async {
     final disk = await RemoteAgentDiskCache.readCatalog(key);
     if (!ref.mounted || disk == null) return;
+    final mergedWs = mergeWorkspaces(disk.workspaces, _customWorkspacesByKey[key] ?? const []);
     _cache.putIfAbsent(
       key,
-      () => _CachedCatalog(workspaces: disk.workspaces, conversations: disk.conversations),
+      () => _CachedCatalog(workspaces: mergedWs, conversations: disk.conversations),
     );
-    final curKey = _cacheKey(
-      ref.read(activeHostProvider),
-      ref.read(remoteAgentBackendProvider),
-      ref.read(remoteAgentAgyBackendProvider),
-    );
-    if (curKey == key && state.conversations.isEmpty && state.workspaces.isEmpty) {
+    if (_currentKey() == key && state.conversations.isEmpty) {
       state = state.copyWith(
         kind: backend,
         agyBackendId: agyBackendId,
-        workspaces: disk.workspaces,
+        workspaces: mergeWorkspaces(mergedWs, state.workspaces),
         conversations: disk.conversations,
       );
     }
@@ -637,21 +1270,22 @@ class RemoteAgentCatalogController extends Notifier<RemoteAgentCatalogState> {
       };
       if (!ref.mounted || gen != _generation) return;
       final key = _cacheKey(hostRef, backend, agyBackendId);
+      final mergedWorkspaces = mergeWorkspaces(result.workspaces, _customWorkspacesByKey[key] ?? const []);
       _cache[key] = _CachedCatalog(
-        workspaces: result.workspaces,
+        workspaces: mergedWorkspaces,
         conversations: result.conversations,
       );
       unawaited(
         RemoteAgentDiskCache.writeCatalog(
           key,
-          workspaces: result.workspaces,
+          workspaces: mergedWorkspaces,
           conversations: result.conversations,
         ),
       );
       state = state.copyWith(
         kind: backend,
         agyBackendId: agyBackendId,
-        workspaces: result.workspaces,
+        workspaces: mergedWorkspaces,
         conversations: result.conversations,
         loading: false,
         error: null,
@@ -1057,9 +1691,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   // DSH <-> Codex <-> Antigravity returns right back to the open conversation.
   final Map<String, RemoteAgentConversation> _lastConvByBackend = {};
 
-  // Lightweight 20s keepalive heartbeat to prevent 5G/Wi-Fi NAT UDP timeouts on idle relays.
+  // Lightweight keepalive + silent-streaming reconciliation timer.
   Timer? _keepaliveTimer;
   bool _keepaliveInFlight = false;
+  Timer? _bgPublishTimer;
+  int _lastStreamActivityAtMs = 0;
+  int _lastLocalSendAtMs = 0;
 
   /// Number of running Codex/Antigravity conversations currently streaming in background.
   int get backgroundStreamCount => _runningStreams.length;
@@ -1077,11 +1714,16 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   @override
   RemoteAgentChatState build() {
     _ensureKeepaliveTimer();
+    if (ref.read(activeHostProvider).kind == HostKind.relay) {
+      ref.read(remoteRelayForceOnlyProvider.notifier).syncToActiveBackend();
+    }
     ref.onDispose(() {
       _keepaliveTimer?.cancel();
       _keepaliveTimer = null;
+      _bgPublishTimer?.cancel();
+      _bgPublishTimer = null;
       unawaited(_closeStreams());
-      unawaited(_closeAllBackgroundStreams());
+      unawaited(_closeAllBackgroundStreams(notify: false));
     });
     ref.listen<HostRef>(activeHostProvider, (prev, next) {
       if (prev != next) {
@@ -1093,6 +1735,9 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         _recoverOnReconnect.clear();
         _closeStreamsSync();
         unawaited(_closeAllBackgroundStreams());
+        if (next.kind == HostKind.relay) {
+          ref.read(remoteRelayForceOnlyProvider.notifier).syncToActiveBackend();
+        }
       }
     });
     ref.listen<RemoteAgentKind>(remoteAgentBackendProvider, (prev, next) {
@@ -1172,21 +1817,51 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   Future<void> _sendKeepaliveTick() async {
     if (!ref.mounted || _keepaliveInFlight) return;
     final host = ref.read(activeHostProvider);
-    if (host.kind != HostKind.relay) return;
     final backend = ref.read(remoteAgentBackendProvider);
+
+    // Safety-net self-healing: if the foreground UI still thinks a turn is streaming
+    // with no incoming frames for >= 25s (e.g., a dropped prompt_completed / turn/completed
+    // frame), quietly ask the host via `resumeActiveConversation`. If the host confirms
+    // `running: true`, streaming continues undisturbed; if `running: false`, Composer
+    // immediately settles back to idle!
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final silentSince = _lastStreamActivityAtMs > 0 ? _lastStreamActivityAtMs : (state.turnStartedAtMs ?? nowMs);
+    if (state.streaming &&
+        !state.uploading &&
+        !_historySyncInFlight &&
+        state.pendingApprovals.isEmpty &&
+        state.conversation != null &&
+        backend == state.conversation!.kind &&
+        nowMs - silentSince >= 25000) {
+      _lastStreamActivityAtMs = nowMs;
+      unawaited(resumeActiveConversation(forceResubscribe: false));
+    }
+
+    if (host.kind != HostKind.relay) return;
     if (backend == RemoteAgentKind.dsh && _runningStreams.isEmpty) return;
-    final rpc = _rpc();
-    if (rpc == null || rpc.isClosed || state.uploading) return;
-    if (rpc.sinceInbound < _kRemoteKeepaliveIdleThreshold) return;
+    if (state.uploading) return;
+    final carrier = ref.read(remoteAgentCarrierProvider);
+    if (carrier == null || carrier.isClosed) return;
+    final liveSession = carrier.session;
+    if (liveSession == null || liveSession.isClosed) {
+      final phase = ref.read(remoteHostLinkStatusProvider).phase;
+      if (phase != HostLinkPhase.connecting) {
+        ref.read(remoteConnectionProvider(host).notifier).retry();
+      }
+      return;
+    }
+    if (liveSession.rpc.sinceInbound < _kRemoteKeepaliveIdleThreshold) return;
     _keepaliveInFlight = true;
     try {
-      await rpc.call('harness.transport.describe', const <String, Object?>{}, timeout: const Duration(seconds: 8));
-    } on RemoteRpcException catch (e) {
-      if (ref.mounted && (e.code == 'TRANSPORT_CLOSED' || e.code == 'DISCONNECTED')) {
+      // Delegate to RemoteTunnelCarrier.probe() so we share its deduplicated
+      // health probe, run `checkControlHealth()`, and actually tear down half-open
+      // dead sockets instead of masking timeouts with raw RPC calls.
+      final alive = await carrier.probe(timeout: const Duration(seconds: 8));
+      if (!alive && ref.mounted) {
         ref.read(remoteConnectionProvider(host).notifier).retry();
       }
     } catch (_) {
-      // Ignore transient probe timeouts to avoid tearing down a slow but healthy link.
+      // carrier.probe() already handles local transport failures & session teardown cleanly.
     } finally {
       _keepaliveInFlight = false;
     }
@@ -1423,6 +2098,87 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         ),
       );
     }
+    if (streaming && _runningStreams.containsKey(bg.key)) {
+      _publishBackgroundTasks(immediate: false);
+    }
+  }
+
+  void _publishBackgroundTasks({required bool immediate}) {
+    if (!ref.mounted) return;
+    void flush() {
+      _bgPublishTimer?.cancel();
+      _bgPublishTimer = null;
+      if (!ref.mounted) return;
+      final list = <RemoteBackgroundTask>[
+        for (final bg in _runningStreams.values) _snapshotBackgroundTask(bg),
+      ];
+      ref.read(remoteBackgroundTasksProvider.notifier).setTasks(list);
+    }
+
+    if (immediate) {
+      flush();
+      return;
+    }
+    _bgPublishTimer ??= Timer(const Duration(milliseconds: 350), flush);
+  }
+
+  static RemoteBackgroundTask _snapshotBackgroundTask(_BackgroundTurnStream bg) {
+    final last = bg.entries.lastOrNull;
+    final assistant = (last != null && last.role == RemoteMessageRole.assistant) ? last : null;
+    final tools = assistant?.tools ?? const <RemoteToolStep>[];
+    final runningTool = tools.cast<RemoteToolStep?>().lastWhere((t) => t!.isRunning, orElse: () => null);
+    final charCount = assistant?.text.trim().length ?? 0;
+    final reasoningChars = assistant?.reasoning.trim().length ?? 0;
+
+    String phaseLabel;
+    String? detail;
+    if (bg.pendingApprovals.isNotEmpty) {
+      phaseLabel = '等待审批';
+      detail = bg.pendingApprovals.first.toolName;
+    } else if (runningTool != null) {
+      phaseLabel = '执行工具';
+      detail = runningTool.name;
+    } else if (charCount > 0) {
+      phaseLabel = '生成中 · $charCount 字';
+      final trimmed = assistant!.text.trim();
+      final lastLine = trimmed.split('\n').lastWhere((l) => l.trim().isNotEmpty, orElse: () => trimmed).trim();
+      detail = lastLine.length > 48 ? '${lastLine.substring(0, 48)}…' : lastLine;
+    } else if (reasoningChars > 0) {
+      phaseLabel = '思考中…';
+      final trimmed = assistant!.reasoning.trim();
+      final lastLine = trimmed.split('\n').lastWhere((l) => l.trim().isNotEmpty, orElse: () => trimmed).trim();
+      detail = lastLine.length > 48 ? '${lastLine.substring(0, 48)}…' : lastLine;
+    } else if (tools.isNotEmpty) {
+      phaseLabel = '已完成 ${tools.length} 步工具';
+      detail = tools.last.name;
+    } else {
+      phaseLabel = '处理中…';
+    }
+
+    return RemoteBackgroundTask(
+      key: bg.key,
+      conversation: bg.conversation,
+      startedAtMs: bg.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+      phaseLabel: phaseLabel,
+      detail: detail,
+      pendingApprovalCount: bg.pendingApprovals.length,
+      toolCount: tools.length,
+      charCount: charCount,
+    );
+  }
+
+  /// Switches to [conv]'s backend (if needed) and opens [conv] immediately (0ms if running in background).
+  Future<void> openConversationAcrossBackends(RemoteAgentConversation conv) async {
+    ref.read(remoteBackgroundEventProvider.notifier).dismiss();
+    if (conv.kind == RemoteAgentKind.antigravity && conv.backendId != null && conv.backendId!.isNotEmpty) {
+      if (ref.read(remoteAgentAgyBackendProvider) != conv.backendId) {
+        ref.read(remoteAgentAgyBackendProvider.notifier).select(conv.backendId!);
+      }
+    }
+    if (ref.read(remoteAgentBackendProvider) != conv.kind) {
+      ref.read(remoteAgentBackendProvider.notifier).select(conv.kind);
+    }
+    await openConversation(conv);
   }
 
   void _setStateAndCache(RemoteAgentChatState next, {bool persistToDisk = false}) {
@@ -1527,16 +2283,18 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         if (evicted != null) unawaited(evicted.close());
       }
       _syncBackgroundSnapshotToCache(bg, streaming: true);
+      _publishBackgroundTasks(immediate: true);
       ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(bg.conversation, 'running');
       return;
     }
     _closeStreamsSync();
   }
 
-  Future<void> _closeAllBackgroundStreams() async {
+  Future<void> _closeAllBackgroundStreams({bool notify = true}) async {
     if (_runningStreams.isEmpty) return;
     final list = _runningStreams.values.toList();
     _runningStreams.clear();
+    if (notify) _publishBackgroundTasks(immediate: true);
     for (final bg in list) {
       await bg.close();
     }
@@ -1554,6 +2312,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       _recoverOnReconnect[key] = bg.conversation;
       unawaited(bg.close());
     }
+    if (staleKeys.isNotEmpty) _publishBackgroundTasks(immediate: true);
   }
 
   Future<void> _recoverBackgroundConversations(RemoteRpcClient rpc) async {
@@ -1651,8 +2410,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         bg.agyStream = handle;
       }
       _syncBackgroundSnapshotToCache(bg, streaming: true);
+      _publishBackgroundTasks(immediate: true);
     } catch (_) {
       _runningStreams.remove(sessionKey);
+      _publishBackgroundTasks(immediate: true);
     }
   }
 
@@ -1696,6 +2457,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
     if (!_isForegroundSession(sessionKey)) {
       ref.read(remoteUnreadIdsProvider.notifier).markUnread(conv.id);
+      ref.read(remoteBackgroundEventProvider.notifier).publish(
+            kind: RemoteBackgroundEventKind.completed,
+            conversation: conv,
+            title: conv.title.isNotEmpty ? conv.title : '后台任务已完成',
+            subtitle: '已在后台完成回复，点击查看',
+          );
     }
     ref
         .read(remoteAgentCatalogProvider.notifier)
@@ -1707,7 +2474,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     _sessionCache.remove(key);
     _recoverOnReconnect.remove(key);
     final bg = _runningStreams.remove(key);
-    if (bg != null) unawaited(bg.close());
+    if (bg != null) {
+      unawaited(bg.close());
+      _publishBackgroundTasks(immediate: true);
+    }
     final memKey = _backendMemoryKey(ref.read(activeHostProvider), conv.kind, _activeAgyBackend(conv));
     if (_lastConvByBackend[memKey]?.id == conv.id) {
       _lastConvByBackend.remove(memKey);
@@ -1775,10 +2545,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     _detachOrCloseCurrentStreamSync();
 
     final seq = ++_openSeq;
+    _lastLocalSendAtMs = 0;
 
     // Fast path 0: Live background stream hit — re-attach instantaneously (0ms, zero dropped frames)!
     final bg = forceRefresh ? null : _runningStreams.remove(cacheKey);
     if (bg != null) {
+      _publishBackgroundTasks(immediate: true);
       if (identical(bg.rpc, rpc) && !rpc.isClosed && (bg.codexStream != null || bg.agyStream != null)) {
         final restoredConv = bg.conversation.copyWith(
           title: conv.title.isNotEmpty ? conv.title : bg.conversation.title,
@@ -1961,9 +2733,24 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
   }
 
+  bool _hasLiveStreamFor(RemoteAgentConversation conv, RemoteRpcClient rpc) {
+    if (!identical(_streamRpc, rpc)) return false;
+    return switch (conv.kind) {
+      RemoteAgentKind.codex => _codexStream != null,
+      RemoteAgentKind.antigravity => _agyStream != null,
+      RemoteAgentKind.dsh => false,
+    };
+  }
+
   /// Self-heals an open/streaming conversation after the phone wakes from lock/background
   /// or recovers from a transient WebRTC disconnect.
-  Future<void> resumeActiveConversation({bool forceResubscribe = false}) async {
+  ///
+  /// When [awayDuration] is short (< 5s) and the tunnel + live stream are still healthy,
+  /// this skips redundant `stream.close`/`open` + 5s history refetches completely.
+  Future<void> resumeActiveConversation({
+    bool forceResubscribe = false,
+    Duration? awayDuration,
+  }) async {
     final host = ref.read(activeHostProvider);
     final rpc = _rpc();
     final conv = state.conversation;
@@ -1973,45 +2760,89 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         // Immediately skip RelayHostLink's exponential backoff on foreground resume
         // (matching native DSH LocalConnectionController). Once the link recovers,
         // `remoteAgentRpcProvider` triggers `resumeActiveConversation(forceResubscribe: true)`.
-        ref.read(remoteConnectionProvider(host).notifier).retry();
+        if (linkStatus.phase != HostLinkPhase.connecting) {
+          ref.read(remoteConnectionProvider(host).notifier).retry();
+        }
         return;
       }
     }
     if (rpc == null || rpc.isClosed || conv == null || state.loading || _historySyncInFlight) return;
+
+    // Fast path: brief app switch (< 5s) with live stream & recent inbound traffic -> 0ms no-op.
+    if (!forceResubscribe &&
+        awayDuration != null &&
+        awayDuration < _kQuickResumeSkipThreshold &&
+        rpc.sinceInbound < const Duration(seconds: 15) &&
+        _hasLiveStreamFor(conv, rpc)) {
+      return;
+    }
+
+    // For longer background returns on a relay host, verify the tunnel is actually
+    // responsive before kicking off heavy history/stream RPCs. If dead, carrier.probe()
+    // tears down the zombie session and `remoteAgentRpcProvider` handles recovery once.
+    final preSeq = _openSeq;
+    if (host.kind == HostKind.relay &&
+        awayDuration != null &&
+        awayDuration >= _kQuickResumeSkipThreshold &&
+        rpc.sinceInbound >= const Duration(seconds: 4)) {
+      final carrier = ref.read(remoteAgentCarrierProvider);
+      if (carrier != null && !carrier.isClosed && carrier.session != null) {
+        final alive = await carrier.probe(timeout: const Duration(seconds: 6));
+        if (!ref.mounted || preSeq != _openSeq) return;
+        if (!alive) {
+          ref.read(remoteConnectionProvider(host).notifier).retry();
+          return;
+        }
+      }
+    }
+
+    final latestRpc = _rpc();
+    if (latestRpc == null || latestRpc.isClosed || _historySyncInFlight) return;
     final seq = _openSeq;
     final syncId = ++_syncSeq;
     _historySyncInFlight = true;
     _deferredCodexFrames.clear();
     _deferredAgyFrames.clear();
-    await _ensureStreamSubscribed(rpc, conv, seq, force: forceResubscribe);
+    await _ensureStreamSubscribed(latestRpc, conv, seq, force: forceResubscribe);
     if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
     // Sync latest page from host; if the turn finished while phone slept, settle cleanly.
     try {
       if (conv.kind == RemoteAgentKind.codex) {
-        final history = await CodexRemoteAdapter(rpc).loadHistory(conv.id, maxMessages: 30);
+        final history = await CodexRemoteAdapter(latestRpc).loadHistory(conv.id, maxMessages: 30);
         if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
         final stillRunning = (history.conversation?.isRunning ?? false) || history.activeTurnId != null;
-        final turnAgeMs = state.turnStartedAtMs == null
+        final localSendAgeMs = _lastLocalSendAtMs == 0
             ? 999999
-            : DateTime.now().millisecondsSinceEpoch - state.turnStartedAtMs!;
-        final recentlySent = state.streaming && turnAgeMs < 12000;
+            : DateTime.now().millisecondsSinceEpoch - _lastLocalSendAtMs;
+        final historyHasReply =
+            history.entries.isNotEmpty &&
+            history.entries.last.role == RemoteMessageRole.assistant &&
+            (state.entries.isEmpty ||
+                state.entries.last.role != RemoteMessageRole.assistant ||
+                state.entries.last.text.trim().isEmpty);
+        final recentlySent = state.streaming && localSendAgeMs < 4000 && !historyHasReply;
         if (!stillRunning && state.streaming && !recentlySent) {
           _historyEpoch++;
           final reconciled = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
+          final settledEntries = _entriesFinishStreaming(
+            reconciled.entries.isNotEmpty ? reconciled.entries : state.entries,
+          );
           _setStateAndCache(
             state.copyWith(
               conversation: history.conversation ?? state.conversation,
-              entries: reconciled.entries.isNotEmpty ? reconciled.entries : state.entries,
+              entries: settledEntries,
               historyVersion: state.historyVersion + 1,
               hasMoreHistory: history.hasMore,
               oldestSeq: history.oldestSeq,
               streaming: false,
+              pendingApprovals: const [],
               turnStartedAtMs: null,
               activeTurnId: null,
               syncing: false,
             ),
             persistToDisk: true,
           );
+          ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(conv, 'idle');
           unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
         } else if (!state.streaming && history.entries.isNotEmpty) {
           final merged = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
@@ -2033,28 +2864,39 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         }
         _drainDeferredFrames(kind: RemoteAgentKind.codex, keepLive: stillRunning || state.streaming);
       } else if (conv.kind == RemoteAgentKind.antigravity) {
-        final history = await AgyAcpAdapter(rpc, backend: _activeAgyBackend(conv)).loadHistory(conv.id, maxMessages: 30);
+        final history = await AgyAcpAdapter(latestRpc, backend: _activeAgyBackend(conv)).loadHistory(conv.id, maxMessages: 30);
         if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
-        final turnAgeMs = state.turnStartedAtMs == null
+        final localSendAgeMs = _lastLocalSendAtMs == 0
             ? 999999
-            : DateTime.now().millisecondsSinceEpoch - state.turnStartedAtMs!;
-        final recentlySent = state.streaming && turnAgeMs < 12000;
+            : DateTime.now().millisecondsSinceEpoch - _lastLocalSendAtMs;
+        final historyHasReply =
+            history.entries.isNotEmpty &&
+            history.entries.last.role == RemoteMessageRole.assistant &&
+            (state.entries.isEmpty ||
+                state.entries.last.role != RemoteMessageRole.assistant ||
+                state.entries.last.text.trim().isEmpty);
+        final recentlySent = state.streaming && localSendAgeMs < 4000 && !historyHasReply;
         if (!history.running && state.streaming && !recentlySent) {
           _historyEpoch++;
           final reconciled = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
+          final settledEntries = _entriesFinishStreaming(
+            reconciled.entries.isNotEmpty ? reconciled.entries : state.entries,
+          );
           _setStateAndCache(
             state.copyWith(
-              entries: reconciled.entries.isNotEmpty ? reconciled.entries : state.entries,
+              entries: settledEntries,
               historyVersion: state.historyVersion + 1,
               hasMoreHistory: history.hasMore,
               oldestSeq: history.oldestSeq,
               streaming: false,
+              pendingApprovals: const [],
               turnStartedAtMs: null,
               activeTurnId: null,
               syncing: false,
             ),
             persistToDisk: true,
           );
+          ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(conv, 'idle');
           unawaited(ref.read(remoteAgentQuotaProvider.notifier).refresh(force: true));
         } else if (!state.streaming && history.entries.isNotEmpty) {
           final merged = reconcileLatestPage(state.entries, history.entries, keepStreaming: false);
@@ -2078,9 +2920,12 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       }
     } catch (_) {
       if (ref.mounted && seq == _openSeq && syncId == _syncSeq) {
-        _historySyncInFlight = false;
         _deferredCodexFrames.clear();
         _deferredAgyFrames.clear();
+      }
+    } finally {
+      if (ref.mounted && seq == _openSeq && syncId == _syncSeq) {
+        _historySyncInFlight = false;
       }
     }
   }
@@ -2133,23 +2978,30 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           _resolveCodexSelection(history.model ?? updatedConv.model, history.reasoningEffort, models);
 
       final hostRunning = updatedConv.isRunning || history.activeTurnId != null;
+      final localSendAgeMs = _lastLocalSendAtMs == 0
+          ? 999999
+          : DateTime.now().millisecondsSinceEpoch - _lastLocalSendAtMs;
+      final recentlySent = state.streaming && localSendAgeMs < 4000;
+      final nowStreaming = hostRunning || recentlySent;
       final reconciled = background
-          ? reconcileLatestPage(state.entries, history.entries, keepStreaming: state.streaming)
+          ? reconcileLatestPage(state.entries, history.entries, keepStreaming: nowStreaming)
           : (entries: history.entries, replaced: true);
       final replaced = reconciled.replaced;
       if (replaced) _historyEpoch++;
+      final settledEntries = nowStreaming ? reconciled.entries : _entriesFinishStreaming(reconciled.entries);
+      final settledFromStreaming = state.streaming && !nowStreaming;
 
-      final nowStreaming = hostRunning || (state.streaming && !replaced);
       _setStateAndCache(
         state.copyWith(
           conversation: updatedConv,
-          entries: reconciled.entries,
-          historyVersion: replaced ? state.historyVersion + 1 : state.historyVersion,
+          entries: settledEntries,
+          historyVersion: (replaced || settledFromStreaming) ? state.historyVersion + 1 : state.historyVersion,
           loading: false,
           syncing: false,
           hasMoreHistory: replaced ? history.hasMore : state.hasMoreHistory,
           oldestSeq: replaced ? history.oldestSeq : state.oldestSeq,
           streaming: nowStreaming,
+          pendingApprovals: nowStreaming ? state.pendingApprovals : const [],
           turnStartedAtMs: nowStreaming ? (state.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch) : null,
           activeTurnId: hostRunning ? (history.activeTurnId ?? state.activeTurnId) : null,
           models: models,
@@ -2159,35 +3011,49 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         ),
         persistToDisk: !nowStreaming,
       );
+      if (settledFromStreaming) {
+        ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(updatedConv, 'idle');
+      }
       _drainDeferredFrames(kind: RemoteAgentKind.codex, keepLive: nowStreaming);
     } else if (conv.kind == RemoteAgentKind.antigravity) {
       final backendId = _activeAgyBackend(conv);
       final adapter = AgyAcpAdapter(rpc, backend: backendId);
       final history = await adapter.loadHistory(conv.id, maxMessages: 30);
       if (!ref.mounted || seq != _openSeq || syncId != _syncSeq) return;
-      final updatedConv = conv.copyWith(backendId: backendId);
+      final updatedConv = conv.copyWith(
+        backendId: backendId,
+        status: history.running ? 'running' : 'idle',
+      );
 
       // Antigravity's AcpHistoryAccumulator truncates >8MB sessions and re-numbers `seq`
       // from 0..N-1 on every load. Always adopt the fresh authoritative latest page instead
       // of splicing old cached seq prefixes onto a shifted seq space.
+      final localSendAgeMs = _lastLocalSendAtMs == 0
+          ? 999999
+          : DateTime.now().millisecondsSinceEpoch - _lastLocalSendAtMs;
+      final recentlySent = state.streaming && localSendAgeMs < 4000;
+      final nowStreaming = history.running || recentlySent;
       final reconciled = background
-          ? reconcileLatestPage(state.entries, history.entries, keepStreaming: state.streaming)
+          ? reconcileLatestPage(state.entries, history.entries, keepStreaming: nowStreaming)
           : (entries: history.entries, replaced: true);
       final replaced = reconciled.replaced;
       if (replaced) _historyEpoch++;
+      final settledEntries = nowStreaming ? reconciled.entries : _entriesFinishStreaming(reconciled.entries);
+      final settledFromStreaming = state.streaming && !nowStreaming;
 
-      final nowStreaming = history.running || (state.streaming && !replaced);
       _setStateAndCache(
         state.copyWith(
           conversation: updatedConv,
-          entries: reconciled.entries,
-          historyVersion: replaced ? state.historyVersion + 1 : state.historyVersion,
+          entries: settledEntries,
+          historyVersion: (replaced || settledFromStreaming) ? state.historyVersion + 1 : state.historyVersion,
           loading: false,
           syncing: false,
           hasMoreHistory: replaced ? history.hasMore : state.hasMoreHistory,
           oldestSeq: replaced ? history.oldestSeq : state.oldestSeq,
           streaming: nowStreaming,
+          pendingApprovals: nowStreaming ? state.pendingApprovals : const [],
           turnStartedAtMs: nowStreaming ? (state.turnStartedAtMs ?? DateTime.now().millisecondsSinceEpoch) : null,
+          activeTurnId: nowStreaming ? state.activeTurnId : null,
           permissionPreset: history.permissionPreset ?? state.permissionPreset,
           modes: history.availableModes.isNotEmpty ? history.availableModes : state.modes,
           currentModeId: history.currentModeId ?? state.currentModeId,
@@ -2195,6 +3061,9 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         ),
         persistToDisk: !nowStreaming,
       );
+      if (settledFromStreaming) {
+        ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(updatedConv, 'idle');
+      }
       _drainDeferredFrames(kind: RemoteAgentKind.antigravity, keepLive: nowStreaming);
     }
   }
@@ -2775,6 +3644,19 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     final path = normalizeRemoteFilePath(rawPath);
     final rpc = _rpc();
     final conv = state.conversation;
+    var triedNativeDsh = false;
+
+    // Fast path: if the absolute path is clearly outside the active ACP/Codex cwd,
+    // read via the same host's native DshClient FIRST to avoid a guaranteed
+    // WORKSPACE_PATH_DENIED round-trip and host-side warning.
+    if (!forceNativeDsh &&
+        conv != null &&
+        isPathOutsideWorkspace(path, conv.cwd) &&
+        _nativeDshFileChannel() != null) {
+      triedNativeDsh = true;
+      final fastFallback = await _readTextViaNativeDshFallback(path, offset: offset);
+      if (fastFallback != null) return fastFallback;
+    }
 
     if (!forceNativeDsh && rpc != null && conv != null) {
       try {
@@ -2790,8 +3672,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
 
     // Tier 2: Read via same host's native DshClient (supports files outside ACP/Codex cwd).
-    final fallback = await _readTextViaNativeDshFallback(path, offset: offset);
-    if (fallback != null) return fallback;
+    if (!triedNativeDsh) {
+      final fallback = await _readTextViaNativeDshFallback(path, offset: offset);
+      if (fallback != null) return fallback;
+    }
 
     throw RemoteRpcException(
       'WORKSPACE_PATH_DENIED',
@@ -2808,6 +3692,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     final path = normalizeRemoteFilePath(rawPath);
     final rpc = _rpc();
     final conv = state.conversation;
+    var triedNativeDsh = false;
+
+    if (conv != null && isPathOutsideWorkspace(path, conv.cwd) && _nativeDshFileChannel() != null) {
+      triedNativeDsh = true;
+      final fastFallback = await _readBytesViaNativeDshFallback(path, maxBytes: maxBytes);
+      if (fastFallback != null) return fastFallback;
+    }
 
     if (rpc != null && conv != null) {
       try {
@@ -2822,8 +3713,10 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       }
     }
 
-    final fallback = await _readBytesViaNativeDshFallback(path, maxBytes: maxBytes);
-    if (fallback != null) return fallback;
+    if (!triedNativeDsh) {
+      final fallback = await _readBytesViaNativeDshFallback(path, maxBytes: maxBytes);
+      if (fallback != null) return fallback;
+    }
 
     throw RemoteRpcException(
       'WORKSPACE_PATH_DENIED',
@@ -3143,13 +4036,16 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     _historySyncInFlight = false;
     _deferredCodexFrames.clear();
     _deferredAgyFrames.clear();
+    final sendNowMs = DateTime.now().millisecondsSinceEpoch;
+    _lastStreamActivityAtMs = sendNowMs;
+    _lastLocalSendAtMs = sendNowMs;
     _setStateAndCache(
       state.copyWith(
         conversation: nonBlankConv,
         entries: [...previousEntries, userEntry, assistantPlaceholder],
         streaming: true,
         syncing: false,
-        turnStartedAtMs: DateTime.now().millisecondsSinceEpoch,
+        turnStartedAtMs: sendNowMs,
         error: null,
       ),
     );
@@ -3394,6 +4290,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   void _routeCodexFrame(String sessionKey, int handleToken, Map<String, Object?> frame) {
     if (!ref.mounted) return;
     if (_isForegroundSession(sessionKey) && _activeStreamToken == handleToken) {
+      _lastStreamActivityAtMs = DateTime.now().millisecondsSinceEpoch;
       if (_historySyncInFlight) {
         _deferredCodexFrames.add(frame);
         return;
@@ -3410,6 +4307,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   void _routeAgyFrame(String sessionKey, int handleToken, Map<String, Object?> data) {
     if (!ref.mounted) return;
     if (_isForegroundSession(sessionKey) && _activeStreamToken == handleToken) {
+      _lastStreamActivityAtMs = DateTime.now().millisecondsSinceEpoch;
       if (_historySyncInFlight) {
         _deferredAgyFrames.add(data);
         return;
@@ -3566,12 +4464,19 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       ];
       bg.conversation = bg.conversation.copyWith(status: 'pending');
       _syncBackgroundSnapshotToCache(bg, streaming: true);
+      _publishBackgroundTasks(immediate: true);
       ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(bg.conversation, 'pending');
+      ref.read(remoteBackgroundEventProvider.notifier).publish(
+            kind: RemoteBackgroundEventKind.needsApproval,
+            conversation: bg.conversation,
+            title: bg.conversation.title.isNotEmpty ? bg.conversation.title : 'Codex 等待审批',
+            subtitle: detail,
+          );
       return;
     }
 
     if (method == 'thread/name/updated') {
-      final name = (params['threadName'] as String?)?.trim();
+      final name = ((params['threadName'] as String?) ?? (params['name'] as String?))?.trim();
       if (name != null && name.isNotEmpty) {
         bg.conversation = bg.conversation.copyWith(title: name);
         _syncBackgroundSnapshotToCache(bg, streaming: true);
@@ -3580,8 +4485,28 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
+    if (method == 'error') {
+      final errObj = params['error'];
+      final msg = (errObj is Map ? errObj['message'] as String? : null) ?? (params['message'] as String?);
+      if (msg != null && msg.trim().isNotEmpty) {
+        bg.error = msg.trim();
+        _syncBackgroundSnapshotToCache(bg, streaming: true);
+      }
+      if (params['willRetry'] == false) {
+        _finishBackgroundStream(bg, closeHandle: true, failed: true);
+      }
+      return;
+    }
+
     if (method == 'turn/completed') {
-      _finishBackgroundStream(bg, closeHandle: true);
+      final turn = params['turn'];
+      final failed = turn is Map && turn['status'] == 'failed';
+      if (failed) {
+        final err = turn['error'];
+        final msg = err is Map ? (err['message'] as String?)?.trim() : null;
+        if (msg != null && msg.isNotEmpty) bg.error = msg;
+      }
+      _finishBackgroundStream(bg, closeHandle: true, failed: failed);
       return;
     }
 
@@ -3624,7 +4549,14 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       ];
       bg.conversation = bg.conversation.copyWith(status: 'pending');
       _syncBackgroundSnapshotToCache(bg, streaming: true);
+      _publishBackgroundTasks(immediate: true);
       ref.read(remoteAgentCatalogProvider.notifier).updateConversationStatus(bg.conversation, 'pending');
+      ref.read(remoteBackgroundEventProvider.notifier).publish(
+            kind: RemoteBackgroundEventKind.needsApproval,
+            conversation: bg.conversation,
+            title: bg.conversation.title.isNotEmpty ? bg.conversation.title : 'Antigravity 等待审批',
+            subtitle: detail?.trim().isNotEmpty == true ? detail!.trim() : toolName,
+          );
       return;
     }
 
@@ -3719,7 +4651,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
-    if (kind == 'prompt_completed' || kind == 'prompt_failed') {
+    if (kind == 'prompt_completed' ||
+        kind == 'prompt_failed' ||
+        kind == 'prompt_cancelled' ||
+        kind == 'turn_completed' ||
+        kind == 'turn_failed' ||
+        kind == 'cancelled' ||
+        (kind == 'session_status_update' && update['status'] == 'idle')) {
       final catchUp = update['catchUp'];
       if (catchUp is List && catchUp.isNotEmpty) {
         final hasStreamedContent =
@@ -3736,13 +4674,14 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           }
         }
       }
-      if (kind == 'prompt_failed') {
+      final failed = kind == 'prompt_failed' || kind == 'turn_failed';
+      if (failed) {
         bg.error = (update['error'] as String?) ??
             (update['message'] as String?) ??
             (update['code'] as String?) ??
             'Antigravity 执行失败';
       }
-      _finishBackgroundStream(bg, closeHandle: true, failed: kind == 'prompt_failed');
+      _finishBackgroundStream(bg, closeHandle: true, failed: failed);
     }
   }
 
@@ -3758,8 +4697,21 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     target.activeTurnId = null;
     target.turnStartedAtMs = null;
     _syncBackgroundSnapshotToCache(target, streaming: false, persistToDisk: true);
+    _publishBackgroundTasks(immediate: true);
     if (!_isForegroundSession(target.key)) {
       ref.read(remoteUnreadIdsProvider.notifier).markUnread(target.conversation.id);
+      final lastReply = target.entries.lastOrNull?.role == RemoteMessageRole.assistant
+          ? target.entries.last.text.trim()
+          : '';
+      final preview = lastReply.isNotEmpty
+          ? lastReply.replaceAll(RegExp(r'\s+'), ' ')
+          : (failed ? (target.error ?? '执行失败，点击查看详情') : '已在后台完成回复，点击查看');
+      ref.read(remoteBackgroundEventProvider.notifier).publish(
+            kind: failed ? RemoteBackgroundEventKind.failed : RemoteBackgroundEventKind.completed,
+            conversation: target.conversation,
+            title: target.conversation.title.isNotEmpty ? target.conversation.title : '后台任务',
+            subtitle: preview.length > 64 ? '${preview.substring(0, 64)}…' : preview,
+          );
     }
     ref
         .read(remoteAgentCatalogProvider.notifier)
@@ -3815,6 +4767,24 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
         if (method == 'item/completed') {
           final fullText = _extractAnyText(item);
           if (fullText.isNotEmpty) {
+            // If `turn/completed` already settled this turn, merge the final text into
+            // the completed assistant entry WITHOUT flipping `streaming` back to true!
+            if (!state.streaming &&
+                state.entries.isNotEmpty &&
+                state.entries.last.role == RemoteMessageRole.assistant) {
+              final list = [...state.entries];
+              final cur = list.last;
+              final nextText = (cur.text.isEmpty || fullText.startsWith(cur.text))
+                  ? fullText
+                  : (cur.text.endsWith(fullText) ? cur.text : '${cur.text}\n\n$fullText');
+              list[list.length - 1] = cur.copyWith(
+                text: nextText,
+                filePaths: {...cur.filePaths, ...extractRemoteFilePaths(nextText)}.toList(),
+                streaming: false,
+              );
+              _setStateAndCache(state.copyWith(entries: list), persistToDisk: true);
+              return;
+            }
             _updateStreamingAssistant((cur) {
               final nextText = (cur.text.isEmpty || fullText.startsWith(cur.text))
                   ? fullText
@@ -3877,7 +4847,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     }
 
     if (method == 'thread/name/updated') {
-      final name = (params['threadName'] as String?)?.trim();
+      final name = ((params['threadName'] as String?) ?? (params['name'] as String?))?.trim();
       final conv = state.conversation;
       if (name != null && name.isNotEmpty && conv != null) {
         final updated = conv.copyWith(title: name);
@@ -3887,7 +4857,27 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
+    if (method == 'error') {
+      final errObj = params['error'];
+      final msg = (errObj is Map ? errObj['message'] as String? : null) ?? (params['message'] as String?);
+      if (msg != null && msg.trim().isNotEmpty) {
+        state = state.copyWith(error: msg.trim());
+      }
+      if (params['willRetry'] == false) {
+        _finishStreaming();
+      }
+      return;
+    }
+
     if (method == 'turn/completed') {
+      final turn = params['turn'];
+      if (turn is Map && turn['status'] == 'failed') {
+        final err = turn['error'];
+        final msg = err is Map ? (err['message'] as String?)?.trim() : null;
+        if (msg != null && msg.isNotEmpty) {
+          state = state.copyWith(error: msg);
+        }
+      }
       _finishStreaming();
       return;
     }
@@ -4020,7 +5010,13 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
       return;
     }
 
-    if (kind == 'prompt_completed' || kind == 'prompt_failed') {
+    if (kind == 'prompt_completed' ||
+        kind == 'prompt_failed' ||
+        kind == 'prompt_cancelled' ||
+        kind == 'turn_completed' ||
+        kind == 'turn_failed' ||
+        kind == 'cancelled' ||
+        (kind == 'session_status_update' && update['status'] == 'idle')) {
       final catchUp = update['catchUp'];
       if (catchUp is List && catchUp.isNotEmpty) {
         final hasStreamedContent =
@@ -4037,7 +5033,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
           }
         }
       }
-      if (kind == 'prompt_failed') {
+      if (kind == 'prompt_failed' || kind == 'turn_failed') {
         final msg = (update['error'] as String?) ??
             (update['message'] as String?) ??
             (update['code'] as String?) ??
@@ -4157,16 +5153,29 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   static List<RemoteChatEntry> _entriesFinishStreaming(List<RemoteChatEntry> entries) {
-    if (entries.isEmpty || !entries.last.streaming) return entries;
-    final list = [...entries];
-    final last = list.last;
-    if (last.text.isEmpty && last.reasoning.isEmpty && last.tools.isEmpty) {
-      list.removeLast();
-    } else {
-      final paths = {...last.filePaths, ...extractRemoteFilePaths(last.text)}.toList();
-      list[list.length - 1] = last.copyWith(streaming: false, filePaths: paths);
+    if (entries.isEmpty) return entries;
+    var changed = false;
+    final list = <RemoteChatEntry>[];
+    for (var i = 0; i < entries.length; i++) {
+      final e = entries[i];
+      final isLast = i == entries.length - 1;
+      if (isLast && e.streaming && e.text.isEmpty && e.reasoning.isEmpty && e.tools.isEmpty) {
+        changed = true;
+        continue;
+      }
+      final hasRunningTool = e.tools.any((t) => t.isRunning);
+      if (e.streaming || hasRunningTool) {
+        changed = true;
+        final settledTools = hasRunningTool
+            ? [for (final t in e.tools) t.isRunning ? t.copyWith(status: 'completed') : t]
+            : e.tools;
+        final paths = {...e.filePaths, ...extractRemoteFilePaths(e.text)}.toList();
+        list.add(e.copyWith(streaming: false, tools: settledTools, filePaths: paths));
+      } else {
+        list.add(e);
+      }
     }
-    return list;
+    return changed ? list : entries;
   }
 
   /// Handles live `user_message_chunk` frames from PC-side turns on a shared ACP session
@@ -4197,6 +5206,28 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
     required String status,
     List<String> filePaths = const [],
   }) {
+    // Never resurrect a completed turn back into `streaming: true` when a trailing
+    // terminal `tool_call_update(completed|failed)` or `item/completed` arrives late.
+    if (status != 'running' && !state.streaming) {
+      if (state.entries.isNotEmpty && state.entries.last.role == RemoteMessageRole.assistant) {
+        final list = [...state.entries];
+        final cur = list.last;
+        final tools = [...cur.tools];
+        final idx = tools.indexWhere((t) => t.id == id);
+        if (idx >= 0) {
+          tools[idx] = tools[idx].copyWith(
+            name: name,
+            output: output ?? tools[idx].output,
+            status: status,
+            filePaths: filePaths.isNotEmpty ? filePaths : tools[idx].filePaths,
+          );
+          final mergedPaths = filePaths.isEmpty ? cur.filePaths : {...cur.filePaths, ...filePaths}.toList();
+          list[list.length - 1] = cur.copyWith(tools: tools, filePaths: mergedPaths, streaming: false);
+          _setStateAndCache(state.copyWith(entries: list), persistToDisk: true);
+        }
+      }
+      return;
+    }
     final next = _entriesUpsertToolStep(
       state.entries,
       id,
@@ -4209,6 +5240,7 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   void _appendToolOutput(String id, String delta, {required String fallbackName}) {
+    if (!state.streaming) return;
     final next = _entriesAppendToolOutput(state.entries, id, delta, fallbackName: fallbackName);
     state = state.copyWith(entries: next, streaming: true);
   }
@@ -4223,18 +5255,22 @@ class RemoteAgentChatController extends Notifier<RemoteAgentChatState> {
   }
 
   void _finishStreaming() {
+    _lastLocalSendAtMs = 0;
     var completed = false;
     final conv = state.conversation;
-    if (state.entries.isNotEmpty && state.entries.last.streaming) {
-      final list = _entriesFinishStreaming(state.entries);
+    final settled = _entriesFinishStreaming(state.entries);
+    if (!identical(settled, state.entries) ||
+        state.streaming ||
+        state.activeTurnId != null ||
+        state.pendingApprovals.isNotEmpty) {
       _setStateAndCache(
-        state.copyWith(entries: list, streaming: false, turnStartedAtMs: null, activeTurnId: null),
-        persistToDisk: true,
-      );
-      completed = true;
-    } else if (state.streaming || state.activeTurnId != null) {
-      _setStateAndCache(
-        state.copyWith(streaming: false, turnStartedAtMs: null, activeTurnId: null),
+        state.copyWith(
+          entries: settled,
+          streaming: false,
+          pendingApprovals: const [],
+          turnStartedAtMs: null,
+          activeTurnId: null,
+        ),
         persistToDisk: true,
       );
       completed = true;

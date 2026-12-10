@@ -7,9 +7,11 @@
 package io.github.ccch1mneyyy.dsh_app.runtime
 
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
+import android.system.OsConstants
 import android.util.Base64
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
@@ -65,8 +67,11 @@ class LocalCodexPlugin :
 
     @Volatile private var eventSink: EventChannel.EventSink? = null
     @Volatile private var appServerProcess: Process? = null
+    @Volatile private var appServerUsingTawc: Boolean = false
     @Volatile private var appServerWriter: OutputStreamWriter? = null
     @Volatile private var loginProcess: Process? = null
+    @Volatile private var loginUsingTawc: Boolean = false
+    @Volatile private var tawcFallback: Boolean = false
     @Volatile private var lastError: String? = null
     @Volatile private var deviceUrl: String? = null
     @Volatile private var deviceCode: String? = null
@@ -149,6 +154,7 @@ class LocalCodexPlugin :
             "authMode" to authMode,
             "baseUrl" to savedEnv["baseUrl"],
             "running" to (appServerProcess?.isAlive == true),
+            "executionMode" to (if (appServerProcess?.isAlive == true) (if (appServerUsingTawc) "tawcroot" else "proot") else null),
             "starting" to starting.get(),
             "installing" to installing.get(),
             "loggingIn" to loggingIn.get(),
@@ -286,14 +292,21 @@ class LocalCodexPlugin :
     }
 
     // -------------------------------------------------------------------------
-    // PRoot launch command builder (reuses DSH-Go's exact validated manifest)
+    // Container launch command builder (prefers zero-ptrace libtawcroot.so,
+    // matching DSH-Go's default engine, with automatic fallback to libproot.so)
     // -------------------------------------------------------------------------
 
-    private fun buildProotProcess(
+    private data class ContainerLaunch(
+        val builder: ProcessBuilder,
+        val usingTawc: Boolean,
+    )
+
+    private fun buildContainerProcess(
         guestCmd: List<String>,
         extraGuestEnv: Map<String, String> = emptyMap(),
         guestCwd: String = GUEST_WORKSPACE,
-    ): ProcessBuilder {
+        allowTawc: Boolean = true,
+    ): ContainerLaunch {
         require(rootfs.isDirectory && File(rootfs, "usr/bin/env").exists()) {
             "请先启动一次「本机 DSH 引擎」以完成内置 Ubuntu 运行时初始化"
         }
@@ -317,7 +330,9 @@ class LocalCodexPlugin :
                 break
             }
             if (raw.startsWith("--cwd=")) {
-                argv += "--cwd=$guestCwd"
+                // Keep `--cwd=/root` here so TawcrootLaunch.prepare matches the exact prefix;
+                // PRoot fallback rewrites it to `guestCwd` below if tawcroot is not used.
+                argv += "--cwd=/root"
             } else {
                 argv += expand(raw)
             }
@@ -328,7 +343,7 @@ class LocalCodexPlugin :
             argv += listOf(
                 "${appContext.applicationInfo.nativeLibraryDir}/libproot.so",
                 "--kill-on-exit", "--link2symlink", "--sysvipc", "-L", "-0",
-                "--rootfs=${rootfs.canonicalPath}", "--cwd=$guestCwd",
+                "--rootfs=${rootfs.canonicalPath}", "--cwd=/root",
                 "-b", "/dev", "-b", "/dev/urandom:/dev/random",
                 "-b", "/proc", "-b", "/sys", "-b", "/system", "-b", "/apex",
             )
@@ -358,20 +373,99 @@ class LocalCodexPlugin :
         guestEnv.forEach { (k, v) -> argv += "$k=$v" }
         argv.addAll(guestCmd)
 
+        val hostEnvMap = LinkedHashMap<String, String>()
+        hostEnvMap["PATH"] = "/system/bin:/system/xbin"
+        hostEnvMap["HOME"] = appContext.filesDir.absolutePath
+        hostEnvMap["TMPDIR"] = tmp.absolutePath
+        hostEnvMap["ANDROID_ROOT"] = System.getenv("ANDROID_ROOT") ?: "/system"
+        hostEnvMap["ANDROID_DATA"] = System.getenv("ANDROID_DATA") ?: "/data"
+        hostEnvMap["PROOT_TMP_DIR"] = tmp.absolutePath
+        hostEnvMap["PROOT_LOADER"] = "${appContext.applicationInfo.nativeLibraryDir}/libproot-loader.so"
+        hostEnvMap["PROOT_L2S_DIR"] = "${rootfs.canonicalPath}/root/.l2s"
+        hostEnvMap["LD_LIBRARY_PATH"] = appContext.applicationInfo.nativeLibraryDir
+        manifest.launchEnv.forEach { (k, v) -> hostEnvMap[k] = expand(v) }
+
+        val canTryTawc = allowTawc &&
+            !tawcFallback &&
+            TawcrootLaunch.unavailable(appContext.applicationInfo.nativeLibraryDir, Build.VERSION.SDK_INT) == null &&
+            DirectLaunch.compatibilityReason(rootfs) == null
+        if (canTryTawc) {
+            val tawcPlan = try {
+                TawcrootLaunch.prepare(
+                    rootfs.canonicalPath,
+                    appContext.applicationInfo.nativeLibraryDir,
+                    argv,
+                    hostEnvMap,
+                )
+            } catch (e: TawcrootLaunch.Unsupported) {
+                logDiag("launch", "tawcroot unsupported (${e.message}), using proot")
+                null
+            }
+            if (tawcPlan != null) {
+                try {
+                    TawcrootLaunch.writeDevView(tawcPlan.devView)
+                    val cwdDir = File(rootfs, guestCwd.removePrefix("/")).takeIf { it.isDirectory } ?: File(tawcPlan.cwd)
+                    val pb = ProcessBuilder(tawcPlan.argv).directory(cwdDir)
+                    val env = pb.environment()
+                    env.clear()
+                    env.putAll(tawcPlan.environment)
+                    return ContainerLaunch(pb, usingTawc = true)
+                } catch (e: Throwable) {
+                    logDiag("launch", "tawcroot dev-view failed (${e.message}), using proot")
+                }
+            }
+        }
+
+        // PRoot fallback: apply requested guestCwd.
+        for (i in argv.indices) {
+            if (argv[i] == "/usr/bin/env") break
+            if (argv[i].startsWith("--cwd=")) {
+                argv[i] = "--cwd=$guestCwd"
+                break
+            }
+        }
         val pb = ProcessBuilder(argv).directory(appContext.filesDir)
-        val hostEnv = pb.environment()
-        hostEnv.clear()
-        hostEnv["PATH"] = "/system/bin:/system/xbin"
-        hostEnv["HOME"] = appContext.filesDir.absolutePath
-        hostEnv["TMPDIR"] = tmp.absolutePath
-        hostEnv["ANDROID_ROOT"] = System.getenv("ANDROID_ROOT") ?: "/system"
-        hostEnv["ANDROID_DATA"] = System.getenv("ANDROID_DATA") ?: "/data"
-        hostEnv["PROOT_TMP_DIR"] = tmp.absolutePath
-        hostEnv["PROOT_LOADER"] = "${appContext.applicationInfo.nativeLibraryDir}/libproot-loader.so"
-        hostEnv["PROOT_L2S_DIR"] = "${rootfs.canonicalPath}/root/.l2s"
-        hostEnv["LD_LIBRARY_PATH"] = appContext.applicationInfo.nativeLibraryDir
-        manifest.launchEnv.forEach { (k, v) -> hostEnv[k] = expand(v) }
-        return pb
+        val env = pb.environment()
+        env.clear()
+        env.putAll(hostEnvMap)
+        return ContainerLaunch(pb, usingTawc = false)
+    }
+
+    private fun extractProcessPid(proc: Process): Int? {
+        runCatching {
+            val f = proc.javaClass.getDeclaredField("pid")
+            f.isAccessible = true
+            val v = f.getInt(proc)
+            if (v > 0) return v
+        }
+        val match = Regex("""pid=(\d+)""").find(proc.toString())
+        return match?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    /**
+     * Cleanly terminates either a tawcroot or PRoot child process.
+     * Note: `libproot.so` ignores SIGTERM, so sending SIGQUIT first instructs PRoot
+     * to kill every tracee instead of leaving orphaned `codex` processes behind.
+     */
+    private fun terminateProcessCleanly(proc: Process, usingTawc: Boolean) {
+        if (!proc.isAlive) return
+        if (usingTawc) {
+            runCatching { proc.destroy() }
+        } else {
+            val pid = extractProcessPid(proc)
+            if (pid != null) {
+                runCatching { Os.kill(pid, OsConstants.SIGQUIT) }
+            } else {
+                runCatching { proc.destroy() }
+            }
+        }
+        val deadline = System.nanoTime() + 500_000_000L
+        while (proc.isAlive && System.nanoTime() < deadline) {
+            runCatching { Thread.sleep(40) }
+        }
+        if (proc.isAlive) {
+            runCatching { proc.destroyForcibly() }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -745,8 +839,8 @@ class LocalCodexPlugin :
             "本机 Codex 下载安装失败（${downloadErrors.joinToString("；")}）"
         }
 
-        emit(mapOf("type" to "installProgress", "stage" to "extract", "progress" to 0.94, "message" to "正在本机 PRoot 环境中校验 Codex…"))
-        val proc = buildProotProcess(listOf(GUEST_BIN, "--version"), guestCwd = "/root").redirectErrorStream(true).start()
+        emit(mapOf("type" to "installProgress", "stage" to "extract", "progress" to 0.94, "message" to "正在本机运行环境中校验 Codex…"))
+        val proc = buildContainerProcess(listOf(GUEST_BIN, "--version"), guestCwd = "/root").builder.redirectErrorStream(true).start()
         val out = proc.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
         val exitCode = proc.waitFor()
         require(exitCode == 0 && hostBin.isFile) {
@@ -829,12 +923,14 @@ class LocalCodexPlugin :
                 // Remove API key override when switching to ChatGPT OAuth login.
                 runCatching { hostEnvFile.delete() }
                 ensureDefaultConfig(null, force = true)
-                val proc = buildProotProcess(
+                val loginLaunch = buildContainerProcess(
                     listOf(GUEST_BIN, "login", "--device-auth"),
                     extraGuestEnv = mapOf("NO_COLOR" to "1", "CLICOLOR" to "0"),
                     guestCwd = "/root",
-                ).redirectErrorStream(true).start()
+                )
+                val proc = loginLaunch.builder.redirectErrorStream(true).start()
                 loginProcess = proc
+                loginUsingTawc = loginLaunch.usingTawc
                 main.post { result.success(buildStatusMap()) }
 
                 thread(name = "dsh-codex-login-pump", isDaemon = true) {
@@ -911,11 +1007,12 @@ class LocalCodexPlugin :
 
     private fun cancelDeviceLoginInternal() {
         val p = loginProcess
+        val wasTawc = loginUsingTawc
         loginProcess = null
+        loginUsingTawc = false
         loggingIn.set(false)
         if (p != null) {
-            runCatching { p.destroy() }
-            runCatching { p.destroyForcibly() }
+            terminateProcessCleanly(p, wasTawc)
         }
     }
 
@@ -952,13 +1049,18 @@ class LocalCodexPlugin :
         require(hostBin.isFile) { "本机 Codex 尚未安装" }
         hostWorkspaceDir.mkdirs()
         ensureDefaultConfig(readSavedEnv()["baseUrl"])
-        logDiag("app-server", "spawning PRoot codex app-server")
 
-        val proc = buildProotProcess(
+        val launch = buildContainerProcess(
             listOf(GUEST_BIN, "app-server"),
             guestCwd = GUEST_WORKSPACE,
-        ).start()
+        )
+        val modeLabel = if (launch.usingTawc) "tawcroot" else "proot"
+        logDiag("app-server", "spawning codex app-server (mode=$modeLabel)")
+
+        val startedAtMs = System.currentTimeMillis()
+        val proc = launch.builder.start()
         appServerProcess = proc
+        appServerUsingTawc = launch.usingTawc
         synchronized(writeLock) {
             appServerWriter = OutputStreamWriter(proc.outputStream, StandardCharsets.UTF_8)
         }
@@ -1006,7 +1108,26 @@ class LocalCodexPlugin :
             }
             if (appServerProcess === proc) {
                 appServerProcess = null
+                appServerUsingTawc = false
                 synchronized(writeLock) { appServerWriter = null }
+                val uptimeMs = System.currentTimeMillis() - startedAtMs
+                // If zero-ptrace tawcroot exits immediately on an unsupported kernel/device,
+                // automatically fall back to PRoot once without disrupting the user.
+                if (launch.usingTawc && code != 0 && uptimeMs < 4000L && !tawcFallback) {
+                    tawcFallback = true
+                    logDiag("fallback", "tawcroot exited in ${uptimeMs}ms (code=$code), retrying on proot")
+                    ioExecutor.execute {
+                        try {
+                            startAppServerInternal()
+                            emitStatus()
+                        } catch (e: Throwable) {
+                            lastError = e.message ?: e.toString()
+                            emit(mapOf("type" to "exit", "code" to code, "error" to lastError))
+                            emitStatus()
+                        }
+                    }
+                    return@thread
+                }
                 val stderrSummary = synchronized(recentStderr) {
                     recentStderr.filter { !it.startsWith("WARNING:") }.takeLast(3).joinToString(" | ")
                 }
@@ -1015,7 +1136,7 @@ class LocalCodexPlugin :
                     else "本机 Codex 进程异常退出 (code=$code)"
                 } else null
                 if (exitErr != null) lastError = exitErr
-                logDiag("exit", "code=$code ${exitErr ?: "clean"}")
+                logDiag("exit", "mode=$modeLabel code=$code ${exitErr ?: "clean"}")
                 emit(mapOf("type" to "exit", "code" to code, "error" to exitErr))
                 emitStatus()
             }
@@ -1024,14 +1145,15 @@ class LocalCodexPlugin :
 
     private fun stopAppServerInternal() {
         val p = appServerProcess
+        val wasTawc = appServerUsingTawc
         appServerProcess = null
+        appServerUsingTawc = false
         synchronized(writeLock) {
             runCatching { appServerWriter?.close() }
             appServerWriter = null
         }
         if (p != null) {
-            runCatching { p.destroy() }
-            runCatching { p.destroyForcibly() }
+            terminateProcessCleanly(p, wasTawc)
         }
     }
 

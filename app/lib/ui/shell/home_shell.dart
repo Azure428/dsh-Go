@@ -58,6 +58,7 @@ import 'system_entry_host.dart';
 // [custom:remote-agents]
 import '../../remote_agents/remote_agent_state.dart';
 import '../../remote_agents/ui/remote_agent_chat_screen.dart';
+import '../../remote_agents/ui/remote_agent_chat_widgets.dart' show RemoteBackgroundBannerHost;
 import '../../remote_agents/ui/remote_agent_quick_panel.dart';
 
 /// Home: the chat screen, with the sessions drawer pulled over it from the left.
@@ -486,6 +487,8 @@ class _HomeShellState extends ConsumerState<HomeShell> with TickerProviderStateM
                           ),
                         ),
                       ),
+                      // [custom:remote-agents] Top glass banner for background Codex / Antigravity task alerts
+                      RemoteBackgroundBannerHost(onReveal: _revealChat),
                     ],
                   ),
                 ),

@@ -248,7 +248,7 @@ class LocalCodexRpcClient implements RemoteRpcClient {
           }
         }
       } else if (_streamToThread.length == 1 &&
-          (method.startsWith('turn/') || method.startsWith('item/'))) {
+          (method.startsWith('turn/') || method.startsWith('item/') || method == 'error')) {
         // Fallback: route thread-scoped turn/item frames without explicit threadId
         // to the single active local stream rather than silently dropping them.
         final entry = _streamToThread.entries.first;
@@ -339,9 +339,12 @@ class LocalCodexRpcClient implements RemoteRpcClient {
 
       case 'codex.app.stream.open':
         final threadId = map['threadId'] as String? ?? '';
-        final streamId = 'local-stream-${_nextStreamSeq++}';
+        final requestedId = (map['streamId'] as String?)?.trim();
+        final streamId = (requestedId != null && requestedId.isNotEmpty)
+            ? requestedId
+            : 'local-stream-${_nextStreamSeq++}';
         _streamToThread[streamId] = threadId;
-        return {'streamId': streamId};
+        return {'opened': true, 'streamId': streamId, 'threadId': threadId};
 
       case 'codex.app.stream.close':
         final streamId = map['streamId'] as String?;
@@ -352,14 +355,16 @@ class LocalCodexRpcClient implements RemoteRpcClient {
         final handle = map['requestHandle'] as String? ?? '';
         final upstreamId = _approvalHandleToUpstreamId.remove(handle);
         if (upstreamId == null) return {'ok': false};
-        await sendLine(jsonEncode({'jsonrpc': '2.0', 'id': upstreamId, 'result': map['result']}));
-        return {'ok': true};
+        final payloadResult = map['result'] ??
+            (map['decision'] != null ? <String, Object?>{'decision': map['decision']} : const <String, Object?>{});
+        await sendLine(jsonEncode({'jsonrpc': '2.0', 'id': upstreamId, 'result': payloadResult}));
+        return {'ok': true, 'resolved': true};
 
       case 'harness.remote.call':
-        final innerMethod = map['method'] as String? ?? '';
-        final innerParams = map['params'] is Map
-            ? Map<String, Object?>.from(map['params'] as Map)
-            : <String, Object?>{};
+        final payload = map['payload'] is Map ? Map<String, Object?>.from(map['payload'] as Map) : const <String, Object?>{};
+        final innerMethod = (map['endpoint'] as String?) ?? (map['method'] as String?) ?? '';
+        final rawArgs = payload['args'] ?? map['params'];
+        final innerParams = rawArgs is Map ? Map<String, Object?>.from(rawArgs) : <String, Object?>{};
         return _handleWorkspaceFsCall(innerMethod, innerParams);
 
       case 'workspace.upload.open':
@@ -542,10 +547,10 @@ class LocalCodexRpcClient implements RemoteRpcClient {
     if (fs == null) {
       throw const RemoteRpcException('UNSUPPORTED', '本地文件系统桥接不可用', isLocal: true);
     }
-    final sessionId = params['sessionId'] as String? ?? '';
+    final sessionId = (params['workspaceFileScopeId'] as String?) ?? (params['sessionId'] as String?) ?? '';
     final baseCwd = _cwdForScopedSession(sessionId);
     final rawPath = (params['path'] as String?)?.trim() ?? '';
-    final resolved = rawPath.isEmpty
+    final resolved = (rawPath.isEmpty || rawPath == '.' || rawPath == './')
         ? baseCwd
         : (rawPath.startsWith('/') ? rawPath : '$baseCwd/$rawPath');
 
@@ -553,15 +558,18 @@ class LocalCodexRpcClient implements RemoteRpcClient {
       case 'workspaceFiles/list':
         return await fs('fsList', {'path': resolved});
       case 'workspaceFiles/read':
+        final range = params['range'] is Map ? params['range'] as Map : const <Object?, Object?>{};
         return await fs('fsReadText', {
           'path': resolved,
-          'offset': (params['offset'] as num?)?.toInt() ?? 0,
-          'limit': (params['limit'] as num?)?.toInt() ?? 400,
+          'offset': ((range['offset'] ?? params['offset']) as num?)?.toInt() ?? 0,
+          'limit': ((range['limit'] ?? params['limit']) as num?)?.toInt() ?? 400,
         });
       case 'workspaceFiles/readBytes':
+        final opts = params['options'] is Map ? params['options'] as Map : const <Object?, Object?>{};
+        final range = opts['range'] is Map ? opts['range'] as Map : const <Object?, Object?>{};
         return await fs('fsReadBytes', {
           'path': resolved,
-          'maxBytes': (params['length'] as num?)?.toInt() ?? (6 * 1024 * 1024),
+          'maxBytes': ((range['length'] ?? params['length']) as num?)?.toInt() ?? (6 * 1024 * 1024),
         });
       default:
         throw RemoteRpcException('METHOD_NOT_ALLOWED', 'Unsupported local fs method: $method', isLocal: true);

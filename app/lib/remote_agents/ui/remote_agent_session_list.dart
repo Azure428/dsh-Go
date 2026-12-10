@@ -10,6 +10,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../feel/feel.dart';
+import '../../l10n/l10n.dart';
+import '../../state/connection_state.dart' show activeConnectionProvider;
 import '../../state/session_attention_state.dart' show PendingKind;
 import '../../state/session_search.dart' show sessionSearchProvider;
 import '../../ui/common/app_dialog.dart';
@@ -23,6 +25,7 @@ import '../../ui/shell/drawer/drawer_filter_bar.dart' show DrawerViewButton;
 import '../../ui/shell/drawer/session_tile.dart' show DrawerEyebrow, SessionTile;
 import '../../ui/theme/app_icons.dart';
 import '../../ui/theme/theme.dart';
+import '../../ui/workspace/directory_picker.dart' show showDirectoryPicker;
 import '../remote_agent_models.dart';
 import '../remote_agent_state.dart';
 import 'local_codex_setup_sheet.dart';
@@ -48,7 +51,9 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
     final filter = ref.watch(remoteDrawerFilterProvider);
     final unreadIds = ref.watch(remoteUnreadIdsProvider);
     final activeConvId = ref.watch(remoteAgentChatProvider.select((s) => s.conversation?.id));
+    final activeRunning = ref.watch(remoteAgentChatProvider.select((s) => s.streaming));
     final hasPendingPermission = ref.watch(remoteAgentChatProvider.select((s) => s.pendingApprovals.isNotEmpty));
+    final bgTasks = ref.watch(remoteBackgroundTasksProvider);
     final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final connected = ref.watch(remoteAgentRpcProvider) != null;
 
@@ -82,10 +87,23 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
 
     final scoped = catalog.filteredConversations;
     final scopedIds = {for (final c in scoped) c.id};
-    final pendingCount = (hasPendingPermission && activeConvId != null && scopedIds.contains(activeConvId)) ? 1 : 0;
+    final bgById = <String, RemoteBackgroundTask>{
+      for (final t in bgTasks)
+        if (t.conversation.kind == backend) t.conversation.id: t,
+    };
+    final runningCount = scoped
+        .where((c) => c.isRunning || (c.id == activeConvId && activeRunning) || bgById.containsKey(c.id))
+        .length;
+    final pendingIds = <String>{
+      if (hasPendingPermission && activeConvId != null && scopedIds.contains(activeConvId)) activeConvId,
+      for (final t in bgById.values)
+        if (t.needsApproval && scopedIds.contains(t.conversation.id)) t.conversation.id,
+    };
+    final pendingCount = pendingIds.length;
     final unreadCount = unreadIds.where(scopedIds.contains).length;
 
     String filterLabel(RemoteDrawerFilter f) => switch (f) {
+      RemoteDrawerFilter.running when runningCount > 0 => '${f.label} $runningCount',
       RemoteDrawerFilter.pending when pendingCount > 0 => '${f.label} $pendingCount',
       RemoteDrawerFilter.unread when unreadCount > 0 => '${f.label} $unreadCount',
       _ => f.label,
@@ -179,12 +197,62 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
     );
   }
 
-  static Future<void> _showWorkspaceSheet(BuildContext context, WidgetRef ref) {
+  /// Launches native DSH's host folder browser (`showDirectoryPicker`, with manual path
+  /// fallback when no `DshClient` is active), persists the chosen workspace for the active
+  /// Codex / Antigravity backend, and selects it immediately.
+  static Future<RemoteAgentWorkspace?> addWorkspaceFlow(BuildContext context) async {
+    final container = ProviderScope.containerOf(context, listen: false);
+    final l10n = context.l10n;
+    final hasDshClient = container.read(activeConnectionProvider).value != null;
+    String? pickedPath;
+    if (hasDshClient) {
+      pickedPath = await showDirectoryPicker(
+        context,
+        title: l10n.remoteWorkspaceAdd,
+        confirmLabel: l10n.commonAdd,
+      );
+    } else {
+      final controller = TextEditingController();
+      pickedPath = await showAppDialog<String>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          title: Text(l10n.remoteWorkspaceAdd),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(hintText: '输入工作区目录路径（如 /workspace/project）'),
+            onSubmitted: (v) => Navigator.of(dialogCtx).pop(v.trim()),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogCtx).pop(), child: Text(l10n.commonCancel)),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(controller.text.trim()),
+              child: Text(l10n.commonAdd),
+            ),
+          ],
+        ),
+      );
+      controller.dispose();
+    }
+    if (pickedPath == null || pickedPath.trim().isEmpty) return null;
+    final added = await container.read(remoteAgentCatalogProvider.notifier).addWorkspace(pickedPath, select: true);
+    if (added != null && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已添加工作区「${added.name}」')),
+      );
+    }
+    return added;
+  }
+
+  static Future<void> _showWorkspaceSheet(BuildContext context, WidgetRef ref) async {
+    final container = ProviderScope.containerOf(context, listen: false);
     final backend = ref.read(remoteAgentBackendProvider);
     final caps = ref.read(remoteAgentCapabilitiesProvider);
     final activeAgyBackend = ref.read(remoteAgentAgyBackendProvider);
     final catalog = ref.read(remoteAgentCatalogProvider);
+    final catalogNotifier = ref.read(remoteAgentCatalogProvider.notifier);
     final visible = catalog.visibleConversations;
+    final l10n = context.l10n;
 
     final counts = <String, int>{};
     for (final conv in visible) {
@@ -195,8 +263,10 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
     }
 
     const margin = EdgeInsets.fromLTRB(SheetTitleBar.inset, 0, SheetTitleBar.inset, 12);
+    const addAction = '__add_workspace__';
+    const removePrefix = '__remove_workspace__:';
 
-    return showAppSheet<void>(
+    final action = await showAppSheet<String>(
       context,
       isScrollControlled: true,
       builder: (sheetCtx) => SafeArea(
@@ -208,17 +278,17 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const SheetTitleBar('工作区'),
+                SheetTitleBar(l10n.remoteWorkspace),
                 SheetGroup(
                   margin: margin,
                   children: [
                     ListPageRow(
                       icon: AppIcons.conversations,
-                      title: '全部对话',
+                      title: l10n.remoteWorkspaceAllChats,
                       meta: visible.isEmpty ? null : '${visible.length}',
                       trailing: RowCheck(visible: catalog.selectedWorkspacePath == null),
                       onTap: () {
-                        ref.read(remoteAgentCatalogProvider.notifier).selectWorkspace(null);
+                        container.read(remoteAgentCatalogProvider.notifier).selectWorkspace(null);
                         Navigator.of(sheetCtx).pop();
                       },
                     ),
@@ -230,19 +300,35 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
                     margin: margin,
                     children: [
                       for (final ws in catalog.workspaces)
-                        ListPageRow(
-                          icon: AppIcons.workspace,
-                          title: ws.name,
-                          subtitle: ws.path,
-                          meta: (counts[ws.path] ?? 0) == 0 ? null : '${counts[ws.path]}',
-                          trailing: RowCheck(visible: catalog.selectedWorkspacePath == ws.path),
-                          onTap: () {
-                            ref.read(remoteAgentCatalogProvider.notifier).selectWorkspace(ws.path);
-                            Navigator.of(sheetCtx).pop();
-                          },
+                        GestureDetector(
+                          onLongPress: catalogNotifier.isCustomWorkspace(ws.path)
+                              ? () => Navigator.of(sheetCtx).pop('$removePrefix${ws.path}')
+                              : null,
+                          child: ListPageRow(
+                            icon: AppIcons.workspace,
+                            title: ws.name,
+                            subtitle: ws.path,
+                            meta: (counts[ws.path] ?? 0) == 0 ? null : '${counts[ws.path]}',
+                            trailing: RowCheck(visible: catalog.selectedWorkspacePath == ws.path),
+                            onTap: () {
+                              container.read(remoteAgentCatalogProvider.notifier).selectWorkspace(ws.path);
+                              Navigator.of(sheetCtx).pop();
+                            },
+                          ),
                         ),
                     ],
                   ),
+                SheetGroup(
+                  margin: margin,
+                  children: [
+                    ListPageRow(
+                      icon: AppIcons.newFolder,
+                      title: l10n.remoteWorkspaceAdd,
+                      chevron: false,
+                      onTap: () => Navigator.of(sheetCtx).pop(addAction),
+                    ),
+                  ],
+                ),
                 if (backend == RemoteAgentKind.antigravity && caps.agyBackends.isNotEmpty)
                   SheetGroup(
                     title: 'Antigravity 来源 / 账号',
@@ -255,7 +341,7 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
                           subtitle: option.id,
                           trailing: RowCheck(visible: option.id == activeAgyBackend),
                           onTap: () {
-                            ref.read(remoteAgentAgyBackendProvider.notifier).select(option.id);
+                            container.read(remoteAgentAgyBackendProvider.notifier).select(option.id);
                             Navigator.of(sheetCtx).pop();
                           },
                         ),
@@ -277,6 +363,31 @@ class RemoteAgentDrawerControls extends ConsumerWidget {
         ),
       ),
     );
+    if (!context.mounted || action == null) return;
+    if (action == addAction) {
+      await addWorkspaceFlow(context);
+      return;
+    }
+    if (action.startsWith(removePrefix)) {
+      final path = action.substring(removePrefix.length);
+      final ok = await showAppDialog<bool>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          title: const Text('移除工作区'),
+          content: Text('确认从列表移除「${remoteWorkspaceBasename(path)}」吗？（不会删除电脑上的文件夹）'),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(dialogCtx).pop(false), child: Text(l10n.commonCancel)),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(true),
+              child: const Text('移除'),
+            ),
+          ],
+        ),
+      );
+      if (ok == true) {
+        await container.read(remoteAgentCatalogProvider.notifier).removeCustomWorkspace(path);
+      }
+    }
   }
 
   static Future<void> _showListOptionsSheet(
@@ -374,6 +485,11 @@ class RemoteAgentSessionList extends ConsumerWidget {
     final activeId = ref.watch(remoteAgentChatProvider.select((s) => s.conversation?.id));
     final activeRunning = ref.watch(remoteAgentChatProvider.select((s) => s.streaming));
     final activePending = ref.watch(remoteAgentChatProvider.select((s) => s.pendingApprovals.isNotEmpty));
+    final bgTasks = ref.watch(remoteBackgroundTasksProvider);
+    final bgById = <String, RemoteBackgroundTask>{
+      for (final t in bgTasks)
+        if (t.conversation.kind == backend) t.conversation.id: t,
+    };
     final connected = ref.watch(remoteAgentRpcProvider) != null;
     final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final searchQuery = ref.watch(sessionSearchProvider.select((s) => s.text.trim().toLowerCase()));
@@ -465,9 +581,10 @@ class RemoteAgentSessionList extends ConsumerWidget {
       );
     }
 
-    bool isRunningConv(RemoteAgentConversation c) => c.isRunning || (c.id == activeId && activeRunning);
+    bool isRunningConv(RemoteAgentConversation c) =>
+        c.isRunning || (c.id == activeId && activeRunning) || bgById.containsKey(c.id);
     PendingKind? pendingKindFor(RemoteAgentConversation c) =>
-        (c.id == activeId && activePending) ? PendingKind.approval : null;
+        ((c.id == activeId && activePending) || (bgById[c.id]?.needsApproval ?? false)) ? PendingKind.approval : null;
 
     var conversations = catalog.filteredConversations;
     if (searchQuery.isNotEmpty) {

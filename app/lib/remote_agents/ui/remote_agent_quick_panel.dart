@@ -11,7 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../remote/link_status.dart' show HostLinkPhase;
 import '../../state/connection_state.dart';
-import '../../state/hosts_state.dart' show activeHostProvider;
+import '../../state/hosts_state.dart' show HostKind, activeHostProvider;
 import '../../state/quick_panel_state.dart';
 import '../../ui/common/app_dialog.dart';
 import '../../ui/common/empty_view.dart';
@@ -31,6 +31,7 @@ import '../remote_agent_state.dart';
 import 'local_codex_setup_sheet.dart';
 import 'remote_agent_file_viewer.dart';
 import 'remote_agent_model_sheet.dart';
+import 'remote_agent_pet.dart';
 import 'remote_agent_quota_sheet.dart';
 
 class RemoteAgentQuickPanel extends ConsumerStatefulWidget {
@@ -143,13 +144,32 @@ class _RemoteAgentQuickPanelState extends ConsumerState<RemoteAgentQuickPanel> {
   }
 }
 
-class _RemoteInfoPane extends ConsumerWidget {
+class _RemoteInfoPane extends ConsumerStatefulWidget {
   const _RemoteInfoPane({super.key, this.onClose});
 
   final VoidCallback? onClose;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_RemoteInfoPane> createState() => _RemoteInfoPaneState();
+}
+
+class _RemoteInfoPaneState extends ConsumerState<_RemoteInfoPane> {
+  bool _checking = false;
+  RemoteConnectionSelfCheckReport? _selfCheck;
+
+  Future<void> _runSelfCheck() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    try {
+      final report = await runRemoteConnectionSelfCheck(ref);
+      if (mounted) setState(() => _selfCheck = report);
+    } finally {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final backend = ref.watch(remoteAgentBackendProvider);
     final caps = ref.watch(remoteAgentCapabilitiesProvider);
     final activeAgyBackend = ref.watch(remoteAgentAgyBackendProvider);
@@ -160,6 +180,10 @@ class _RemoteInfoPane extends ConsumerWidget {
     final isLocalCodex = ref.watch(isLocalCodexModeProvider);
     final localCodex = isLocalCodex ? ref.watch(localCodexProvider) : null;
     final host = ref.watch(activeHostProvider);
+    final isRelayHost = !isLocalCodex && host.kind == HostKind.relay;
+    final forceRelayOnly = isRelayHost ? ref.watch(remoteRelayForceOnlyProvider) : false;
+    final carrier = isRelayHost ? ref.watch(remoteAgentCarrierProvider) : null;
+    final hostVersion = carrier?.hostVersion;
     final hostStatusView = isLocalCodex ? null : watchHostStatus(ref, host, showRelayPath: true);
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
     final hostLabel = isLocalCodex ? '本机 PRoot Codex' : (ref.watch(activeConnectionProvider).value?.label ?? '远程主机');
@@ -185,6 +209,7 @@ class _RemoteInfoPane extends ConsumerWidget {
         : '选择模型';
     final permLabel = formatRemotePermissionLabel(chat.permissionPreset);
     final modeName = chat.currentMode?.name;
+    final petName = watchBackendPetDisplayName(ref, backend);
 
     final (StatusTone hostTone, String hostStateText) = () {
       if (isLocalCodex) {
@@ -261,7 +286,7 @@ class _RemoteInfoPane extends ConsumerWidget {
       if (ok != true) return;
       try {
         await ref.read(remoteAgentCatalogProvider.notifier).deleteOrHideConversation(conv);
-        onClose?.call();
+        widget.onClose?.call();
       } catch (e) {
         if (context.mounted) {
           ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败: $e')));
@@ -291,75 +316,229 @@ class _RemoteInfoPane extends ConsumerWidget {
         ),
         const SizedBox(height: 14),
 
-        // 2. Host connection / Local Codex runtime card (tappable for network path / VPN diagnostics)
+        // 2. Host connection / Local Codex runtime card (network path, VPN relay mode & 4-stage self-check)
         Material(
           color: cardFill,
           shape: AppShape.card,
           clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: () {
-              if (isLocalCodex) {
-                unawaited(showLocalCodexSetupSheet(context, ref));
-              } else {
-                unawaited(showRemoteNetworkDetails(context, host));
-              }
-            },
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
-              child: Row(
-                children: [
-                  StatusDot(tone: hostTone, size: 8),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
+          child: Column(
+            children: [
+              InkWell(
+                onTap: () {
+                  if (isLocalCodex) {
+                    unawaited(showLocalCodexSetupSheet(context, ref));
+                  } else {
+                    unawaited(showRemoteNetworkDetails(context, host));
+                  }
+                },
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 10, 10, 10),
+                  child: Row(
+                    children: [
+                      StatusDot(tone: hostTone, size: 8),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              hostVersion != null ? '$hostLabel · v$hostVersion' : hostLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                            ),
+                            Text(
+                              isLocalCodex
+                                  ? hostStateText
+                                  : () {
+                                      final rtt = linkStatus.network?.roundTripTime;
+                                      final rttSuffix = rtt != null ? ' · ${rtt.inMilliseconds}ms' : '';
+                                      return '$hostStateText$rttSuffix · 点此查看通道详情';
+                                    }(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (isLocalCodex)
+                        TextButton(
+                          onPressed: () {
+                            unawaited(showLocalCodexSetupSheet(context, ref));
+                          },
+                          child: const Text('管理'),
+                        )
+                      else ...[
+                        TextButton(
+                          onPressed: () {
+                            unawaited(reconnectRemoteHost(ref, forceReconnect: !connected));
+                          },
+                          child: Text(connected ? '刷新' : '重连'),
+                        ),
+                        if (connected)
+                          IconButton(
+                            tooltip: '强制重新握手连接',
+                            visualDensity: VisualDensity.compact,
+                            iconSize: 18,
+                            onPressed: () {
+                              unawaited(reconnectRemoteHost(ref, forceReconnect: true));
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(content: Text('正在重新建立远程主机连接…')),
+                              );
+                            },
+                            icon: Icon(Icons.bolt_rounded, color: dsh.textTertiary),
+                          ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              if (isRelayHost) ...[
+                Divider(height: 1, indent: 14, endIndent: 14, color: colors.outlineVariant.withValues(alpha: 0.35)),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 4, 8, 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        forceRelayOnly ? Icons.cloud_done_outlined : Icons.hub_outlined,
+                        size: 16,
+                        color: forceRelayOnly ? colors.primary : dsh.textTertiary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('仅 Relay 中继（VPN 推荐）', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500)),
+                            Text(
+                              forceRelayOnly ? '跳过 P2P 打洞，VPN 下重连更稳更快' : '自动优先直连，失败时自动回落中继',
+                              style: TextStyle(fontSize: 11, color: dsh.textTertiary),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Transform.scale(
+                        scale: 0.82,
+                        child: Switch(
+                          value: forceRelayOnly,
+                          onChanged: (v) async {
+                            final container = ProviderScope.containerOf(context, listen: false);
+                            await ref.read(remoteRelayForceOnlyProvider.notifier).setForceRelayOnly(v);
+                            if (!context.mounted) return;
+                            final streaming = container.read(remoteAgentChatProvider).streaming;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  streaming
+                                      ? (v ? '已开启仅 Relay 中继，将在下次重连时生效' : '已恢复自动直连优先，将在下次重连时生效')
+                                      : (v ? '已切换为仅 Relay 中继' : '已恢复自动直连优先'),
+                                ),
+                                action: streaming
+                                    ? null
+                                    : SnackBarAction(
+                                        label: '立即重连',
+                                        onPressed: () {
+                                          container.invalidate(remoteConnectionProvider(host));
+                                        },
+                                      ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Divider(height: 1, indent: 14, endIndent: 14, color: colors.outlineVariant.withValues(alpha: 0.35)),
+                InkWell(
+                  onTap: _checking ? null : _runSelfCheck,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 8, 12, 8),
+                    child: Row(
                       children: [
-                        Text(
-                          hostLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                        if (_checking)
+                          SizedBox.square(
+                            dimension: 14,
+                            child: CircularProgressIndicator(strokeWidth: 1.8, color: colors.primary),
+                          )
+                        else
+                          Icon(Icons.health_and_safety_outlined, size: 16, color: colors.primary),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _checking
+                                ? '正在执行四段式连接自检…'
+                                : (_selfCheck == null
+                                      ? '一键连接自检（网络 / 通道 / 守护进程 / 后端）'
+                                      : (_selfCheck!.allHealthy ? '连接自检通过 · 点此复测' : '连接自检发现异常 · 点此复测')),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, color: colors.onSurfaceVariant),
+                          ),
                         ),
-                        Text(
-                          isLocalCodex ? hostStateText : '$hostStateText · 点此查看通道/VPN延迟',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 11.5, color: dsh.textTertiary),
-                        ),
+                        if (_selfCheck != null && !_checking)
+                          IconButton(
+                            tooltip: '收起自检结果',
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                            iconSize: 16,
+                            onPressed: () => setState(() => _selfCheck = null),
+                            icon: Icon(Icons.close_rounded, color: dsh.textTertiary),
+                          ),
                       ],
                     ),
                   ),
-                  if (isLocalCodex)
-                    TextButton(
-                      onPressed: () {
-                        unawaited(showLocalCodexSetupSheet(context, ref));
-                      },
-                      child: const Text('管理'),
-                    )
-                  else ...[
-                    TextButton(
-                      onPressed: () {
-                        unawaited(reconnectRemoteHost(ref, forceReconnect: !connected));
-                      },
-                      child: Text(connected ? '刷新' : '重连'),
+                ),
+                if (_selfCheck != null)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        for (final step in _selfCheck!.steps)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: StatusDot(
+                                    tone: switch (step.status) {
+                                      RemoteSelfCheckStatus.ok => StatusTone.ok,
+                                      RemoteSelfCheckStatus.warn => StatusTone.busy,
+                                      RemoteSelfCheckStatus.fail => StatusTone.error,
+                                    },
+                                    size: 7,
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        '${step.title}：${step.summary}',
+                                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w500),
+                                      ),
+                                      if (step.detail != null)
+                                        Text(
+                                          step.detail!,
+                                          style: TextStyle(fontSize: 11, color: dsh.textTertiary),
+                                        ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                      ],
                     ),
-                    if (connected)
-                      IconButton(
-                        tooltip: '强制重新握手连接',
-                        visualDensity: VisualDensity.compact,
-                        iconSize: 18,
-                        onPressed: () {
-                          unawaited(reconnectRemoteHost(ref, forceReconnect: true));
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('正在重新建立远程主机连接…')),
-                          );
-                        },
-                        icon: Icon(Icons.bolt_rounded, color: dsh.textTertiary),
-                      ),
-                  ],
-                ],
-              ),
-            ),
+                  ),
+              ],
+            ],
           ),
         ),
         const SizedBox(height: 12),
@@ -454,6 +633,28 @@ class _RemoteInfoPane extends ConsumerWidget {
                   ],
                 ),
                 onTap: () => unawaited(showRemoteModeAndPermissionSheet(context, ref)),
+              ),
+              Divider(height: 1, indent: 46, color: colors.outlineVariant.withValues(alpha: 0.35)),
+              ListTile(
+                dense: true,
+                leading: Icon(AppIcons.pet, size: 18, color: colors.onSurfaceVariant),
+                title: Text('${backend.label} 宠物', style: const TextStyle(fontSize: 13.5)),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 120),
+                      child: Text(
+                        petName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: dsh.textTertiary),
+                      ),
+                    ),
+                    Icon(Icons.chevron_right_rounded, size: 18, color: dsh.textTertiary),
+                  ],
+                ),
+                onTap: () => unawaited(RemotePetSettingsPage.open(context, initialBackend: backend)),
               ),
               if (cwd != null && cwd.isNotEmpty) ...[
                 Divider(height: 1, indent: 46, color: colors.outlineVariant.withValues(alpha: 0.35)),

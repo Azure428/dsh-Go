@@ -31,6 +31,7 @@ class RemoteAgentBackendBar extends ConsumerWidget {
     final connected = ref.watch(remoteAgentRpcProvider) != null;
     final linkStatus = ref.watch(remoteHostLinkStatusProvider);
     final localCodex = ref.watch(localCodexProvider);
+    final bgTasks = ref.watch(remoteBackgroundTasksProvider);
     final isRelay = host.kind == HostKind.relay;
     final isLocalCodexCapable = host.isLocal && localCodex.supported;
 
@@ -56,10 +57,11 @@ class RemoteAgentBackendBar extends ConsumerWidget {
                 height: 36,
                 segments: [
                   for (final kind in kinds)
-                    PillSegment(
-                      kind,
-                      host.isLocal && kind == RemoteAgentKind.codex ? '本机 Codex' : kind.label,
-                    ),
+                    () {
+                      final base = host.isLocal && kind == RemoteAgentKind.codex ? '本机 Codex' : kind.label;
+                      final bgCount = bgTasks.where((t) => t.conversation.kind == kind).length;
+                      return PillSegment(kind, bgCount > 0 ? '$base · $bgCount' : base);
+                    }(),
                 ],
                 selected: kinds.contains(selected) ? selected : kinds.first,
                 onChanged: (kind) => ref.read(remoteAgentBackendProvider.notifier).select(kind),

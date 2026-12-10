@@ -6,6 +6,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:dsh_app/pets/pet_prefs.dart' show defaultPetId, petPrefsProvider;
+import 'package:dsh_app/pets/pet_state.dart' show PetSize, noPetId;
 import 'package:dsh_app/remote_agents/agy_acp_adapter.dart';
 import 'package:dsh_app/remote_agents/codex_remote_adapter.dart';
 import 'package:dsh_app/remote_agents/local_codex_bridge.dart';
@@ -14,8 +16,12 @@ import 'package:dsh_app/remote_agents/remote_agent_models.dart';
 import 'package:dsh_app/remote_agents/remote_agent_state.dart';
 import 'package:dsh_app/remote_agents/remote_agent_upload.dart';
 import 'package:dsh_app/remote_agents/remote_agent_uuid.dart';
-import 'package:dsh_app/remote_agents/ui/remote_agent_chat_widgets.dart' show splitRemoteToolLabel;
+import 'package:dsh_app/remote_agents/ui/remote_agent_chat_widgets.dart'
+    show formatRemoteToolActivity, splitRemoteToolLabel;
+import 'package:dsh_app/remote_agents/ui/remote_agent_pet.dart' show remotePetPrefsProvider;
 import 'package:dsh_app/state/attachments.dart' show DraftAttachment;
+import 'package:dsh_app/state/hosts_state.dart' show HostRef, activeHostProvider;
+import 'package:dsh_app/state/notify_state.dart' show appForegroundProvider;
 import 'package:dsh_remote/dsh_remote.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1104,10 +1110,12 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       await chat.openConversation(convB);
       expect(closedStreamIds, isNot(contains(streamIdA)));
       expect(chat.backgroundStreamCount, 1);
+      expect(container.read(remoteBackgroundTasksProvider), hasLength(1));
+      expect(container.read(remoteBackgroundTasksProvider).single.conversation.id, 'agy-a');
       expect(container.read(remoteAgentChatProvider).conversation?.id, 'agy-b');
       expect(container.read(remoteAgentChatProvider).streaming, isFalse);
 
-      // Emit streaming chunk on convA while viewing convB.
+      // Emit streaming chunk + approval request on convA while viewing convB.
       rpc.emit(
         RemoteEvent('agent.acp.frame', {
           'streamId': streamIdA,
@@ -1119,11 +1127,24 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
           },
         }),
       );
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': streamIdA,
+          'frame': {
+            'method': 'session/request_permission',
+            'params': {'requestHandle': 'bg-perm-1', 'toolName': 'run_tests', 'reason': 'Run flutter test'},
+          },
+        }),
+      );
       expect(container.read(remoteAgentChatProvider).entries, isEmpty);
+      expect(container.read(remoteBackgroundTasksProvider).single.needsApproval, isTrue);
+      expect(container.read(remoteBackgroundTasksProvider).single.phaseLabel, '等待审批');
+      expect(container.read(remoteBackgroundEventProvider)?.kind, RemoteBackgroundEventKind.needsApproval);
 
       // Switch back to convA: re-attaches live background stream at 0ms with no history refetch!
       await chat.openConversation(convA.copyWith(isBlank: false));
       expect(chat.backgroundStreamCount, 0);
+      expect(container.read(remoteBackgroundTasksProvider), isEmpty);
       expect(historyCallsForA, 0);
       final resumedA = container.read(remoteAgentChatProvider);
       expect(resumedA.conversation?.id, 'agy-a');
@@ -1159,8 +1180,11 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
       expect(chat.backgroundStreamCount, 0);
+      expect(container.read(remoteBackgroundTasksProvider), isEmpty);
       expect(closedStreamIds, contains(streamIdA));
       expect(container.read(remoteUnreadIdsProvider), contains('agy-a'));
+      expect(container.read(remoteBackgroundEventProvider)?.kind, RemoteBackgroundEventKind.completed);
+      expect(container.read(remoteBackgroundEventProvider)?.subtitle, contains('All finished!'));
 
       // Opening convA now renders the complete reply immediately from RAM cache and clears unread.
       await chat.openConversation(convA.copyWith(isBlank: false));
@@ -1558,6 +1582,79 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       await client.close();
     });
 
+    test('CodexRemoteAdapter.subscribe, respondApproval, and listWorkspaceFiles work end-to-end on LocalCodexRpcClient', () async {
+      final sent = <Map<String, Object?>>[];
+      String? fsListedPath;
+      late LocalCodexRpcClient client;
+      client = LocalCodexRpcClient(
+        defaultWorkspace: '/root/workspace',
+        sendLine: (line) async {
+          final msg = Map<String, Object?>.from(jsonDecode(line) as Map);
+          sent.add(msg);
+          final method = msg['method'];
+          final id = msg['id'];
+          if (method == 'initialize') {
+            client.handleStdoutLine(jsonEncode({'jsonrpc': '2.0', 'id': id, 'result': <String, Object?>{}}));
+          } else if (method == 'turn/start') {
+            client.handleStdoutLine(jsonEncode({
+              'id': id,
+              'result': {'turn': {'id': 'turn-e2e', 'status': 'inProgress'}},
+            }));
+          }
+        },
+        fsCall: (method, args) async {
+          expect(method, 'fsList');
+          fsListedPath = args['path'] as String?;
+          return {
+            'path': '/root/workspace',
+            'entries': [
+              {'name': 'README.md', 'type': 'file', 'size': 42},
+            ],
+            'truncated': false,
+          };
+        },
+      );
+
+      final adapter = CodexRemoteAdapter(client);
+      final received = <Map<String, Object?>>[];
+      final handle = await adapter.subscribe('t-e2e', onFrame: received.add);
+
+      // Simulate streaming reply + approval request + completion from PRoot codex app-server.
+      client.handleStdoutLine(jsonEncode({
+        'method': 'item/agentMessage/delta',
+        'params': {'threadId': 't-e2e', 'delta': 'Hello from local PRoot!'},
+      }));
+      client.handleStdoutLine(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 777,
+        'method': 'item/commandExecution/requestApproval',
+        'params': {'threadId': 't-e2e', 'command': 'ls'},
+      }));
+      client.handleStdoutLine(jsonEncode({
+        'method': 'turn/completed',
+        'params': {'threadId': 't-e2e', 'turn': {'id': 'turn-e2e', 'status': 'completed'}},
+      }));
+
+      expect(received.map((f) => f['method']).toList(), [
+        'item/agentMessage/delta',
+        'item/commandExecution/requestApproval',
+        'turn/completed',
+      ]);
+      expect((received.first['params']! as Map)['delta'], 'Hello from local PRoot!');
+
+      final reqHandle = (received[1]['params']! as Map)['requestHandle'] as String;
+      await adapter.respondApproval(reqHandle, accept: true);
+      expect(sent.last['id'], 777);
+      expect(sent.last['result'], {'decision': 'accept'});
+
+      final listing = await adapter.listWorkspaceFiles('t-e2e');
+      expect(fsListedPath, '/root/workspace');
+      expect(listing.entries.single.name, 'README.md');
+
+      await handle.close();
+      await client.close();
+    });
+
     test('RemoteAgentDiskCache round-trips catalog, quota, models, and chat snapshots', () async {
       await RemoteAgentDiskCache.writeCatalog(
         'relay:h1|codex|',
@@ -1735,6 +1832,527 @@ C:\\Projects\\demo\\report.pdf, and ignore https://example.com/foo/bar.png.
       final history = await AgyAcpAdapter(rpc).loadHistory('s-busy');
       expect(attempts, 2);
       expect(history.entries.single.text, 'recovered');
+    });
+  });
+
+  group('Connection reliability & lifecycle hardening', () {
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    test('isPathOutsideWorkspace detects Windows/POSIX boundaries without sibling-prefix bugs', () {
+      // Inside Windows cwd (case-insensitive & mixed slashes)
+      expect(
+        isPathOutsideWorkspace(r'c:\Users\azure\.dsh\profiles\desktop\package.json', r'C:\Users\azure\.dsh\profiles\desktop'),
+        isFalse,
+      );
+      expect(
+        isPathOutsideWorkspace('C:/Users/azure/.dsh/profiles/desktop', r'C:\Users\azure\.dsh\profiles\desktop\'),
+        isFalse,
+      );
+      // Sibling directory with matching prefix MUST be treated as outside!
+      expect(
+        isPathOutsideWorkspace(r'C:\Users\azure\.dsh\profiles\desktop2\foo.txt', r'C:\Users\azure\.dsh\profiles\desktop'),
+        isTrue,
+      );
+      expect(
+        isPathOutsideWorkspace(r'C:\Users\azure\.gemini\antigravity\scratch\dsh-go-custom\app\lib\main.dart', r'C:\Users\azure\.dsh\profiles\desktop'),
+        isTrue,
+      );
+      // POSIX paths
+      expect(isPathOutsideWorkspace('/home/dev/repo/src/a.dart', '/home/dev/repo'), isFalse);
+      expect(isPathOutsideWorkspace('/home/dev/repo-other/a.dart', '/home/dev/repo'), isTrue);
+      // Relative paths or unknown cwd never bypass Tier 1
+      expect(isPathOutsideWorkspace('./lib/main.dart', r'C:\Users\azure\.dsh\profiles\desktop'), isFalse);
+      expect(isPathOutsideWorkspace('lib/main.dart', '/home/dev/repo'), isFalse);
+      expect(isPathOutsideWorkspace('/etc/hosts', null), isFalse);
+      expect(isPathOutsideWorkspace('/etc/hosts', '   '), isFalse);
+    });
+
+    test('resumeActiveConversation skips brief <5s resume and preserves live stream on longer resume', () async {
+      var streamOpens = 0;
+      var streamCloses = 0;
+      var historyCalls = 0;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'agent.acp.stream.open') {
+          streamOpens++;
+          return {'opened': true};
+        }
+        if (method == 'agent.acp.stream.close') {
+          streamCloses++;
+          return {'closed': true};
+        }
+        if (method == 'agent.acp.call') {
+          final inner = (params! as Map)['method'] as String;
+          if (inner == 'dsh/sessionHistory') {
+            historyCalls++;
+            return {
+              'running': false,
+              'hasMore': false,
+              'events': [
+                {
+                  'type': 'event',
+                  'event': {
+                    'type': 'user/message',
+                    'seq': 1,
+                    'data': {'id': 'u1', 'role': 'user', 'content': [{'type': 'text', 'text': 'hello'}]},
+                  },
+                },
+              ],
+            };
+          }
+          if (inner == 'dsh/sessionModels') return {'routable': true, 'groups': <Object>[]};
+          if (inner == 'dsh/sessionModes') return {'currentModeId': 'agent', 'availableModes': <Object>[]};
+          if (inner == 'dsh/quotaStatus') return {'groups': <Object>[]};
+        }
+        return <String, Object?>{};
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          remoteAgentRpcProvider.overrideWithValue(rpc),
+          remoteAgentCapabilitiesProvider.overrideWithValue(
+            const RemoteAgentCapabilities(
+              codex: true,
+              antigravity: true,
+              agyBackends: [AcpBackendOption(id: 'antigravity', label: '桌面端')],
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      await chat.openConversation(
+        const RemoteAgentConversation(
+          id: 'agy-resume-1',
+          kind: RemoteAgentKind.antigravity,
+          backendId: 'antigravity',
+          title: 'Resume Test',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final opensBefore = streamOpens;
+      final closesBefore = streamCloses;
+      final historyBefore = historyCalls;
+
+      // Brief 2s app switch: 0 stream closes, 0 stream opens, 0 history refetches!
+      await chat.resumeActiveConversation(awayDuration: const Duration(seconds: 2));
+      expect(streamOpens, opensBefore);
+      expect(streamCloses, closesBefore);
+      expect(historyCalls, historyBefore);
+
+      // Longer 12s resume on healthy RPC: reconciles history WITHOUT closing/reopening the live stream!
+      await chat.resumeActiveConversation(awayDuration: const Duration(seconds: 12));
+      expect(streamOpens, opensBefore);
+      expect(streamCloses, closesBefore);
+      expect(historyCalls, historyBefore + 1);
+    });
+
+    test('RemoteAgentQuotaController skips RPCs in background and refreshes on foreground return', () async {
+      var quotaCalls = 0;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'agent.acp.call' && (params! as Map)['method'] == 'dsh/quotaStatus') {
+          quotaCalls++;
+          return {
+            'groups': [
+              {
+                'label': '5h',
+                'usedPercent': 12,
+                'remainingFraction': 0.88,
+                'models': <Object>[],
+              },
+            ],
+          };
+        }
+        return <String, Object?>{};
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          remoteAgentRpcProvider.overrideWithValue(rpc),
+          remoteAgentCapabilitiesProvider.overrideWithValue(
+            const RemoteAgentCapabilities(
+              codex: true,
+              antigravity: true,
+              agyBackends: [AcpBackendOption(id: 'antigravity', label: '桌面端')],
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(appForegroundProvider.notifier).set(false);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+
+      // Watching quota provider while backgrounded must NOT fire an initial quota RPC.
+      final sub = container.listen(remoteAgentQuotaProvider, (_, _) {});
+      addTearDown(sub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(quotaCalls, 0);
+
+      // Returning to foreground triggers a single fresh quota fetch.
+      container.read(appForegroundProvider.notifier).set(true);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(quotaCalls, 1);
+    });
+
+    test('remoteAgentRpcProvider drops to null immediately when RemoteHostSession closes', () async {
+      final rpc = _FakeRemoteRpcClient((_, _) => <String, Object?>{'ok': true, 'data': <Object>[]});
+      final session = RemoteHostSession(rpc: rpc, capabilities: const ['codex.app.v1']);
+      final carrier = RemoteTunnelCarrier(
+        hostId: 'host-1',
+        open: (_) async => session,
+      );
+      addTearDown(carrier.close);
+
+      // Establish carrier.session via a standard carrier unary call.
+      await carrier.call('session/list', const <String, Object?>{});
+
+      final container = ProviderContainer(
+        overrides: [
+          remoteAgentCarrierProvider.overrideWithValue(carrier),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(activeHostProvider.notifier).select(const HostRef.relay('host-1', name: 'PC'));
+
+      // Subscribe so StreamProvider emits initial session
+      final sub = container.listen(remoteAgentRpcProvider, (_, _) {});
+      addTearDown(sub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(container.read(remoteAgentRpcProvider), same(rpc));
+
+      // Transport drops: session.rpc.done resolves -> provider immediately becomes null!
+      await rpc.close();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(container.read(remoteAgentRpcProvider), isNull);
+    });
+  });
+
+  group('DSH UI parity: script activity pill & independent per-backend pets', () {
+    setUp(() {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      SharedPreferences.setMockInitialValues({});
+    });
+
+    test('formatRemoteToolActivity maps running scripts to DSH short verb, 1-line command, and parallel count', () {
+      const jsonCmdTool = RemoteToolStep(
+        id: 't1',
+        name: 'run_command',
+        inputSummary: '{"CommandLine":"flutter test\\n  test/auth_test.dart"}',
+        status: 'running',
+      );
+      final single = formatRemoteToolActivity(jsonCmdTool);
+      expect(single.title, '跑');
+      expect(single.detail, 'flutter test test/auth_test.dart');
+      expect(single.detailIsCode, isTrue);
+      expect(single.normalizedToolName, 'bash');
+
+      final parallel = formatRemoteToolActivity(jsonCmdTool, runningCount: 3);
+      expect(parallel.detail, contains('flutter test test/auth_test.dart'));
+      expect(parallel.detail, contains('3'));
+
+      const plainCmdTool = RemoteToolStep(
+        id: 't2',
+        name: '执行命令',
+        inputSummary: 'python train.py --epochs 5',
+        status: 'running',
+      );
+      final plain = formatRemoteToolActivity(plainCmdTool);
+      expect(plain.title, '跑');
+      expect(plain.detail, 'python train.py --epochs 5');
+      expect(plain.detailIsCode, isTrue);
+
+      const readTool = RemoteToolStep(
+        id: 't3',
+        name: 'view_file',
+        inputSummary: '{"AbsolutePath":"C:\\\\repo\\\\app\\\\lib\\\\main.dart"}',
+        status: 'running',
+      );
+      final read = formatRemoteToolActivity(readTool);
+      expect(read.title, '读');
+      expect(read.detail, 'lib/main.dart');
+      expect(read.detailIsCode, isTrue);
+    });
+
+    test('remotePetPrefsProvider isolates Codex, Antigravity, and DSH pet display settings independently', () async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+
+      // Listen so Riverpod keeps all three controllers active during test.
+      final s1 = container.listen(petPrefsProvider, (_, _) {});
+      final s2 = container.listen(remotePetPrefsProvider(RemoteAgentKind.codex), (_, _) {});
+      final s3 = container.listen(remotePetPrefsProvider(RemoteAgentKind.antigravity), (_, _) {});
+      addTearDown(s1.close);
+      addTearDown(s2.close);
+      addTearDown(s3.close);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      await container.read(remotePetPrefsProvider(RemoteAgentKind.codex).notifier).setPack('whale-girl');
+      await container.read(remotePetPrefsProvider(RemoteAgentKind.codex).notifier).setSize(PetSize.large);
+      await container.read(remotePetPrefsProvider(RemoteAgentKind.codex).notifier).setQuiet(true);
+
+      await container.read(remotePetPrefsProvider(RemoteAgentKind.antigravity).notifier).setPack(noPetId);
+
+      // DSH stays at its own independent default!
+      expect(container.read(petPrefsProvider).packId, defaultPetId);
+      // Codex has whale-girl + large + quiet
+      final codexPrefs = container.read(remotePetPrefsProvider(RemoteAgentKind.codex));
+      expect(codexPrefs.packId, 'whale-girl');
+      expect(codexPrefs.size, PetSize.large);
+      expect(codexPrefs.quiet, isTrue);
+      // Antigravity is hidden/disabled independently
+      final agyPrefs = container.read(remotePetPrefsProvider(RemoteAgentKind.antigravity));
+      expect(agyPrefs.packId, noPetId);
+      expect(agyPrefs.enabled, isFalse);
+
+      // Reload in a brand-new ProviderContainer to verify independent SharedPreferences persistence.
+      final reloaded = ProviderContainer();
+      addTearDown(reloaded.dispose);
+      final r1 = reloaded.listen(remotePetPrefsProvider(RemoteAgentKind.codex), (_, _) {});
+      final r2 = reloaded.listen(remotePetPrefsProvider(RemoteAgentKind.antigravity), (_, _) {});
+      addTearDown(r1.close);
+      addTearDown(r2.close);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(reloaded.read(remotePetPrefsProvider(RemoteAgentKind.codex)).packId, 'whale-girl');
+      expect(reloaded.read(remotePetPrefsProvider(RemoteAgentKind.codex)).size, PetSize.large);
+      expect(reloaded.read(remotePetPrefsProvider(RemoteAgentKind.codex)).quiet, isTrue);
+      expect(reloaded.read(remotePetPrefsProvider(RemoteAgentKind.antigravity)).packId, noPetId);
+    });
+
+    test('late tool_call_update(completed) and item/completed after turn end never re-stick streaming=true', () async {
+      String? agyStreamId;
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        final p = params is Map ? Map<String, Object?>.from(params) : const <String, Object?>{};
+        if (method == 'agent.acp.stream.open') {
+          agyStreamId = p['streamId'] as String;
+          return {'opened': true, 'streamId': agyStreamId};
+        }
+        if (method == 'agent.acp.stream.close') return {'closed': true};
+        if (method == 'agent.acp.call') {
+          final inner = p['method'] as String;
+          if (inner == 'session/prompt') return {'accepted': true, 'stopReason': 'in_progress', 'turnId': 't1'};
+          if (inner == 'dsh/sessionModels') return {'routable': true, 'groups': <Object>[]};
+          if (inner == 'dsh/sessionModes') return {'currentModeId': 'agent', 'availableModes': <Object>[]};
+          if (inner == 'dsh/quotaStatus') return {'groups': <Object>[]};
+        }
+        return <String, Object?>{};
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          remoteAgentRpcProvider.overrideWithValue(rpc),
+          remoteAgentCapabilitiesProvider.overrideWithValue(
+            const RemoteAgentCapabilities(
+              codex: true,
+              antigravity: true,
+              agyBackends: [AcpBackendOption(id: 'antigravity', label: '桌面端')],
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      await chat.openConversation(
+        const RemoteAgentConversation(
+          id: 'agy-late-frame',
+          kind: RemoteAgentKind.antigravity,
+          backendId: 'antigravity',
+          title: 'Late Frame Test',
+          isBlank: true,
+        ),
+      );
+      await chat.sendMessage('run check');
+      expect(container.read(remoteAgentChatProvider).streaming, isTrue);
+
+      // Tool starts, then prompt_completed fires BEFORE tool_call_update(completed) arrives.
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': agyStreamId,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'call-1', 'title': 'bash', 'status': 'running'},
+            },
+          },
+        }),
+      );
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': agyStreamId,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {'sessionUpdate': 'agent_message_chunk', 'text': 'Done.'},
+            },
+          },
+        }),
+      );
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': agyStreamId,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {'sessionUpdate': 'prompt_completed'},
+            },
+          },
+        }),
+      );
+
+      // Both streaming AND the leftover running tool must be settled immediately.
+      var s = container.read(remoteAgentChatProvider);
+      expect(s.streaming, isFalse);
+      expect(s.entries.last.tools.single.isRunning, isFalse);
+
+      // Now a late trailing tool_call_update(completed) arrives -> MUST NOT flip streaming back to true!
+      rpc.emit(
+        RemoteEvent('agent.acp.frame', {
+          'streamId': agyStreamId,
+          'frame': {
+            'method': 'session/update',
+            'params': {
+              'update': {
+                'sessionUpdate': 'tool_call_update',
+                'toolCallId': 'call-1',
+                'title': 'bash',
+                'status': 'completed',
+                'rawOutput': 'exit 0',
+              },
+            },
+          },
+        }),
+      );
+      s = container.read(remoteAgentChatProvider);
+      expect(s.streaming, isFalse);
+      expect(s.entries.last.tools.single.output, 'exit 0');
+    });
+
+    test('opening a conversation with stale status=running settles streaming=false when host history reports running=false', () async {
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'agent.acp.stream.open') return {'opened': true};
+        if (method == 'agent.acp.stream.close') return {'closed': true};
+        if (method == 'agent.acp.call') {
+          final inner = (params! as Map)['method'] as String;
+          if (inner == 'dsh/sessionHistory') {
+            return {
+              'running': false,
+              'hasMore': false,
+              'events': [
+                {
+                  'type': 'event',
+                  'event': {
+                    'type': 'user/message',
+                    'seq': 1,
+                    'data': {'id': 'u1', 'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]},
+                  },
+                },
+                {
+                  'type': 'event',
+                  'event': {
+                    'type': 'assistant/message',
+                    'seq': 2,
+                    'data': {'id': 'a1', 'role': 'assistant', 'content': [{'type': 'text', 'text': 'finished reply'}]},
+                  },
+                },
+              ],
+            };
+          }
+          if (inner == 'dsh/sessionModels') return {'routable': true, 'groups': <Object>[]};
+          if (inner == 'dsh/sessionModes') return {'currentModeId': 'agent', 'availableModes': <Object>[]};
+          if (inner == 'dsh/quotaStatus') return {'groups': <Object>[]};
+        }
+        return <String, Object?>{};
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          remoteAgentRpcProvider.overrideWithValue(rpc),
+          remoteAgentCapabilitiesProvider.overrideWithValue(
+            const RemoteAgentCapabilities(
+              codex: true,
+              antigravity: true,
+              agyBackends: [AcpBackendOption(id: 'antigravity', label: '桌面端')],
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.antigravity);
+      final chat = container.read(remoteAgentChatProvider.notifier);
+
+      // Seed cache first, then reopen with stale status='running' from catalog.
+      const conv = RemoteAgentConversation(
+        id: 'agy-stale-running',
+        kind: RemoteAgentKind.antigravity,
+        backendId: 'antigravity',
+        title: 'Stale Running',
+        status: 'idle',
+      );
+      await chat.openConversation(conv);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await chat.openConversation(conv.copyWith(status: 'running'));
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+
+      final s = container.read(remoteAgentChatProvider);
+      expect(s.streaming, isFalse);
+      expect(s.entries.last.streaming, isFalse);
+      expect(s.entries.last.text, 'finished reply');
+    });
+
+    test('RemoteAgentCatalogController.addWorkspace persists custom workspace across refresh and removes cleanly', () async {
+      final rpc = _FakeRemoteRpcClient((method, params) {
+        if (method == 'codex.app.call') {
+          final inner = (params! as Map)['method'] as String;
+          if (inner == 'project/list') {
+            return {
+              'projects': [
+                {'roots': [{'path': r'C:\repo\existing'}]},
+              ],
+            };
+          }
+          if (inner == 'thread/list') return {'data': <Object>[]};
+        }
+        return <String, Object?>{};
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          remoteAgentRpcProvider.overrideWithValue(rpc),
+          remoteAgentCapabilitiesProvider.overrideWithValue(
+            const RemoteAgentCapabilities(codex: true, antigravity: true),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(remoteAgentBackendProvider.notifier).select(RemoteAgentKind.codex);
+      final sub = container.listen(remoteAgentCatalogProvider, (_, _) {});
+      addTearDown(sub.close);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      final notifier = container.read(remoteAgentCatalogProvider.notifier);
+      final added = await notifier.addWorkspace(r'C:\repo\my-new-project');
+      expect(added?.name, 'my-new-project');
+      expect(container.read(remoteAgentCatalogProvider).selectedWorkspacePath, r'C:\repo\my-new-project');
+      expect(notifier.isCustomWorkspace(r'C:\repo\my-new-project'), isTrue);
+
+      // Refresh from host must preserve the added custom workspace without duplicating existing ones.
+      await notifier.refresh();
+      final paths = container.read(remoteAgentCatalogProvider).workspaces.map((w) => w.path).toList();
+      expect(paths, containsAll([r'C:\repo\existing', r'C:\repo\my-new-project']));
+
+      // Removing custom workspace clears selection if selected.
+      await notifier.removeCustomWorkspace(r'C:\repo\my-new-project');
+      expect(container.read(remoteAgentCatalogProvider).selectedWorkspacePath, isNull);
+      expect(
+        container.read(remoteAgentCatalogProvider).workspaces.map((w) => w.path).toList(),
+        isNot(contains(r'C:\repo\my-new-project')),
+      );
     });
   });
 }
